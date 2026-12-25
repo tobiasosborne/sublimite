@@ -31,7 +31,7 @@ See the last section of today's worklog entry. Wip branches that matter:
 
 ## Open with the advisor
 
-- The append figures of 2b-1 go to the advisor before its design is locked.
+- Nothing. If layout still has a must-fix after its one send-back round, its counter-example goes to the advisor.
 
 ## Open for Tobias
 
@@ -63,6 +63,8 @@ See the last section of today's worklog entry. Wip branches that matter:
 - Do not delete worktrees or local branches. Cleanup waits for Tobias.
 - A bench figure behind a must-fix or a design decision needs load1 below 2 and no lane running.
 - Quota: read `quota` at a dispatch, never in a loop. Stay at or under uniform pace on Claude and Codex.
+- **Every bench, fuzz or torture brief states a cap on TOTAL bytes written** (A36). No disk-saturating run on this laptop
+  without the advisor.
 - Worker briefs carry: no `git`, no `bd`, no `rm -rf`, no `mktemp` with a clean-up trap, nothing outside the checkout,
   build and HOME under `build/`.
 - History of sessions 1 and 2: [archive](docs/worklog/2026-11-handoff-archive.md).
