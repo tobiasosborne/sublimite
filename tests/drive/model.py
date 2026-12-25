@@ -12,6 +12,7 @@ it. Saving throws away the states that disagree with the file; if none is left, 
 
 from dataclasses import dataclass, replace
 from math import gcd
+import re
 import unicodedata
 
 JOIN_S = 0.30          # (G) edit.h: the longest pause inside one undo group
@@ -210,7 +211,12 @@ def cell_width(text, at, column, tab=TAB_COLS):
     return None
 
 
+PLAIN = bytes(range(0x20, 0x7f))
+
+
 def column_of(text, start, at, tab=TAB_COLS):
+    if not text[start:at].translate(None, PLAIN):
+        return max(0, at - start)       # a cell a byte: long lines need the shortcut
     column = 0
     while start < at:
         width = cell_width(text, start, column, tab)
@@ -224,6 +230,8 @@ def column_of(text, start, at, tab=TAB_COLS):
 def at_column(text, start, column, tab=TAB_COLS):
     """The last edge of the line at `start` whose column is at most `column`; None if unknown."""
     end, now = line_end(text, start), 0
+    if not text[start:end].translate(None, PLAIN):
+        return start + min(column, end - start)
     while start < end:
         width = cell_width(text, start, now, tab)
         if width is None:
@@ -242,25 +250,31 @@ class Style:
     eol: bytes
 
 
-def detect(text):
-    """The indentation and line break of a file, from its first 64 KiB."""
+def detect(text, v1=False):
+    """The indentation and line break of a file, from its first 64 KiB. v2 takes the most frequent
+    change of leading spaces from line to line, v1 what divides all of them."""
     whole = len(text) <= PREFIX
     lines = text[:PREFIX].split(b"\n")
     crlf = sum(line.endswith(b"\r") for line in lines[:-1])
     lf = len(lines) - 1 - crlf
     if not whole:
         lines = lines[:-1]
-    tabs = spaces = width = 0
+    tabs = spaces = divisor = 0
+    before, changes = None, [0] * (MAX_WIDTH + 1)
     for line in lines:
         body = line.lstrip(b" \t")
         lead = line[:len(line) - len(body)]
-        if not lead or not body.strip(b"\r"):
+        if not body.strip(b" \t\r"):
             continue
         if b"\t" in lead:
             tabs += 1
-        else:
-            spaces += 1
-            width = gcd(width, len(lead))
+            continue
+        spaces += bool(lead)
+        divisor = gcd(divisor, len(lead))
+        if before is not None and 2 <= abs(len(lead) - before) <= MAX_WIDTH:
+            changes[abs(len(lead) - before)] += 1
+        before = len(lead)
+    width = divisor if v1 else changes.index(max(changes)) if any(changes) else 0
     return Style(tabs > spaces, width if 0 < width <= MAX_WIDTH else DEFAULT_WIDTH,
                  b"\r\n" if crlf > lf else b"\n")
 
@@ -308,7 +322,7 @@ class Profile:
 class Model:
     def __init__(self, text, *, profile=Profile(), wraps=False, limit=600):
         self.profile, self.wraps, self.limit = profile, wraps, limit
-        self.style = detect(text)
+        self.style = detect(text, profile.v1)
         self.tab_cols = None if profile.v1 else self.style.width     # v1 guesses it from the file
         self.states = [State(text)]
         self.seen = {text}      # every text since the last confirmed save
@@ -339,8 +353,10 @@ class Model:
     def ambiguous(self):
         return len(self.states) > 1
 
-    def crowded(self):
-        return len(self.states) > self.limit or sum(len(s.text) for s in self.states) > 64_000_000
+    def crowded(self, keys=1):
+        """Too many states to follow `keys` more keys through in a few seconds: a check thins them out."""
+        size = sum(len(s.text) for s in self.states)
+        return len(self.states) > self.limit or size > 64_000_000 or len(self.states) > 1 and size * keys > 4e9
 
     def unknown_caret(self):
         return any(s.caret is None for s in self.states)
@@ -635,13 +651,17 @@ class Model:
     def probed(self, marker, data, when):
         """`marker` was typed where the caret was unknown, and saved as `data`. An error text,
         or None and the caret is known again."""
-        at = data.find(marker)
-        if at < 0 or data.find(marker, at + 1) >= 0:
+        # A lone joiner or accent after the caret combines with the first letter, and the caret
+        # then stands behind both.
+        found = list(re.finditer(marker[:1] + rb"((?:[\xcc\xcd].|\xe2\x80\x8d|\xe2\x83\x9d|\xef\xb8\x8f)*)"
+                                 + marker[1:], data, re.DOTALL))
+        if len(found) != 1:
             return "the probe is not in the file exactly once"
+        at, rest = found[0].start(), found[0][1] + data[found[0].end():]
         out = []
         for s in self.states:
-            hi = len(s.text) - (len(data) - at - len(marker))
-            if hi < at or s.text[:at] != data[:at] or s.text[hi:] != data[at + len(marker):]:
+            hi = len(s.text) - len(rest)
+            if hi < at or s.text[:at] != data[:at] or s.text[hi:] != rest:
                 continue
             if s.mark is not None and (at != hi if s.mark == SAME else s.mark not in (at, hi)):
                 continue
@@ -653,10 +673,11 @@ class Model:
             whole = replace(s, caret=to, mark=at + hi - to, within=None)
             new = marker
             for i in range(len(new)):
-                whole = self._splice(whole, *((at, hi - at) if not i else (at + i, 0)),
+                whole = self._splice(whole, *((at, hi - at) if not i else (whole.caret, 0)),
                                      new[i:i + 1], "type", when)
                 self.seen.add(whole.text)
-            out.append(whole)
+            if whole.text == data:
+                out.append(whole)
         if not out:
             return "the text around the probe is not the text before it, or it is out of place"
         self.states = out

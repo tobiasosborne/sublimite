@@ -61,6 +61,7 @@ class Screen:
     def __init__(self, editor):
         self.editor, self.role = editor, editor.target.role
         self.read = 0       # pictures whose rows were compared
+        self.digits = 3     # v2 has room for three line numbers at least, and never takes room back
         self.colour = np.array(CARET[self.role], np.uint8)
 
     def background(self):
@@ -129,7 +130,8 @@ class Screen:
         left = None if column is None else x - column * w
         digits = max(1, len(str(text.count(b"\n") + 1)))
         if self.role == "v2":
-            digits = max(3, digits) - 2     # its gutter has room for three digits at least
+            self.digits = max(self.digits, digits)
+            digits = self.digits - 2
         if left != letters.x + (digits - 1) * w:
             return None     # scrolled sideways, or a character of unknown width
         self.read += 1

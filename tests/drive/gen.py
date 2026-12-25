@@ -12,6 +12,7 @@ GRAPHEMES = ["é", "ü", "ß", "e\u0301", "a\u0308", "o\u20dd", "😀", "👍�
              "🇩🇪", "🇫🇷", "🇩", "漢", "字", "日本", "한", "שלום", "\u0645\u0631", "\u00a0", "\u3000",
              "\U000f1234", "\u200d", "\u0301"]
 SIZES = [(1200, 800), (1200, 800), (800, 600), (640, 200), (1920, 1160), (300, 1000)]
+TINY = [(1, 1), (1, 1), (1, 800), (1200, 1), (30, 20), (400, 18), (400, 50)]
 EXTREME = [(1, 1), (30, 20), (120, 40), (3000, 2000), (8000, 90), (90, 6000), (1919, 1199)]
 
 
@@ -101,6 +102,12 @@ def extreme_window(r):
     return [["resize", *r.choice(EXTREME)], *writing(r)[:3], ["check"], ["resize", *r.choice(SIZES)]]
 
 
+def small_saves(r):
+    """Typing and saving while the window can show next to nothing."""
+    return [["resize", *r.choice(TINY)], ["type", _text(r, 2)], ["save"], ["resize", *r.choice(TINY)],
+            *writing(r)[:2], ["check"], ["resize", *r.choice(SIZES)]]
+
+
 def undo_storm(r):
     return [["key", "ctrl+z", r.choice([30, 200])], ["key", "ctrl+shift+z", r.choice([30, 200])],
             ["key", "ctrl+z", r.randint(1, 40)]]
@@ -141,15 +148,15 @@ def fonts(r):
 
 
 def disk(r):
-    return [["disk", r.choice(["replace", "delete", "readonly", "touch"])], *writing(r)[:2]]
+    return [["disk", r.choice(["replace", "delete", "readonly", "touch", "directory", "directory"])], *writing(r)[:2]]
 
 
 NORMAL = [(writing, 10), (selecting, 4), (undoing, 4), (scripts, 2), (mouse, 2), (brackets, 2), (cover, 1)]
 HOSTILE = [(writing, 5), (selecting, 3), (undoing, 2), (scripts, 2), (mouse, 3), (key_flood, 3),
-           (resize_storm, 2), (extreme_window, 1), (undo_storm, 2), (paste_sized, 1),
+           (resize_storm, 2), (extreme_window, 1), (small_saves, 2), (undo_storm, 2), (paste_sized, 1),
            (wheel_while_typing, 2), (save_while_typing, 3), (focus_games, 1), (fonts, 1), (cover, 1)]
 
-DISK = [(writing, 4), (disk, 3), (undoing, 1), (save_while_typing, 1)]
+DISK = [(writing, 4), (disk, 3), (undoing, 1), (save_while_typing, 1), (small_saves, 1)]
 TABLES = {"normal": NORMAL, "hostile": HOSTILE, "disk": DISK}
 
 
@@ -157,13 +164,20 @@ def make(seed, *, bursts=14, files=None, mode=None):
     r = random.Random(f"session/{seed}")
     name = r.choice(files or [n for n in FILES for _ in range(1 if n in ("many-lines", "long-line",
                                                                        "long-solid") else 3)])
-    mode = mode or r.choice(["normal", "normal", "hostile", "hostile", "disk"])
+    mode = mode or r.choice(["normal", "normal", "hostile", "hostile", "disk", "disk"])
     table = TABLES[mode]
     steps = []
     for _ in range(r.randint(bursts // 2, bursts)):
         burst = r.choices([f for f, _ in table], [w for _, w in table])[0]
         steps += [*burst(r), ["check"]]
     steps += r.choice([[], [], [["idle"]], [["reopen"], *writing(r), ["check"]], [["close-save"]],
-                       [["repaint"]], [["close-dirty"], ["check"]]])
-    return {"seed": seed, "mode": mode, "file": name, "size": list(r.choice(SIZES)), "steps": steps}
+                       [["resize", *r.choice(TINY)], ["close-save"]],
+                       [["resize", *r.choice(TINY)], ["close-dirty"], ["check"]], [["repaint"]], [["close-dirty"], ["check"]]])
+    case = {"seed": seed, "mode": mode, "file": name, "size": list(r.choice(SIZES)), "steps": steps}
+    if mode == "disk" and r.random() < .4:
+        case["start"] = r.choice(["absent", "absent", "taken", "no-directory"])
+    if r.random() < .25:
+        case["early"] = sorted([r.randint(0, 250), *r.choice(TINY + SIZES + EXTREME)]
+                               for _ in range(r.randint(1, 12)))
+    return case
 

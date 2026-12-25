@@ -2,7 +2,8 @@
 
 Input is XTest, so the editor sees what a keyboard and a mouse would send. The sandbox, the
 server cookie and the stop routine are the contract suite's (tests/contract). Everything
-started here is stopped here, by PID. DISPLAY :0 cannot be selected.
+started here is stopped here, by PID. Nothing runs while DISPLAY or WAYLAND_DISPLAY is set, and no
+editor starts except on a display of DISPLAYS with every profile directory in its sandbox.
 """
 
 from contextlib import contextmanager
@@ -18,8 +19,8 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "contract"))
 # The person's session must not be reachable from here, not even by a library default.
-for _name in ("DISPLAY", "WAYLAND_DISPLAY"):
-    os.environ.pop(_name, None)
+if {"DISPLAY", "WAYLAND_DISPLAY"} & os.environ.keys():
+    sys.exit("refused: DISPLAY or WAYLAND_DISPLAY is set. Start with: env -u DISPLAY -u WAYLAND_DISPLAY python3 ...")
 
 import numpy as np  # noqa: E402
 from Xlib import X, XK, Xatom, display as xdisplay, error as xerror, protocol  # noqa: E402
@@ -217,7 +218,17 @@ class Editor:
 
     # -- life ---------------------------------------------------------------------------
 
+    def _private(self):
+        """Refuses a display of somebody else, and a profile outside the sandbox."""
+        env = self.sandbox._env
+        homes = [k for k in ("HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME",
+                             "XDG_RUNTIME_DIR") if not Path(env.get(k, "/")).is_relative_to(self.sandbox.root)]
+        if self.server.number not in DISPLAYS or env.get("DISPLAY") != self.server.name or \
+                "WAYLAND_DISPLAY" in env or homes:
+            raise DriveError(f"refused to start on {env.get('DISPLAY')!r}, outside the sandbox: {homes}")
+
     def start(self, path, *, timeout=20.0, paints=True):
+        self._private()
         log = (self.logs / f"stderr-{self.launches}").open("wb")
         self.launches += 1
         begun = time.monotonic()
@@ -442,6 +453,16 @@ class Editor:
         ticks = os.sysconf("SC_CLK_TCK")
         return ((int(fields[11]) + int(fields[12])) / ticks,
                 int(fields[21]) * os.sysconf("SC_PAGE_SIZE"), int(fields[17]))
+
+    def run_time(self):
+        """Seconds all threads have run, exact to the switch, unlike the ticks of usage()."""
+        total = 0
+        for task in Path(f"/proc/{self.process.pid}/task").glob("*/schedstat"):
+            try:
+                total += int(task.read_text().split()[0])
+            except (FileNotFoundError, ProcessLookupError):     # that thread has ended
+                pass
+        return total / 1e9
 
     def reports(self):
         """Sanitizer output and failed assertions, from the log files and stderr."""

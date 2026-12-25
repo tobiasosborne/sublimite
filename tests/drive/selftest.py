@@ -17,7 +17,7 @@ import sys
 
 import attack
 from attack import GROWTH, SCRATCH, calibrate, play, shrink
-from drive import Editor, Server, die_with_parent, target_for
+from drive import DriveError, Editor, Server, die_with_parent, target_for
 from gen import make
 
 STEPS = [["type", "one two"], ["key", "Return", 1], ["check"], ["key", "Left", 3],
@@ -108,6 +108,23 @@ def cutting(server, target):
     yield from broken(server, Path(__file__).with_name("broken.c"), Path("build/drive"))
 
 
+def guards(server, target):
+    """The driver refuses the person's session: a set display, and a display not its own."""
+    ran = subprocess.run([sys.executable, "-B", "-c", "import drive"], cwd=Path(__file__).parent,
+                         env={**os.environ, "DISPLAY": ":0"}, capture_output=True, text=True)
+    yield "DISPLAY is set", ran.returncode != 0 and "refused" in ran.stderr, ran.stderr or "it went on"
+    editor, number = Editor(server, target, SCRATCH), server.number
+    try:
+        server.number = 0
+        editor.start(editor.work / "x")
+        yield "another display", False, "it started"
+    except DriveError as error:
+        yield "another display", True, error
+    finally:
+        server.number = number
+        editor.close()
+
+
 def part(job):
     name, role, exe = job
     die_with_parent()
@@ -117,7 +134,8 @@ def part(job):
     out = []
     try:
         calibrate(server, target)
-        for name, good, note in {"simple": simple, "plants": plants, "cutting": cutting}[name](server, target):
+        parts = {"simple": simple, "plants": plants, "cutting": cutting, "guards": guards}
+        for name, good, note in parts[name](server, target):
             out.append(good)
             print(f"{'ok  ' if good else 'FAIL'} {name}: {str(note).splitlines()[0]}"[:240], flush=True)
     finally:
@@ -131,11 +149,11 @@ def main():
     parser.add_argument("--role", default="v2", choices=["v1", "v2"])
     args = parser.parse_args()
     SCRATCH.mkdir(mode=0o700, exist_ok=True)
-    with multiprocessing.get_context("spawn").Pool(3) as pool:
-        results = sum(pool.map(part, [(n, args.role, args.exe) for n in ("simple", "plants", "cutting")],
+    with multiprocessing.get_context("spawn").Pool(4) as pool:
+        results = sum(pool.map(part, [(n, args.role, args.exe) for n in ("simple", "plants", "cutting", "guards")],
                                chunksize=1), [])
     print(f"{sum(results)} of {len(results)} as expected")
-    return int(not all(results) or len(results) != len(PLANTS) + 4)
+    return int(not all(results) or len(results) != len(PLANTS) + 6)
 
 
 if __name__ == "__main__":

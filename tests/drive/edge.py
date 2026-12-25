@@ -15,6 +15,7 @@ import time
 
 from attack import SCRATCH, difference
 from drive import Editor, Server, die_with_parent, target_for
+import questions
 
 BIG = 100_000_000
 
@@ -318,7 +319,9 @@ def new_name(editor):
 
 
 ALL = [big_file, big_line, key_storm, undo_run, resize_typing, held_key, save_typing, quit_saving, early_resize,
-       small_window, held_arrow, fast_saves, hidden_indent, quick_click, write_protected, new_name]
+       small_window, held_arrow, fast_saves, hidden_indent, quick_click, write_protected, new_name,
+       *questions.ALL]
+ENDED = {quit_saving, early_resize, *questions.ENDED}     # these end the editor themselves
 
 
 def one(job):
@@ -333,11 +336,13 @@ def one(job):
     try:
         try:
             wrong, note = play(editor)
+        except questions.Wrong as error:
+            wrong, note = str(error), []
         except Exception as error:
             wrong, note = f"{type(error).__name__}: {error}", []
         if editor.process and editor.process.poll() is None:
             editor.screenshot(out / f"{name}.png")
-        elif not wrong and name not in ("quit_saving", "early_resize"):
+        elif not wrong and play not in ENDED:
             wrong = "it ended"
         reports = editor.reports()
         if reports:
