@@ -26,6 +26,13 @@ static savectl_err of_journal(journal_err e)
 static savectl_err checkpoint(void *ctx, const journal_target *target, journal_request **out)
 {
     app_buffer *b = ctx;
+    journal_target recorded;
+    /* Until a recovered text is one of a file again the journal goes on
+     * naming the version it was typed over: the next start decides anew. */
+    if (b->beside || b->state == BUF_OPENING) {
+        app_target_of(&b->binding, &recorded);
+        target = &recorded;
+    }
     app_result r = app_checkpoint(b, target, savectl_get_model(b->ctl).saved_id, out);
     switch (r.status) {
     case APP_OK: return SAVECTL_OK;
@@ -59,9 +66,19 @@ static savectl_err fence(void *ctx, uint64_t token, os_identity incoming)
 {
     const app_buffer *b = ctx;
     (void)token;
-    (void)incoming;
+    if (b->a->saving.b == b) b->a->saving.incoming = incoming;
     /* A recovered save has either renamed or will not. */
     return b->a->saving.b == b && dependent(b, &b->a->saving.accept) ? SAVECTL_UNSUPPORTED : SAVECTL_OK;
+}
+
+/* b's text is the file of its last destination. */
+static void installed(app_buffer *b, const file_expectation *is)
+{
+    memcpy(b->binding.path, b->open_path, sizeof b->binding.path);
+    b->binding.expectation = *is;
+    b->leans = true;
+    if (b->beside) b->why = app_why(APP_ORIGIN_NONE, 0);
+    b->beside = false;
 }
 
 static void release_fence(void *ctx, uint64_t token, savectl_settlement how)
@@ -70,8 +87,7 @@ static void release_fence(void *ctx, uint64_t token, savectl_settlement how)
     (void)token;
     if (how.result == SAVECTL_INSTALLED) {
         b->key = how.installed.key;
-        b->binding.expectation = (file_expectation){ FILE_PRESENT, how.installed.stat };
-        b->leans = true;
+        installed(b, &(file_expectation){ FILE_PRESENT, how.installed.stat });
         b->apart = false;
     }
     b->settled = true;
@@ -84,7 +100,7 @@ app_diagnosis app_save_attach(app_buffer *b)
     if (b->edit) edit_read(b->edit, &at);
     savectl_options o = { .session = { b, checkpoint, fence, release_fence }, .pool = a->pool,
                           .reserve = a->reserve, .log = a->log, .source = b->source,
-                          .binding = b->binding.path[0] ? &b->binding : NULL, .buffer_id = b->owner,
+                          .binding = b->binding.path[0] && !b->beside ? &b->binding : NULL, .buffer_id = b->owner,
                           .current_id = at.content_id, .saved_id = b->saved_id };
     journal_target intended;
     file_target now = b->binding;
@@ -197,7 +213,9 @@ app_result app_save_close(app_buffer *b, bool discard)
 static void look_run(work_ctx *w)
 {
     app_save_job *j = w->arg;
-    j->err = file_expectation_observe_path(j->b->binding.path, &j->found, &j->native);
+    /* A text beside its file never replaces one: a name that is free. */
+    if (j->b->beside) j->err = app_beside_name(j->b->binding.path, j->to, &j->found, &j->native);
+    else j->err = file_expectation_observe_path(j->to, &j->found, &j->native);
     if (j->err == FILE_OK && j->found.presence == FILE_PRESENT && j->found.stat.kind != OS_KIND_FILE)
         j->err = FILE_ERR_NOTREG;   /* no answer makes it one */
 }
@@ -205,8 +223,27 @@ static void look_run(work_ctx *w)
 static void write_run(work_ctx *w)
 {
     app_save_job *j = w->arg;
-    j->err = file_save_write(j->b->binding.path, j->text, &j->accept, 0, NULL, &j->out);
+    j->err = file_save_write(j->to, j->text, &j->accept, 0, NULL, &j->out);
     j->native = j->out.oserr;
+}
+
+/* The file at the destination is the admitted text, whole, and in the
+ * directory for good: its inode, its length and the CRC of all its bytes. */
+static void prove_run(work_ctx *w)
+{
+    app_save_job *j = w->arg;
+    const piece_view *text = piece_snapshot_view(j->admitted);
+    file_witness is = { j->incoming.volume, j->incoming.index[0], j->incoming.index[1], piece_length(text), 0 };
+    piece_iter it;
+    piece_iter_init(&it, text, 0);
+    const uint8_t *p;
+    for (size_t n; (n = piece_iter_next(&it, &p)) != 0;) is.content_crc32c = file_crc32c(is.content_crc32c, p, n);
+    file_temp t = { .state = FILE_TEMP_EMPTY };
+    j->err = file_temp_recover(&t, j->to, &is, &j->native);
+    if (j->err != FILE_OK) return;
+    j->err = file_temp_retry_barrier(&t, &j->out);
+    j->native = j->out.oserr;
+    file_temp_discard(&t);
 }
 
 /* True when the job has ended. A refused submit is repeated. */
@@ -232,6 +269,7 @@ app_result app_save_request(app_buffer *b, unsigned consent)
     if (a->saving.b) return app_refuse_app(APP_ERR_BUSY);
     if (b->save != APP_SAVE_HELD) consent &= ~(unsigned)APP_CONSENT_REPLACE;
     a->saving = (app_save_job){ .b = b, .step = SAVE_SETTLE, .consent = consent };
+    memcpy(a->saving.to, b->binding.path, sizeof a->saving.to);
     b->resolves = 0;
     b->save = APP_SAVE_RUNNING;
     b->save_why = app_why(APP_ORIGIN_NONE, 0);
@@ -262,6 +300,7 @@ static void end(app *a, app_save_state state, app_diagnosis why)
     } else {
         app_send_refused(a, &b->save_call, why);
     }
+    if (j->admitted) piece_snapshot_release(j->admitted);
     *j = (app_save_job){ 0 };
     a->moved = true;
 }
@@ -293,6 +332,11 @@ static void looked(app *a)
         return;
     }
     j->needs = APP_CONSENT_NONE;
+    if (b->beside) {
+        j->accept = j->found;
+        go(a, SAVE_COVER);
+        return;
+    }
     if (!same(&b->binding.expectation, &j->found)) j->needs |= APP_CONSENT_REPLACE;
     if (j->found.presence == FILE_PRESENT && !(j->found.stat.perm & 0200u)) j->needs |= APP_CONSENT_PROTECTED;
     if (j->needs & APP_CONSENT_REPLACE) app_cover_due(b);   /* its file no longer brings the text back */
@@ -317,6 +361,17 @@ static bool other_version(const app *a)
            !same(known, &a->saving.accept);
 }
 
+/* The save would take the bytes of another text: ended, naming that one. */
+static bool refused_for_another(app *a)
+{
+    const app_buffer *other = dependent(a->saving.b, &a->saving.accept);
+    if (!other) return false;
+    app_diagnosis why = app_why(APP_ORIGIN_APP, APP_ERR_OTHER_DEPENDENT);
+    why.blocker = other->owner;
+    fail(a, why);
+    return true;
+}
+
 static void admit(app *a)
 {
     app_save_job *j = &a->saving;
@@ -328,20 +383,15 @@ static void admit(app *a)
             return;
         }
     }
-    if (other_version(a)) {
+    if (!b->beside && other_version(a)) {
         go(a, SAVE_REPLACE);
         return;
     }
-    const app_buffer *other = dependent(b, &j->accept);
-    if (other) {
-        app_diagnosis why = app_why(APP_ORIGIN_APP, APP_ERR_OTHER_DEPENDENT);
-        why.blocker = other->owner;
-        fail(a, why);
-        return;
-    }
+    if (refused_for_another(a)) return;
     edit_boundary at;
     if (edit_read(b->edit, &at) != EDIT_IDLE) return;   /* it ends by itself */
     file_target to = b->binding;
+    memcpy(to.path, j->to, sizeof to.path);
     to.expectation = j->accept;
     savectl_err e = savectl_save_request(b->ctl, &(savectl_request){
         .snapshot = at.snapshot, .destination = &to, .content_id = at.content_id,
@@ -361,6 +411,10 @@ static void admit(app *a)
     }
     edit_save_boundary(b->edit, EDIT_SAVE_CAPTURED);
     b->marked = true;
+    memcpy(b->open_path, j->to, sizeof b->open_path);
+    if (j->admitted) piece_snapshot_release(j->admitted);
+    j->admitted = piece_snapshot_retain(at.snapshot);
+    j->content_id = at.content_id;
     j->token = m.request_id;
     app_reply r;
     app_reply_begin(&r, b->save_call.id, "ADMITTED");
@@ -389,6 +443,12 @@ static void replace(app *a)
     else go(a, SAVE_ADMIT);
 }
 
+/* These end without a record. */
+static bool by_itself(savectl_phase p)
+{
+    return p == SAVECTL_WRITING || p == SAVECTL_VERIFYING_FD || p == SAVECTL_DIRSYNC_RETRY;
+}
+
 static void ran(app *a)
 {
     app_save_job *j = &a->saving;
@@ -398,10 +458,13 @@ static void ran(app *a)
         end(a, APP_SAVE_SAVED, app_why(APP_ORIGIN_NONE, 0));
         return;
     }
+    if (app_journal_down(a) && m.phase == SAVECTL_FINISHING) {
+        go(a, SAVE_PROVE);      /* only its records are missing, and there are none now */
+        return;
+    }
     app_result r = unwind(b);
     if (r.status == APP_WAIT) {
-        /* What follows the rename are records, and there are none now. */
-        if (app_journal_down(a) && m.phase != SAVECTL_WRITING) fail(a, app_journal_why(a));
+        if (app_journal_down(a) && !by_itself(m.phase)) fail(a, app_journal_why(a));
         return;
     }
     if (m.failure.error == SAVECTL_CHANGED && r.status == APP_OK) {
@@ -430,8 +493,9 @@ static void written(app *a)
     }
     if (j->err == FILE_OK || j->err == FILE_ERR_DIRSYNC) {
         /* Our bytes are in place, and the journal does not know. */
-        b->binding.expectation = j->out.installed;
-        b->leans = b->apart = true;
+        memcpy(b->open_path, j->to, sizeof b->open_path);
+        installed(b, &j->out.installed);
+        b->apart = true;
         app_cover_due(b);
     }
     if (j->err != FILE_OK) {
@@ -446,10 +510,31 @@ static void written(app *a)
     end(a, APP_SAVE_SAVED, app_why(APP_ORIGIN_NONE, 0));
 }
 
+/* The user's text is in the file, and what savectl still owes is a record:
+ * it writes that at the next save or at the end. */
+static void proved(app *a)
+{
+    app_save_job *j = &a->saving;
+    app_buffer *b = j->b;
+    if (j->err != FILE_OK) {
+        j->consent &= ~(unsigned)APP_CONSENT_REPLACE;   /* it was for another version */
+        go(a, SAVE_LOOK);
+        return;
+    }
+    installed(b, &j->out.installed);
+    b->apart = true;
+    app_cover_due(b);
+    if (b->marked) edit_save_boundary(b->edit, EDIT_SAVE_INSTALLED);
+    b->marked = false;
+    b->saved_id = j->content_id;
+    end(a, APP_SAVE_SAVED, app_why(APP_ORIGIN_NONE, 0));
+}
+
 static void write_direct(app *a)
 {
     app_save_job *j = &a->saving;
     if (!j->text) {
+        if (refused_for_another(a)) return;
         edit_boundary at;
         edit_phase phase = edit_read(j->b->edit, &at);
         j->text = piece_snapshot_retain(at.snapshot);
@@ -509,6 +594,9 @@ static void step(app *a)
     case SAVE_RUN:
         if (stranded(a)) go(a, SAVE_DIRECT);
         else ran(a);
+        return;
+    case SAVE_PROVE:
+        if (job_done(a, prove_run)) proved(a);
         return;
     case SAVE_DIRECT: write_direct(a); return;
     }

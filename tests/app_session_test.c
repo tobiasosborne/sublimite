@@ -441,12 +441,234 @@ static void second_start(void)
     client_kill(&c);
 }
 
+/* ---- a file that another program has written since ----------------------- */
+
+/* Unsaved "1alpha\n" over a.txt, killed; the owner. */
+static uint64_t left_unsaved(client *c, const char *a)
+{
+    file_put(a, "alpha\n", 6);
+    client_start(c);
+    uint64_t o = open_path(c, a);
+    type(c, "1");
+    quiet();                /* the journal has the text by value */
+    client_kill(c);
+    return o;
+}
+
+/* The file first and shown, then the text, which is nobody's in a file. */
+static void both(client *c, const char *a, const char *in_file, uint64_t o, const char *text)
+{
+    entry f = entry_at(c, 0), t = entry_at(c, 1);
+    CHECK(f.count == 2 && !strcmp(f.kind, "BOUND") && !strcmp(f.path, a) && f.active == f.owner);
+    CHECK(t.owner == o && !strcmp(t.kind, "RECOVERED") && !strcmp(t.path, a));
+    text_is(c, f.owner, in_file);
+    text_is(c, o, text);
+    CHECK(!dirty(c, f.owner) && dirty(c, o));
+    CHECK(file_is(a, in_file, strlen(in_file)));
+}
+
+static void equal_bytes(void)
+{
+    client c;
+    client_paths(&c, "equal-bytes");
+    const char *a = client_file(&c, "a.txt"), *b = client_file(&c, "b.txt");
+    (void)left_unsaved(&c, a);
+    file_put(b, "1alpha\n", 7);
+    CHECK(rename(b, a) == 0);
+    client_start(&c);
+    uint64_t o = only(&c, a);
+    text_is(&c, o, "1alpha\n");
+    CHECK(!dirty(&c, o));
+    type(&c, "2");
+    saves(&c);              /* without a question */
+    CHECK(file_is(a, "21alpha\n", 8));
+    client_quit(&c);
+    CHECK(!there(&c));
+}
+
+static void newer_file(void)
+{
+    client c;
+    client_paths(&c, "newer-file");
+    const char *a = client_file(&c, "a.txt"), *r1 = client_file(&c, "a.txt.recovered"),
+               *r2 = client_file(&c, "a.txt.recovered-2");
+    uint64_t o = left_unsaved(&c, a);
+    file_put(a, "theirs\n", 7);
+    file_put(r1, "taken\n", 6);
+    client_start(&c);
+    both(&c, a, "theirs\n", o, "1alpha\n");
+    /* Any number of starts, after a kill and after an ordinary end. */
+    client_restart(&c);
+    both(&c, a, "theirs\n", o, "1alpha\n");
+    client_quit(&c);
+    CHECK(there(&c));
+    client_start(&c);
+    both(&c, a, "theirs\n", o, "1alpha\n");
+    (void)hear(&c, ask(&c, "SWITCH %u", o), "SELECTED");
+    type(&c, "2");          /* it is a text like any other */
+    client_restart(&c);
+    text_is(&c, o, "21alpha\n");
+    (void)hear(&c, ask(&c, "SWITCH %u", o), "SELECTED");
+    saves(&c);
+    CHECK(file_is(a, "theirs\n", 7) && file_is(r1, "taken\n", 6) && file_is(r2, "21alpha\n", 8));
+    entry e = entry_at(&c, 1);
+    CHECK(e.count == 2 && e.owner == o && !strcmp(e.kind, "BOUND") && !strcmp(e.path, r2) && !dirty(&c, o));
+    type(&c, "3");
+    saves(&c);              /* from now on in its own file */
+    CHECK(file_is(r2, "321alpha\n", 9));
+    client_quit(&c);
+    CHECK(!there(&c));
+}
+
+/* Another program takes the name between the look and the rename. */
+static void name_taken(void)
+{
+    client c;
+    client_paths(&c, "name-taken");
+    const char *a = client_file(&c, "a.txt"), *r1 = client_file(&c, "a.txt.recovered"),
+               *r2 = client_file(&c, "a.txt.recovered-2");
+    uint64_t o = left_unsaved(&c, a);
+    file_put(a, "theirs\n", 7);
+    client_start(&c);
+    (void)hear(&c, ask(&c, "SWITCH %u", o), "SELECTED");
+    uint64_t waiting = atomic_load(&script->rename_waiting);
+    gate(&script->hold_rename, 1);
+    uint64_t id = ask(&c, "SAVE");
+    (void)hear(&c, id, "ADMITTED");
+    until(&script->rename_waiting, waiting + 1);
+    file_put(r1, "just now\n", 9);
+    gate(&script->hold_rename, 0);
+    (void)hear(&c, id, "ADMITTED");     /* under another name */
+    (void)hear(&c, id, "SAVED");
+    CHECK(file_is(r1, "just now\n", 9) && file_is(r2, "1alpha\n", 7) && file_is(a, "theirs\n", 7));
+    client_quit(&c);
+    CHECK(!there(&c));
+}
+
+/* No place for it: the reason, and the text stays, also over a restart. */
+static void no_room_beside(void)
+{
+    client c;
+    client_paths(&c, "no-room-beside");
+    char dir[600], a[620], r1[640];
+    (void)snprintf(dir, sizeof dir, "%s/sub", c.dir);
+    (void)snprintf(a, sizeof a, "%s/a.txt", dir);
+    (void)snprintf(r1, sizeof r1, "%s.recovered", a);
+    CHECK(mkdir(dir, 0700) == 0);
+    uint64_t o = left_unsaved(&c, a);
+    file_put(a, "theirs\n", 7);
+    CHECK(chmod(dir, 0500) == 0);
+    for (int start = 0; start < 2; start++) {
+        client_start(&c);
+        (void)hear(&c, ask(&c, "SWITCH %u", o), "SELECTED");
+        uint64_t id = ask(&c, "SAVE");
+        (void)hear(&c, id, "ADMITTED");
+        CHECK(!strcmp(hear(&c, id, "SAVE_FAILED")->field[6], "E_ACCESS"));
+        text_is(&c, o, "1alpha\n");
+        CHECK(dirty(&c, o));
+        client_kill(&c);
+    }
+    CHECK(chmod(dir, 0700) == 0);
+    client_start(&c);
+    both(&c, a, "theirs\n", o, "1alpha\n");
+    (void)hear(&c, ask(&c, "SWITCH %u", o), "SELECTED");
+    saves(&c);
+    CHECK(file_is(r1, "1alpha\n", 7) && file_is(a, "theirs\n", 7));
+    client_quit(&c);
+    CHECK(!there(&c));
+}
+
+static void beside_given_up(void)
+{
+    client c;
+    client_paths(&c, "beside-given-up");
+    const char *a = client_file(&c, "a.txt");
+    uint64_t o = left_unsaved(&c, a);
+    file_put(a, "theirs\n", 7);
+    client_start(&c);
+    (void)hear(&c, ask(&c, "SWITCH %u", o), "SELECTED");
+    (void)hear(&c, ask(&c, "CLOSE_DISCARD"), "CLOSED");
+    client_restart(&c);
+    text_is(&c, only(&c, a), "theirs\n");
+    client_quit(&c);
+    CHECK(!there(&c) && file_is(a, "theirs\n", 7));
+}
+
+/* The file is gone: unsaved text under its name, as if it had never been. */
+static void file_gone(void)
+{
+    client c;
+    client_paths(&c, "file-gone");
+    const char *a = client_file(&c, "a.txt");
+    uint64_t o = left_unsaved(&c, a);
+    CHECK(unlink(a) == 0);
+    client_start(&c);
+    CHECK(only(&c, a) == o && dirty(&c, o) && !strcmp(entry_at(&c, 0).kind, "BOUND"));
+    text_is(&c, o, "1alpha\n");
+    client_quit(&c);
+    CHECK(there(&c));
+}
+
+/* The kill came in a save, before or behind its rename, and then another
+ * program wrote the file. */
+static void newer_after_save(void)
+{
+    for (int behind = 0; behind < 2; behind++) {
+        client c;
+        client_paths(&c, "newer-after-save");
+        const char *a = client_file(&c, "a.txt"), *own = client_file(&c, "a.txt.recovered");
+        file_put(a, "alpha\n", 6);
+        client_start(&c);
+        uint64_t o = open_path(&c, a);
+        type(&c, "1");
+        quiet();
+        uint64_t waiting = atomic_load(&script->rename_waiting);
+        gate(&script->hold_rename, 1);
+        (void)hear(&c, ask(&c, "SAVE"), "ADMITTED");
+        until(&script->rename_waiting, waiting + 1);
+        if (behind) {
+            uint64_t syncing = atomic_load(&script->sync_waiting);
+            gate(&script->hold_sync, 1);
+            gate(&script->hold_rename, 0);
+            until(&script->sync_waiting, syncing + 1);
+            CHECK(file_is(a, "1alpha\n", 7));
+        }
+        client_kill(&c);
+        gate(&script->hold_rename, 0);
+        gate(&script->hold_sync, 0);
+        file_put(a, "theirs\n", 7);
+        for (int start = 0; start < 2; start++) {
+            client_start(&c);
+            if (behind && entry_at(&c, 0).count == 1) {
+                /* FINISHED was in the image: the text had been saved. */
+                text_is(&c, only(&c, a), "theirs\n");
+            } else {
+                both(&c, a, "theirs\n", o, "1alpha\n");
+            }
+            client_kill(&c);
+        }
+        client_start(&c);
+        if (entry_at(&c, 0).count == 2) {
+            (void)hear(&c, ask(&c, "SWITCH %u", o), "SELECTED");
+            saves(&c);
+            CHECK(file_is(own, "1alpha\n", 7));
+        }
+        CHECK(file_is(a, "theirs\n", 7));
+        (void)fprintf(stderr, "behind %d: %zu entries\n", behind, entry_at(&c, 0).count);
+        client_quit(&c);
+        CHECK(!there(&c));
+    }
+}
+
 int main(int argc, char **argv)
 {
     static const struct { const char *name; void (*run)(void); } tests[] = {
         { "typing", typing }, { "mode_changed", mode_changed }, { "several", several }, { "caret", caret },
         { "draft", draft }, { "draft_in_save", draft_in_save }, { "damaged", damaged }, { "full", full },
         { "refused_start", refused_start }, { "second_start", second_start },
+        { "equal_bytes", equal_bytes }, { "newer_file", newer_file }, { "name_taken", name_taken },
+        { "no_room_beside", no_room_beside }, { "beside_given_up", beside_given_up }, { "file_gone", file_gone },
+        { "newer_after_save", newer_after_save },
     };
     app_script_map();
     for (size_t i = 0; i < sizeof tests / sizeof *tests; i++) {

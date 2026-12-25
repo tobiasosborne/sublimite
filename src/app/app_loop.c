@@ -65,7 +65,7 @@ static app_result observe_list(app *a, app_call *call)
         for (size_t i = 0; i < a->tabs.count; i++) {
             const app_buffer *b = app_buffer_find(a, a->tabs.owner[i]);
             const char *path = b ? b->binding.path : "";
-            const char *kind = a->tabs.draft[i] ? "UNRESOLVED" : path[0] ? "BOUND" : "UNTITLED";
+            const char *kind = a->tabs.draft[i] ? "UNRESOLVED" : b && b->beside ? "RECOVERED" : path[0] ? "BOUND" : "UNTITLED";
             app_reply_begin(&r, call->id, "ENTRY");
             app_reply_u64(&r, a->tabs.owner[i]);
             app_reply_text(&r, kind);

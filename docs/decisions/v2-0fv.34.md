@@ -51,11 +51,15 @@ Compaction waits for rotation (v2-0fv.30). The preview (v2-g1m) is described at 
   the journal by value before its file is replaced. Up to 64 KiB (G, `JOURNAL_SELF_CONTAINED_LIMIT`): an image cannot be
   rotated yet, so a larger one would only fill it. A larger text is saved without cover.
 * **Dependents are refused** (`OTHER_DEPENDENT`, naming the owner): a save whose rename takes the bytes of another mapped
-  text, or of a draft that failed only for lack of memory. Asked at admission and again in the fence. Two mapped hard
+  text, or of a draft that failed only for lack of memory. Asked at admission, in the fence and before a direct save. Two mapped hard
   links therefore save only after the other text is closed. The peer checkpoint of v2-27l's duty 2 has no caller.
+* **A journal that fails behind the rename** does not make the save fail. savectl then stands in FINISHING, where only
+  records are missing. The app proves the file by itself (`SAVE_PROVE`): the inode that the fence was told, the length
+  and the CRC of the whole admitted text, through `file_temp_recover`. Without the proof the file is looked at anew.
 * **Without a journal a save still works**: `SAVE_DIRECT` is `file_save_write`, with the same look and answers. The
   controller is then `apart` (it does not know the installed version) and is replaced at the next save.
-  If the program is killed before the journal works again, the text comes back as unsaved: no record tells of the save.
+  A kill before the journal works again loses nothing: the next start finds the file's bytes equal. Undo in such a text
+  still names the replaced file; after more typing a kill can leave it a draft. The move into RAM ends that road.
 * **`app_save_controllers` runs before everything that waits**, once a turn: a controller that stops signals nobody.
 * **The journal's repair is asked for in every state but HEALTHY and RECOVERING.** A torn frame is tried again once per
   event. Writeback loss, an uncertain name and a pending parent are tried 5 s (G) after a failed attempt, since an attempt
@@ -70,15 +74,27 @@ Compaction waits for rotation (v2-0fv.30). The preview (v2-g1m) is described at 
 
 * **One lasting image**, `session.journal`. It is opened through `journal_recover` on a worker; the loop runs meanwhile
   and `app_session_checking` gives the path, the bytes done and the size. Commands of the stream wait in their FIFO.
-* **The session is delivered in one turn**, so nothing meets half of it. Every text has one of three ends:
+* **The session is delivered in one turn**, so nothing meets half of it. Every text has one of these ends:
 
   | Found | End |
   |---|---|
   | saved, or never typed in, with a file | read from the file again under a new owner; the old one stays in TABS until then |
   | unsaved, or with a save under way | goes on under its own owner, `kept`; a save under way is settled by savectl first |
+  | unsaved, and its file holds another version now | the start rule, below |
   | cannot be rebuilt | a draft: in the journal and in TABS, with the reason, and it can only be discarded |
 
   An empty text without a file has no end: it is dropped.
+* **The start rule** (advisor, 2026-12-25; it replaces section 3 of v2-savectl-without-journal.md). A text that is there,
+  by value or begun empty, while the target is not the recorded version (inode, size, mtime): the bytes are compared on
+  a worker. *Equal*: the text is in the file, which is read as a clean one. *Different*: the file itself is opened and
+  shown, and behind it stands the text, `beside` (LIST: RECOVERED). *Gone or not readable*: unsaved text under its name.
+  * ctime alone tells of a mode or a link too: then the file counts as the recorded one and a save asks, as before.
+  * A text beside its file is one like any other: it can be typed on. The journal goes on naming the version it was
+    typed over, also in a checkpoint, so each start decides anew and nothing records the state.
+  * Its save goes to `NAME.recovered`, then `-2` and on, to the first free name and never over anything: the target is
+    expected absent, which makes the rename exclusive. A name taken in between is passed over. A long NAME is cut
+    between characters. After the save it is the text of that file.
+  * No record has a time, so its label has none.
 * **The reason of a draft** is found by looking at the declared file: FILE_GONE, FILE_CHANGED, FILE_TOUCHED (same bytes as
   far as size and times tell, other ctime), LIMIT, or UNRESOLVED. Opening the draft's file makes a new entry beside it.
 * **A caret** is clamped to the text and snapped by A34's rule, because its VIEW may be older than the text.

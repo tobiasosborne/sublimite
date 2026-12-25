@@ -30,6 +30,7 @@ typedef enum open_step {
     OPEN_BASE, OPEN_TARGET,
     OPEN_LISTED,         /* the TABS decision that names it */
     OPEN_SETTLE,         /* a recovered text: the end of the save it was in */
+    OPEN_COMPARE,        /* and what its file holds now */
     OPEN_DRAFT,          /* a recovered text that cannot be shown: it stays */
     OPEN_FAILED          /* physical retirement, then removal */
 } open_step;
@@ -82,6 +83,23 @@ typedef enum cover_step {
 /* (G) edit.h: the first nonzero identity of an incarnation. */
 #define APP_FIRST_ID UINT64_C(1)
 
+/* What the file of a recovered text is. */
+typedef enum compare_result {
+    COMPARE_NONE,        /* the recorded version, gone, or not to be read */
+    COMPARE_EQUAL,       /* another version, with exactly the text */
+    COMPARE_OTHER
+} compare_result;
+
+/* One at a time. While handle names a job it owns the rest. */
+typedef struct app_compare {
+    app_buffer *b;              /* NULL: idle */
+    work_handle handle;
+    piece_snapshot *text;
+    file_expectation was;       /* as recorded */
+    compare_result got;
+    char path[OS_PATH_MAX];
+} app_compare;
+
 struct app_buffer {
     app *a;
     app_buffer *prev, *next;    /* session order */
@@ -94,10 +112,15 @@ struct app_buffer {
     app_call call;              /* OPENED, then CLOSED */
     journal_request *effect;    /* the open's or close's record or barrier */
     file *acquiring;
-    char open_path[OS_PATH_MAX];
+    char open_path[OS_PATH_MAX];    /* then the destination of the last save */
     uint64_t was;               /* the owner that TABS names until this open is listed */
     bool handed;                /* by a second start: it may name a file to come */
     bool kept;                  /* owner is one of the last run, with unsaved text */
+    bool beside;                /* its file is another version now: binding names what the
+                                 * journal does, and a save goes to a name of its own */
+    bool unasked;               /* the file that a text is beside: nobody waits for it */
+    bool compared;              /* OPEN_COMPARE has its result: */
+    compare_result file_is;
     bool discarded;             /* the user has given the text up */
     bool omitted;               /* the session ends without it */
     uint64_t found_id;          /* the content the edit starts with */
@@ -167,6 +190,7 @@ typedef enum save_step {
     SAVE_ADMIT,          /* a moment at which the controller admits it */
     SAVE_REPLACE,        /* a controller for the version agreed to */
     SAVE_RUN,            /* the controller's transaction */
+    SAVE_PROVE,          /* a worker's proof of what the rename left, without the journal */
     SAVE_DIRECT          /* a worker's write, without the journal */
 } save_step;
 
@@ -179,7 +203,10 @@ typedef struct app_save_job {
     unsigned consent, needs;    /* app_consent */
     file_expectation found;     /* by the look */
     file_expectation accept;    /* the version to replace */
+    char to[OS_PATH_MAX];       /* the destination */
     uint64_t token;             /* of the admitted transaction, else 0 */
+    piece_snapshot *admitted;   /* its text, content_id its content */
+    os_identity incoming;       /* and the inode it renames */
     piece_snapshot *text;       /* SAVE_DIRECT */
     uint64_t content_id;
     bool bookmarked;            /* edit holds the cutoff of a direct write */
@@ -240,6 +267,7 @@ struct app {
 
     app_window *window;         /* NULL: headless */
     app_save_job saving;
+    app_compare comparing;
 
     base_pool entries, files, counts;
     app_buffer *first, *last;
@@ -286,6 +314,13 @@ void app_send_owner(app *a, app_call *call, const char *kind, uint64_t owner);
 void app_send_apply(app *a, app_call *call, const app_buffer *b);
 void app_send_suspended(app *a, app_call *call, app_diagnosis why);   /* interim */
 void app_fail(app *a, app_diagnosis why);
+
+/* ---- app_beside ---- */
+/* What the file at b's binding is to b's tree; false while a worker looks. */
+bool app_compare_step(app_buffer *b, compare_result *out);
+bool app_compare_retire(app_buffer *b);     /* false while its job runs */
+/* The first free name of path's own with .recovered, or -2 and on; a worker's. */
+int app_beside_name(const char *path, char out[OS_PATH_MAX], file_expectation *is, os_err *err);
 
 /* ---- app_session ---- */
 /* Appends one control record; *slot must be empty. OK, WAIT (retry on the

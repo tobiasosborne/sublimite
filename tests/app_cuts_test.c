@@ -131,6 +131,83 @@ static void cuts(unsigned part, bool torn, bool mapped)
         CHECK(!there(&c));
     }
 }
+/* A text beside a file that another program wrote is typed on and saved. The
+ * file keeps its bytes at every step, and the text is in the session or whole
+ * under its own name. */
+static void aside(unsigned part)
+{
+    static const char *const text[] = { "1alpha\n", "21alpha\n" };
+    client c;
+    signal(SIGPIPE, SIG_IGN);
+    for (unsigned at = 1 + part;; at += 4) {
+        client_paths(&c, "aside");
+        const char *a = client_file(&c, "a.txt"), *own = client_file(&c, "a.txt.recovered");
+        file_put(a, "alpha\n", 6);
+        atomic_store(&script->die_at, 0);
+        client_start(&c);
+        uint64_t o = open_path(&c, a);
+        type(&c, "1");
+        quiet();
+        client_kill(&c);
+        file_put(a, "theirs\n", 7);
+        atomic_store(&script->steps, 0);
+        atomic_store(&script->die_at, at);
+        client_start(&c);
+        size_t done = 0;
+        for (; done < 3; done++) {
+            uint64_t id = done == 0 ? ask(&c, "SWITCH %u", o) : done == 1 ? ask(&c, "TYPE %s", "2") : ask(&c, "SAVE");
+            reply r = { 0 };
+            bool heard;
+            do {
+                reply_free(&r);
+                heard = hear_within(&c, &r, CLIENT_PATIENCE_MS);
+            } while (heard && !strcmp(r.kind, "ADMITTED"));
+            if (!heard) break;
+            CHECK(r.id == id && strcmp(r.kind, "REFUSED"));
+            reply_free(&r);
+        }
+        if (done == 3) {
+            atomic_store(&script->die_at, 0);
+            client_quit(&c);
+            (void)fprintf(stderr, "%u steps\n", at);
+            CHECK(at > 10);     /* (P) the records of an open, of a key and of a save */
+            return;
+        }
+        CHECK(client_wait(&c) == 1000 + SIGKILL);
+        atomic_store(&script->steps, 0);
+        atomic_store(&script->die_at, at % 5);
+        client_start(&c);
+        reply r;
+        (void)ask(&c, "LIST");
+        for (bool more = true; more && hear_within(&c, &r, CLIENT_PATIENCE_MS); reply_free(&r))
+            more = strcmp(r.kind, "END");
+        quiet();
+        atomic_store(&script->die_at, 0);
+        client_kill(&c);
+        client_start(&c);
+        CHECK(file_is(a, "theirs\n", 7));
+        bool saved = access(own, F_OK) == 0;
+        CHECK(!saved || file_is(own, text[1], 8));
+        size_t n = entry_at(&c, 0).count, i = 0;
+        entry e = { 0 };
+        while (i < n && (e = entry_at(&c, i)).owner != o) i++;
+        if (i == n) CHECK(saved);
+        else {
+            CHECK(!strcmp(e.path, saved ? own : a) && !strcmp(e.kind, saved ? "BOUND" : "RECOVERED"));
+            CHECK(dirty(&c, o) == !saved);
+            const reply *got = hear(&c, ask(&c, "READ %u %u %u", o, (uint64_t)0, (uint64_t)7), "BYTES");
+            bool typed = got->field[3][0] == '2';
+            CHECK(typed || done < 2);
+            text_is(&c, o, text[typed]);
+            (void)hear(&c, ask(&c, "SWITCH %u", o), "SELECTED");
+            if (!saved) saves(&c);
+            CHECK(file_is(own, text[typed], strlen(text[typed])));
+        }
+        client_quit(&c);
+        CHECK(!there(&c) && file_is(a, "theirs\n", 7));
+    }
+}
+
 static void cuts_0(void) { cuts(0, false, false); }
 static void cuts_1(void) { cuts(1, false, false); }
 static void cuts_2(void) { cuts(2, false, false); }
@@ -144,12 +221,18 @@ static void maps_1(void) { cuts(1, true, true); }
 static void maps_2(void) { cuts(2, false, true); }
 static void maps_3(void) { cuts(3, true, true); }
 
+static void aside_0(void) { aside(0); }
+static void aside_1(void) { aside(1); }
+static void aside_2(void) { aside(2); }
+static void aside_3(void) { aside(3); }
+
 int main(int argc, char **argv)
 {
     static const struct { const char *name; void (*run)(void); } tests[] = {
         { "cuts_0", cuts_0 }, { "cuts_1", cuts_1 }, { "cuts_2", cuts_2 }, { "cuts_3", cuts_3 },
         { "torn_0", torn_0 }, { "torn_1", torn_1 }, { "torn_2", torn_2 }, { "torn_3", torn_3 },
         { "maps_0", maps_0 }, { "maps_1", maps_1 }, { "maps_2", maps_2 }, { "maps_3", maps_3 },
+        { "aside_0", aside_0 }, { "aside_1", aside_1 }, { "aside_2", aside_2 }, { "aside_3", aside_3 },
     };
     app_script_map();
     for (size_t i = 0; i < sizeof tests / sizeof *tests; i++) {

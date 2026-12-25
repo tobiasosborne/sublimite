@@ -296,12 +296,11 @@ static void lost_writes(void)
     /* The end cannot vouch for the image either: it stays. */
     (void)hear(&c, ask(&c, "QUIT"), "SUSPENDED");
     CHECK(access(c.journal, F_OK) == 0);
-    /* No record tells of the save, so the text comes back as unsaved. */
+    /* No record tells of the save, but the file does. */
     client_restart(&c);
     o = open_path(&c, a);
     text_is(&c, o, "ba");
-    CHECK(file_is(a, "ba", 2) && dirty(&c, o));
-    (void)hear(&c, ask(&c, "CLOSE_DISCARD"), "CLOSED");
+    CHECK(file_is(a, "ba", 2) && !dirty(&c, o));
     client_quit(&c);
 }
 
@@ -440,6 +439,14 @@ static void hard_link(void)
     const reply *r = hear(&c, ask(&c, "SAVE"), "REFUSED");
     CHECK(!strcmp(r->field[2], "APP") && !strcmp(r->field[3], "OTHER_DEPENDENT") && num(r, 5) == first);
     CHECK(file_is(l, flat, N) && dirty(&c, second));
+    /* And no less without the journal: the first text could not be saved then. */
+    quiet();
+    gate(&script->torn_appends, 1000000);
+    uint64_t selected = ask(&c, "SWITCH %u", second);   /* torn */
+    refused(&c, ask(&c, "SAVE"), "APP", "OTHER_DEPENDENT");
+    CHECK(file_is(l, flat, N) && dirty(&c, second));
+    gate(&script->torn_appends, 0);
+    hear_both(&c, selected, "SELECTED", ask(&c, "STATUS %u", second), "STATE");
     (void)hear(&c, ask(&c, "SWITCH %u", first), "SELECTED");
     (void)hear(&c, ask(&c, "CLOSE_DISCARD"), "CLOSED");
     (void)hear(&c, ask(&c, "SWITCH %u", second), "SELECTED");
@@ -473,12 +480,80 @@ static void closes_after_save(void)
     CHECK(access(c.journal, F_OK) != 0);
 }
 
+/* The file has the text and the journal cannot say so: the answer is the
+ * file's. The next save does not take our own file for another's. */
+static void journal_breaks_behind(void)
+{
+    for (int lost = 0; lost < 2; lost++) {
+        client c;
+        client_paths(&c, "journal-behind");
+        const char *a = client_file(&c, "a.txt");
+        file_put(a, "a", 1);
+        client_start(&c);
+        uint64_t o = open_path(&c, a);
+        type(&c, "b");
+        uint64_t waiting = atomic_load(&script->rename_waiting);
+        gate(&script->hold_rename, 1);
+        uint64_t id = ask(&c, "SAVE");
+        (void)hear(&c, id, "ADMITTED");
+        until(&script->rename_waiting, waiting + 1);
+        gate(lost ? &script->fail_sync : &script->torn_appends, lost ? 1 : 1000000);
+        gate(&script->hold_rename, 0);
+        (void)hear(&c, id, "SAVED");
+        CHECK(file_is(a, "ba", 2) && !dirty(&c, o));
+        (void)hear(&c, ask(&c, "SAVE"), "SAVED");
+        CHECK(file_is(a, "ba", 2) && !dirty(&c, o));
+        if (lost) {
+            client_kill(&c);
+            client_start(&c);
+            CHECK(!dirty(&c, open_path(&c, a)));
+        } else {
+            gate(&script->torn_appends, 0);
+            type(&c, "c");
+            saves(&c, o);
+            CHECK(file_is(a, "bca", 3) && !dirty(&c, o));
+        }
+        client_quit(&c);
+        CHECK(access(c.journal, F_OK) != 0);
+    }
+}
+
+/* The same moment, but another program has written the file: not saved, and
+ * its version stays until the user agrees. */
+static void foreign_behind(void)
+{
+    client c;
+    client_paths(&c, "foreign-behind");
+    const char *a = client_file(&c, "a.txt");
+    file_put(a, "a", 1);
+    client_start(&c);
+    uint64_t o = open_path(&c, a);
+    type(&c, "b");
+    uint64_t waiting = atomic_load(&script->rename_waiting);
+    gate(&script->hold_rename, 1);
+    uint64_t id = ask(&c, "SAVE");
+    (void)hear(&c, id, "ADMITTED");
+    until(&script->rename_waiting, waiting + 1);
+    uint64_t syncing = atomic_load(&script->sync_waiting);
+    gate(&script->hold_sync, 1);
+    gate(&script->hold_rename, 0);
+    until(&script->sync_waiting, syncing + 1);      /* FINISHED is on its way */
+    CHECK(file_is(a, "ba", 2));
+    file_put(a, "xx", 2);                           /* in place: the inode and size are ours */
+    gate(&script->fail_sync, 1);
+    gate(&script->hold_sync, 0);
+    (void)hear(&c, id, "SAVE_FAILED");
+    CHECK(file_is(a, "xx", 2) && dirty(&c, o));
+    client_kill(&c);
+}
+
 int main(int argc, char **argv)
 {
     static const struct { const char *name; void (*run)(void); } tests[] = {
         { "saved", saved }, { "typed_past", typed_past }, { "foreign", foreign },
         { "changed_behind", changed_behind }, { "protected_file", protected_file },
         { "without_journal", without_journal }, { "typed_without_journal", typed_without_journal }, { "journal_breaks", journal_breaks },
+        { "journal_breaks_behind", journal_breaks_behind }, { "foreign_behind", foreign_behind },
         { "full_disk", full_disk }, { "lost_writes", lost_writes }, { "directory_sync", directory_sync }, { "mapped", mapped }, { "hard_link", hard_link },
         { "closes_after_save", closes_after_save },
     };
