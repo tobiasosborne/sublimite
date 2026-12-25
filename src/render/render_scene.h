@@ -22,12 +22,19 @@ static render_rect render_row_damage(const render_packet *p, uint32_t row)
                                s.clip.width, (uint32_t)(bottom - top)});
 }
 
+static void render_mark_lines(render_scene *s, uint32_t frame, render_rect area)
+{
+    uint32_t *lines = RENDER_WRITE(uint32_t, s->view.line_frames);
+    for (uint32_t i = 0; i < area.height; ++i) lines[area.y + i] = frame;
+    s->view.damage = render_damage_union(s->view.damage, area);
+}
+
 static void render_mark_row(render_scene *s, const render_packet *p, uint32_t row)
 {
     uint32_t *rows = RENDER_WRITE(uint32_t, s->view.row_frames);
     if (rows[row] == p->id.frame) return;
     rows[row] = p->id.frame;
-    s->view.damage = render_damage_union(s->view.damage, render_row_damage(p, row));
+    render_mark_lines(s, p->id.frame, render_row_damage(p, row));
 #ifdef RENDER_TEST_HOOKS
     ++s->drawn_rows;
 #endif
@@ -107,7 +114,8 @@ static render_rc render_apply_scene(render_scene *s, const render_packet *p, ren
     s->scan_ns = 0;
     s->observed_binding = *b;
 #endif
-    s->view.damage = p->damage;
+    s->view.damage = (render_rect){0};
+    for (size_t i = 0; i < p->area_count; ++i) render_mark_lines(s, p->id.frame, p->areas[i]);
     s->view.region = p->region;
     render_patch_scene(s, p);
     *out = s->view;

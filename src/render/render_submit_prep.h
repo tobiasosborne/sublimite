@@ -101,6 +101,14 @@ static render_rc render_copy_row(render *r, const render_source *src, uint32_t r
     return RENDER_OK;
 }
 
+static void render_add_area(render_packet *p, render_rect area)
+{
+    if (!area.width) return;
+    ASSERT(p->area_count < RENDER_AREAS);
+    p->areas[p->area_count++] = area;
+    p->damage = render_damage_union(p->damage, area);
+}
+
 static render_rc render_copy_region(render *r, const render_offer *o, const render_source *src,
                                     render_stage *stage, render_need *need)
 {
@@ -111,7 +119,7 @@ static render_rc render_copy_region(render *r, const render_offer *o, const rend
     case RENDER_KEEP:
         return RENDER_OK;
     case RENDER_REMOVE:
-        p->damage = render_damage_union(p->damage, prior);
+        render_add_area(p, prior);
         return RENDER_OK;
     case RENDER_REPLACE:
         break;
@@ -146,7 +154,8 @@ static render_rc render_copy_region(render *r, const render_offer *o, const rend
     }
     stage->region_pixels = pixels;
     p->region = rect;
-    p->damage = render_damage_union(render_damage_union(p->damage, prior), rect);
+    render_add_area(p, prior);
+    render_add_area(p, rect);
     return RENDER_OK;
 }
 
@@ -228,11 +237,14 @@ static render_rc render_prepare(render *r, const render_bank *bank, const render
     p->offer = *o;
     p->binding = *b;
     p->overscan_count = 0;
-    p->damage = o->layer_damage;
-    if (full || o->background != r->background)
-        p->damage = (render_rect){0, 0, b->client_width, b->client_height};
-    if (!full && render_scroll_changed(o->scroll, r->scroll))
-        p->damage = render_damage_union(render_damage_union(p->damage, o->scroll.clip), r->scroll.clip);
+    p->damage = (render_rect){0};
+    p->area_count = 0;
+    render_add_area(p, full || o->background != r->background ?
+        (render_rect){0, 0, b->client_width, b->client_height} : o->layer_damage);
+    if (!full && render_scroll_changed(o->scroll, r->scroll)) {
+        render_add_area(p, o->scroll.clip);
+        render_add_area(p, r->scroll.clip);
+    }
     for (size_t i = 0; i < o->run_count; ++i) {
         render_strip run = p->runs[i];
         for (uint32_t j = 0; j < run.row_count; ++j) {

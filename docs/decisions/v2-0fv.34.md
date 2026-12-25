@@ -93,6 +93,12 @@ Parts 1 and 2 are complete at commit `b0f70603`. Parts 3 to 5 (recovery, compact
   other threads may still touch is left to the end of the process.
 * **The font size in the row is the one in use**: `config_settings.note` ends before the size, because `--font-size` and
   the limits of the display come after it. Ctrl+0 returns to the size at the start.
+* **A motion's answer is installed when the layout has it, painted or not.** Queued moves are then applied in one go and
+  only the last state is painted. After an accepted frame the window catches up with what is held at that moment, no
+  further, so a key that repeats still gives a frame each time.
+* **A frame draws the lines that changed.** The scene tags pixel lines as it tags rows, from the rows and from up to five
+  areas that change whatever the rows do (layers, old and new clip, old and new region). XShm draws and sends runs of
+  tagged lines; the bounding rectangle stays for a backend that wants one. Presenting still copies the whole pixmap.
 * **`--trace PATH`** records every key's receipt and submit and counts allocations between them, in the shipped binary.
   `check-run` uses it for Law 2 and G1. Without the option nothing is recorded or counted.
 * **Small changes in lower layers**, each with its test: `os_dir_create` (nothing else makes the data directory),
