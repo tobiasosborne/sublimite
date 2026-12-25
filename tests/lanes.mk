@@ -52,6 +52,7 @@ tests/edit_double_test.c := san tsan
 tests/edit_integration_test.c := san tsan
 tests/edit_kill_test.c := san
 tests/edit_real_test.c := san tsan
+tests/edit_savectl_test.c := san
 tests/edit_test.c := san tsan
 tests/file_test.c := san tsan
 tests/find_bench_test.c := san

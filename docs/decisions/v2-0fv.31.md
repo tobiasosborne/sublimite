@@ -52,7 +52,4 @@ The kernel already behaved, so each line was shown red by a mutant of a copy of 
 ## Open
 
 - Needs rotation (2b-3): `FINAL_PENDING` with a lost writeback, and a fresh image that replaces the lost one while a command was open.
-- Needs savectl: the discarded redo with a rejected FINISHED, and a save that embargoes while an undo of the same file runs in
-  another tab.
-- Needs savectl: the way out of a tab that cannot close. After a completed save whose source was then refused, only the user's
-  explicit discard supplies an empty new tree.
+- The three cases that needed savectl are in `v2-27l.md`.
