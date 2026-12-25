@@ -35,8 +35,9 @@ edit-core wip, the signed `savectl.h`); it is never landed itself. Each bead has
 | `t3/wave1-base` 867aca85 | Common starting point for Wave 1 jobs. Never landed. `journal_sync` has A37's payer in the signature, not its crediting. |
 | `t3/implement-x11-platform-window` 3bffca01 | X11 window (v2-4tr.3), in its one fix round, now on Opus: the Codex filter stopped Sol (`docs/briefs/W2-plat-window-sendback.md`). |
 | `t3/implement-journal-writer` 082af9cb | 2b-1 journal writer (v2-0fv.28), in its one fix round on local `t3/land-journal-writer` (`docs/briefs/L2-2b1-journal-writer-sendback.md`, A37). |
-| (no push yet) | Running from `t3/wave1-base`: edit-core finish (v2-4ht, `edit-core-finish.md`), savectl (v2-0fv.32, `L2-4-savectl.md`), minimal L5 (v2-0fv.34, `L5-minimal.md`). Running from v2: font_async (v2-4tr.2), raster (v2-4tr.4). |
-| (not started) | Next in line: keys and commands (v2-4tr.7), app_paint (v2-4tr.6), 2b-2 (v2-0fv.29) once 2b-1's structures stop moving, clipboard (`W2-plat-clipboard.md`) when the window lands. |
+| (no push yet) | Running from `t3/wave1-base`: edit-core finish (v2-4ht, `edit-core-finish.md`), savectl (v2-0fv.32, `L2-4-savectl.md`), minimal L5 (v2-0fv.34, `L5-minimal.md`). Running from v2: raster (v2-4tr.4), app_paint (v2-4tr.6, `W2-app-paint.md`, on top of font_async). |
+| `t3/implement-font-async` 7b89b661 | font_async (v2-4tr.2), finished and merged with v2, in landing review round 1. |
+| (not started) | Next in line: keys and commands (v2-4tr.7), 2b-2 (v2-0fv.29) once 2b-1's structures stop moving, clipboard (`W2-plat-clipboard.md`) when the window lands. |
 | `t3/implement-edit-core` dd58ba7 | edit-core's first pass, already merged into `t3/wave1-base`. |
 | `t3/journal-runtime` a94af15 | Journal runtime from before A28. A source of parts, not a base. |
 | `t3/wip-2b1-append-bench` c0a571e | Append latency bench. **Its default run writes over 1 TB. Do not run or land it as it is.** |
@@ -47,6 +48,7 @@ edit-core wip, the signed `savectl.h`); it is never landed itself. Each bead has
 
 ## Open for Tobias
 
+- Preview window without crash recovery, yes or no? The path and what it throws away went to the advisor on 2026-12-25.
 - v2-b4y: when a mapped source is unverifiable or changed, offer to export what is on screen to a new name?
 
 ## How a landing works
