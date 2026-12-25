@@ -127,9 +127,11 @@ void ej_health(journal *j, journal_condition state) { j->condition = state; }
 edit_journal_info ej_info(const journal *j) { return j->used; }
 void ej_aborting(journal_command *c) { (void)c; } /* its own abort counts */
 
+void ej_doomed(journal *j) { (void)j; }
 bool ej_fresh_image(journal *j)
 {
     j->condition = JOURNAL_HEALTHY;
+    if (j->held) (void)journal_reconcile(j);
     return true;
 }
 

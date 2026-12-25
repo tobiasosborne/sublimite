@@ -107,3 +107,5 @@ millisecond (M)[AC, load 11.4], 41 MiB written of a 64 MiB cap (`journal_bench -
 - **Recovery with an open save** is a start's business (v2-0fv.29). Rotation waits until the save is closed.
 - **The save order across a rotation**: `rotate_then_save` and the kill trace `rotate` save before and after a rotation.
 - **A chmod before and after a rotation** (v2-5ps): `rotate_chmod` and `rotate_proof`.
+- **The edit kernel on a fresh image** (v2-0fv.31, Open): its suite gets a real one now. A command that the loss ended begins
+  again in it, and a FINAL_PENDING whose record was torn when the writeback was lost is adopted once, by its first request.
