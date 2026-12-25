@@ -253,3 +253,28 @@ Still open or new:
 - 12. PAGE_UP in clip mode inside a 10 GiB line inspects 6,578,657 raw bytes. This is over the 5,308,740 that S4 gives for one placement, because the motion walks a page first. It was 14,410,209 at 43ff8ea. It is not a typing path. State a bound for page motions.
 - 13. `layout.c` is 1,849 lines, 11 fewer than before. The larger cut from round 1 (no all-starts table) remains possible.
 - 14. Say in layout.h that all layouts on one reader must be stepped after its wake, and when L5 should use RELABEL rather than DECORATE.
+
+---
+
+# Check of 115ce80
+
+**Verdict: LAND.** M7 and M8 are fixed. No new must-fix. This also covers 14a305b, which changes one comment and one test; `layout.c` is identical.
+
+**M7.** Your rule is right and mine was too weak: a caret that does not move can still need its reveal. `edge2.c`: 0 of 20 RELABEL frames without a caret (5ee58b5: 14). **M8.** `edge.c` gives MORE after the wake is spent. `two0.c` with zero grants loses no wake in release, ASan and TSan.
+
+**Extended oracle.** It sends RELABEL before presentation (waiting, filling, READY), RELABEL of a presented frame (RESTORE, the answer's top and selection), and zero grants. An early RELABEL must give the same top, hscroll and selection as no RELABEL. A late one must move nothing and paint 0 rows. At 5ee58b5 it finds M7 (short texts) and M8 (mapped texts), and it finds each alone when only that fix is reverted. At 115ce80 there is no difference:
+
+| Run | Texts | Edits | RELABEL before / after presentation | Zero grants |
+|---|---|---|---|---|
+| release: short, grid, mapped | 28,741 + 1,104 + 11,609 | 244,067 | 244,446 / 146,578 | 21,134,281 |
+| ASan: short, grid, mapped | 6,935 + 323 + 4,949 | 71,754 | 71,771 / 42,958 | 6,089,175 |
+
+I widened one oracle bound: a RELABEL during the rank read asks for the rank once more, so I allow one rank query per observation.
+
+**Harm.** None found. After a scroll that hides the caret, a RELABEL in the documented form keeps the top and paints 0 cells (`harm.c`). The typing path is unchanged: an EDIT never reused a whole picture, and cells per key equal those at 5ee58b5 (141 to 145 with a shared prefix).
+
+**Cancel, close, begin.** No change in results. A zero-credit step may now release an abandoned reader's snapshot, on the UI thread as before. Close and begin retire the reader themselves.
+
+**Suite.** At 14a305b `layout_test` passes in release, ASan and TSan, its E11 cases 25 times each, and Law 2 passes. The old M8 test did fail here once, under ASan. The new one has no such race: the single worker sends earlier wakes before it takes the held job. It fails when M8 is reverted, and `relabel_follow` fails when M7 is reverted.
+
+**Backlog.** 15. The presented-frame comment is right, but should say "the answer's top **and selection**"; with the request's old selection the caret jumps back (6,060 to 6,000 in `harm.c`). 16. A RELABEL of an unpresented EDIT repaints all 40 rows, and so does the next key (5,564 cells each, as at 5ee58b5). Advise L5 to present first, then relabel.
