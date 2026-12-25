@@ -1,5 +1,6 @@
 /* check-layers L3: exercise the shipped factory through the UI front door. */
 #include "render_fixture.h"
+#include "plat/plat.h"
 
 static bool public_null_progress(void)
 {
@@ -28,5 +29,8 @@ static bool public_null_progress(void)
 
 int main(void)
 {
+    plat *window = NULL;
+    plat_config wayland = {.backend = PLAT_WAYLAND};
+    if (plat_open(&window, &wayland).code != PLAT_UNSUPPORTED || window) return 1;
     return public_null_progress() ? 0 : 1;
 }

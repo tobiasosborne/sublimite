@@ -4,9 +4,15 @@
 
 static void unsupported(void)
 {
+    REQUIRE(unsetenv("DISPLAY") == 0 && unsetenv("WAYLAND_SOCKET") == 0 && unsetenv("WAYLAND_DISPLAY") == 0);
     plat *p = NULL;
     plat_config cfg = {.backend = PLAT_WAYLAND};
     REQUIRE(plat_open(&p, &cfg).code == PLAT_UNSUPPORTED && !p);
+    cfg.backend = PLAT_AUTO;
+    REQUIRE(plat_open(&p, &cfg).code == PLAT_NO_DISPLAY && !p);
+    REQUIRE(setenv("WAYLAND_DISPLAY", "v2-test-unsupported", 1) == 0);
+    REQUIRE(plat_open(&p, &cfg).code == PLAT_UNSUPPORTED && !p);
+    REQUIRE(unsetenv("WAYLAND_DISPLAY") == 0);
     f_init();
     p = f_open();
     uint8_t *bytes = NULL;
@@ -69,6 +75,9 @@ static void surface(void)
     REQUIRE(plat_em_px(-1, 96, 99) == 0 && plat_em_px(12, 96, 0) == 0);
     REQUIRE(plat_native_bind(p, PLAT_NATIVE_GL33, e.geometry, &b).code == PLAT_OK);
     REQUIRE(plat_close(&p).code == PLAT_BUSY && p);
+    xcb_get_geometry_reply_t *r = xcb_get_geometry_reply(f_x, xcb_get_geometry(f_x, target.u.x11.window), NULL);
+    REQUIRE(r && r->width == 401 && r->depth == target.u.x11.depth);
+    free(r);
     REQUIRE(plat_native_unbind(&b).code == PLAT_OK);
     f_close(&p);
     f_fini();
@@ -82,13 +91,14 @@ static void pressure(void)
     (void)f_find(p, PLAT_EV_FOCUS);
     REQUIRE(plat_window(p, &(plat_window_cmd){.op = PLAT_KEY_REPEAT, .u.repeat = {1, 10}}).code == PLAT_OK);
     f_fill();
+    f_owner_idle(1);
     f_key(38, true, XCB_MOD_MASK_SHIFT);
     f_sync();
     /* The FIFO still holds its last credit. Drain two slots so down and one
      * due local repeat can be admitted before the ordered physical transitions. */
     uint64_t seq = f_next(p).seq;
     REQUIRE(f_next(p).seq == ++seq);
-    os_sleep_ns(UINT64_C(20000000)); /* E: one 1 ms repeat delay plus worker scheduling grant. */
+    f_owner_idle(2);
     f_map_change();
     f_focus(false);
     f_key(38, false, 0);
@@ -114,7 +124,8 @@ static void pressure(void)
             e.u.key.text == PLAT_TEXT_NONE && e.u.key.len == 0);
     e = f_next(p);
     REQUIRE(e.seq == ++seq && e.kind == PLAT_EV_SURFACE && e.u.surface.pixel_w == 410);
-    REQUIRE(f_next(p).kind == PLAT_EV_CLOSE);
+    e = f_next(p);
+    REQUIRE(e.kind == PLAT_EV_CLOSE && e.seq == ++seq);
     f_sync();
     REQUIRE(f_quiet(p));
     f_close(&p);
@@ -133,6 +144,18 @@ static void pointer_activation(void)
             e.u.pointer.mods == PLAT_MOD_CTRL && e.u.pointer.down);
     e = f_next(p);
     REQUIRE(e.kind == PLAT_EV_LEAVE && e.u.pointer.x_px == -1 && e.u.pointer.buttons == 128);
+    f_xi_send(1);
+    f_xi_send(2);
+    f_xi_send(3);
+    f_xi_send(4);
+    f_button(9, true, 0, 0, 0);
+    e = f_next(p);
+    REQUIRE(e.kind == PLAT_EV_MOTION && e.u.pointer.x_px == 12 && e.u.pointer.mods == PLAT_MOD_CTRL);
+    e = f_next(p);
+    REQUIRE(e.kind == PLAT_EV_WHEEL && e.u.pointer.smooth && e.u.pointer.dy_q8 == PLAT_WHEEL_UNIT &&
+            e.u.pointer.buttons == 1 && e.u.pointer.mods == PLAT_MOD_CTRL);
+    e = f_next(p);
+    REQUIRE(e.kind == PLAT_EV_BUTTON && e.u.pointer.button == 9);
     f_watch_active();
     REQUIRE(plat_window(p, &(plat_window_cmd){.op = PLAT_MAP}).code == PLAT_OK);
     char id[] = "launch_TIME234";
@@ -141,9 +164,15 @@ static void pointer_activation(void)
     f_active(234);
     REQUIRE(plat_window(p, &(plat_window_cmd){.op = PLAT_ACTIVATE}).code == PLAT_OK);
     f_active(0);
+    unsigned before = atomic_load(&f_cursor_requests);
     REQUIRE(plat_window(p, &(plat_window_cmd){.op = PLAT_CURSOR, .u.cursor = PLAT_CURSOR_TEXT}).code == PLAT_OK);
     REQUIRE(plat_window(p, &(plat_window_cmd){.op = PLAT_THEME, .u.dark = true}).code == PLAT_OK);
     f_theme();
+    REQUIRE(atomic_load(&f_cursor_requests) == before + 1);
+    REQUIRE(plat_window(p, &(plat_window_cmd){.op = PLAT_CURSOR, .u.cursor = PLAT_CURSOR_TEXT}).code == PLAT_OK);
+    REQUIRE(plat_window(p, &(plat_window_cmd){.op = PLAT_ACTIVATE, .u.activation = {NULL, "repeat_TIME235"}}).code == PLAT_OK);
+    f_active(235);
+    REQUIRE(atomic_load(&f_cursor_requests) == before + 1);
     f_close(&p);
     f_fini();
 }
@@ -155,7 +184,7 @@ static void lost(bool full)
     uint64_t seq = f_next(p).seq;
     if (full) {
         f_fill();
-        f_owner_idle();
+        f_owner_idle(1);
     }
     xvfb_stop();
     if (full) for (unsigned i = 0; i < F_CREDITS; i++) {
@@ -170,12 +199,115 @@ static void lost(bool full)
     f_fini();
 }
 
+static void inject(void *arg)
+{
+    _Atomic bool *closing = arg;
+    /* Four FIFO windows of ingress exercise reuse. Pause after one window
+     * of complete key pairs so that sending races the close request. */
+    for (unsigned i = 0; i < 4u * F_CREDITS; i++) {
+        if (i == F_CREDITS) {
+            uint64_t end = os_now_ns() + F_LIMIT;
+            while (!atomic_load(closing) && os_now_ns() < end) os_sleep_ns(UINT64_C(1000000));
+            REQUIRE(atomic_load(closing));
+        }
+        f_key(38, true, 0);
+        f_key(38, false, 0);
+    }
+}
+
+static void stress(void)
+{
+    f_init();
+    plat *p = f_open();
+    uint64_t seq = f_next(p).seq;
+    _Atomic bool closing = false;
+    os_thread writer;
+    REQUIRE(os_thread_start(&writer, inject, &closing) == OS_OK);
+    for (unsigned i = 0; i < F_CREDITS; i++) {
+        plat_event e = f_next(p);
+        REQUIRE(e.kind == PLAT_EV_KEY && e.seq == ++seq &&
+                e.u.key.action == (i % 2 ? PLAT_RELEASE : PLAT_PRESS));
+    }
+    atomic_store(&closing, true);
+    f_close(&p);
+    REQUIRE(os_thread_join(&writer) == OS_OK);
+    f_fini();
+}
+
+/* Explicit reproductions of the contract questions. They assert the signed
+ * goal, so a failed observation remains red and does not go in green lanes. */
+static void history(bool keyboard)
+{
+    f_init();
+    plat *p = f_open();
+    (void)f_next(p);
+    f_resources("Xft.dpi: 96\n");
+    (void)f_find(p, PLAT_EV_SURFACE);
+    f_fill();
+    f_owner_idle(1);
+    if (keyboard) {
+        f_map_change();
+        f_key(38, true, 0);
+        xcb_generic_error_t *e = xcb_request_check(f_x,
+            xcb_change_keyboard_mapping_checked(f_x, 1, 38, 2, (const xcb_keysym_t[]){'a', 'A'}));
+        REQUIRE(!e);
+    } else {
+        f_resources("Xft.dpi: 144\n");
+        f_button(1, true, 1, 2, 0);
+        f_resources("Xft.dpi: 96\n");
+    }
+    for (unsigned i = 0; i < F_CREDITS; i++) REQUIRE(f_next(p).kind == PLAT_EV_BUTTON);
+    plat_event e = f_next(p);
+    bool ok;
+    if (keyboard) {
+        REQUIRE(e.kind == PLAT_EV_KEYMAP);
+        e = f_next(p);
+        REQUIRE(e.kind == PLAT_EV_KEY);
+        fprintf(stderr, "intervening key text was '%c', expected 'z'\n", e.u.key.utf8[0]);
+        ok = e.u.key.utf8[0] == 'z';
+    } else {
+        fprintf(stderr, "first event after credits returned was kind %d, expected SURFACE at DPI 144\n", e.kind);
+        ok = e.kind == PLAT_EV_SURFACE && e.u.surface.dpi == 144;
+    }
+    f_close(&p);
+    f_fini();
+    REQUIRE(ok);
+}
+
+static void stalled_close(void)
+{
+    f_init();
+    plat *p = f_open();
+    (void)f_next(p);
+    atomic_store(&f_stop_before_reply, true);
+    f_resources("Xft.dpi: 144\n");
+    uint64_t end = os_now_ns() + F_LIMIT;
+    while (!atomic_load(&f_stopped_in_reply)) {
+        REQUIRE(os_now_ns() < end);
+        os_sleep_ns(UINT64_C(1000000));
+    }
+    plat_result r = plat_close(&p);
+    REQUIRE(r.code == PLAT_BUSY);
+    /* G: the signed X shutdown handoff gets a one-second absolute bound. */
+    os_sleep_ns(UINT64_C(1000000000));
+    bool ok = plat_close(&p).code == PLAT_OK;
+    fprintf(stderr, "close after 1 s with the server stopped: %s\n", ok ? "OK" : "BUSY");
+    REQUIRE(kill(xvfb_pid, SIGCONT) == 0);
+    f_close(&p);
+    f_fini();
+    REQUIRE(ok);
+}
+
 int main(int argc, char **argv)
 {
+    if (argc == 2 && !strcmp(argv[1], "history-keymap")) { history(true); return 0; }
+    if (argc == 2 && !strcmp(argv[1], "history-dpi")) { history(false); return 0; }
+    if (argc == 2 && !strcmp(argv[1], "stalled-close")) { stalled_close(); return 0; }
     if (argc != 2 || !strcmp(argv[1], "unsupported")) unsupported();
     if (argc != 2 || !strcmp(argv[1], "surface")) surface();
     if (argc != 2 || !strcmp(argv[1], "pressure")) pressure();
     if (argc != 2 || !strcmp(argv[1], "pointer")) pointer_activation();
     if (argc != 2 || !strcmp(argv[1], "lost")) { lost(false); lost(true); }
-    puts("plat: unsupported, native lease, surfaces, pressure, pointer, activation and loss passed");
+    if (argc != 2 || !strcmp(argv[1], "stress")) stress();
+    puts("plat: selected fixtures passed");
 }

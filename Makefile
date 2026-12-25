@@ -448,3 +448,8 @@ LDFLAGS_plat_test := -Wl,--wrap=os_waitset_modify
 LDFLAGS_law2_plat_test := $(LDFLAGS_plat_test)
 $(B)/rel/tests/law2_plat_test: private LDLIBS += $(LDFLAGS_law2_plat_test) -lxcb
 $(foreach c,rel san tsan,$(B)/$(c)/tests/plat_test): private LDLIBS += -lxcb
+
+PLAT_FIXTURE_WRAP := -Wl,--wrap=xcb_poll_for_event,--wrap=xcb_change_window_attributes,--wrap=xcb_get_property_reply
+$(foreach c,rel san tsan,$(B)/$(c)/tests/plat_test) $(B)/rel/tests/law2_plat_test: private LDLIBS += $(PLAT_FIXTURE_WRAP)
+$(B)/rel/bench/plat_bench: $(B)/rel/bench/plat_bench.o $(call libs_desc,rel)
+	$(CC_RELEASE) $(REL_F) -pthread $^ $(LDFLAGS_plat_test) $(PLAT_FIXTURE_WRAP) $(LDLIBS) -o $@

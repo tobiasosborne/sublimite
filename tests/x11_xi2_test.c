@@ -112,7 +112,7 @@ static size_t mk_query_cls(uint8_t *b, const cls *c, int n, int name_len, int tr
 static int sum_dy(xi2 *x, uint16_t src, uint8_t mask, const double *v, int nv, int *dxo) {
     uint8_t b[256]; xi2_result r;
     size_t n = mk_motion(b, src, mask, v, nv, 0, 0);
-    if (!xi2_decode(x, b, n, false, &r)) return -99999;
+    if (!x11_xi2_decode(x, b, n, false, &r)) return -99999;
     if (dxo) *dxo = r.dx;
     return r.dy;
 }
@@ -126,16 +126,16 @@ static void test_e6x20(void) {
         if (order) { cls t = c[0]; c[0] = c[1]; c[1] = t; }
         memset(&x, 0, sizeof x); x.opcode = 131;
         size_t n = mk_query_cls(buf, c, 2, 4, 0);
-        CHECK(xi2_parse_query_device(&x, buf, n) == 1, "#16 parse (order %d)", order);
+        CHECK(x11_xi2_parse_query_device(&x, buf, n) == 1, "#16 parse (order %d)", order);
         double v = 10.25;
         int dy = sum_dy(&x, 12, 0x08, &v, 1, NULL);
         CHECK(dy == 64, "#16 first scroll after query: dy %d want 64 (order %d)", dy, order);
         /* device changed + rescan seeds again */
         memset(buf, 0, 32); buf[0] = 35; buf[1] = 131; p16(buf + 8, 1); p16(buf + 18, 12);
-        CHECK(xi2_decode(&x, buf, 32, false, &r) && r.device_changed, "#16 devchg");
+        CHECK(x11_xi2_decode(&x, buf, 32, false, &r) && r.device_changed, "#16 devchg");
         c[0].val = c[0].kind == 2 ? 20.0 : 0; if (c[1].kind == 2) c[1].val = 20.0;
         n = mk_query_cls(buf, c, 2, 4, 0);
-        CHECK(xi2_parse_query_device(&x, buf, n) == 1, "#16 reparse");
+        CHECK(x11_xi2_parse_query_device(&x, buf, n) == 1, "#16 reparse");
         v = 20.5;
         dy = sum_dy(&x, 12, 0x08, &v, 1, NULL);
         CHECK(dy == 128, "#16 first scroll after rescan: dy %d want 128", dy);
@@ -145,7 +145,7 @@ static void test_e6x20(void) {
         cls c[2] = { { 2, 3, 0, 0, 0.0, 0 }, { 3, 3, 1, 0, 0, 1.0 } };
         memset(&x, 0, sizeof x); x.opcode = 131;
         size_t n = mk_query_cls(buf, c, 2, 4, 0);
-        CHECK(xi2_parse_query_device(&x, buf, n) == 1, "#17 parse");
+        CHECK(x11_xi2_parse_query_device(&x, buf, n) == 1, "#17 parse");
         long total = 0;
         for (int i = 1; i <= 1024; i++) { double v = (double)i / 1024.0; int d = sum_dy(&x, 12, 0x08, &v, 1, NULL); total += d; }
         CHECK(total == 256, "#17 cumulative total %ld want 256", total);
@@ -163,19 +163,19 @@ static void test_e6x20(void) {
         memset(&x, 0, sizeof x);
         memset(buf, 0, 64); buf[0] = 1; p16(buf + 8, 1); p32(buf + 4, 3);
         p16(buf + 32, 12); p16(buf + 34, 1); p16(buf + 40, 4);
-        CHECK(xi2_parse_query_device(&x, buf, 44) == -1, "#20 missing name rejected");
+        CHECK(x11_xi2_parse_query_device(&x, buf, 44) == -1, "#20 missing name rejected");
     }
     /* #20b: valid scroll class then truncated class: -1 and the previous table is intact. */
     {
         cls c[2] = { { 2, 3, 0, 0, 0.0, 0 }, { 3, 3, 1, 0, 0, 1.0 } };
         memset(&x, 0, sizeof x); x.opcode = 131;
         size_t n = mk_query_cls(buf, c, 2, 4, 0);
-        CHECK(xi2_parse_query_device(&x, buf, n) == 1, "#20 seed table");
+        CHECK(x11_xi2_parse_query_device(&x, buf, n) == 1, "#20 seed table");
         xi2 before = x;
         cls d[3] = { { 3, 7, 1, 0, 0, 2.0 }, { 3, 8, 0, 0, 0, 2.0 }, { 3, 9, 0, 0, 0, 2.0 } };
         n = mk_query_cls(buf, d, 3, 4, 0);
         p16(buf + 32 + 16 + 24 + 2, 200);                    /* second class claims 800 bytes: runs past the reply */
-        CHECK(xi2_parse_query_device(&x, buf, n) == -1, "#20 truncated class rejected");
+        CHECK(x11_xi2_parse_query_device(&x, buf, n) == -1, "#20 truncated class rejected");
         CHECK(memcmp(&x, &before, sizeof x) == 0, "#20 table unchanged after rejected QueryDevice");
     }
     /* #20c: motion with one complete scroll value then a missing one: false and history untouched. */
@@ -183,12 +183,12 @@ static void test_e6x20(void) {
         cls c[3] = { { 2, 2, 0, 0, 0.0, 0 }, { 3, 3, 1, 0, 0, 1.0 }, { 3, 2, 0, 0, 0, 1.0 } };
         memset(&x, 0, sizeof x); x.opcode = 131;
         size_t n = mk_query_cls(buf, c, 3, 4, 0);
-        CHECK(xi2_parse_query_device(&x, buf, n) == 2, "#20 parse 2 axes");
+        CHECK(x11_xi2_parse_query_device(&x, buf, n) == 2, "#20 parse 2 axes");
         double two[2] = { 0.5, 0.5 };
         uint8_t b[256];
         n = mk_motion(b, 12, 0x0c, two, 2, 0, 0);
         xi2 before = x;
-        CHECK(!xi2_decode(&x, b, n - 8, false, &r), "#20 missing value rejected");
+        CHECK(!x11_xi2_decode(&x, b, n - 8, false, &r), "#20 missing value rejected");
         CHECK(memcmp(&x, &before, sizeof x) == 0, "#20 history unchanged after rejected motion");
         CHECK(r.dx == 0 && r.dy == 0 && !r.wheel, "#20 rejected motion reports nothing");
     }
@@ -201,7 +201,7 @@ static void test_e6x20(void) {
         else { all[0] = e; all[1] = c[2]; all[2] = c[1]; all[3] = c[0]; }
         memset(&x, 0, sizeof x); x.opcode = 131;
         size_t n = mk_query_cls(buf, all, 4, 4, 0);
-        CHECK(xi2_parse_query_device(&x, buf, n) == 2, "#27 parse two vertical axes (perm %d)", perm);
+        CHECK(x11_xi2_parse_query_device(&x, buf, n) == 2, "#27 parse two vertical axes (perm %d)", perm);
         double v = 0.5;
         CHECK(sum_dy(&x, 12, 0x08, &v, 1, NULL) == 128, "#27 first axis alone (perm %d)", perm);
         CHECK(sum_dy(&x, 12, 0x10, &v, 1, NULL) == 128, "#27 second axis alone (perm %d)", perm);
@@ -211,22 +211,21 @@ static void test_e6x20(void) {
     }
 }
 
-static void test_rescan_interleavings(void) {
+static void test_live_device_changes(void) {
     uint8_t q[512], ev[256];
     cls classes[2] = { {2, 3, 0, 0, 2.0, 0}, {3, 3, 1, 0, 0, 1.0} };
     xi2 x = { .opcode = 131 };
     size_t n = mk_query_cls(q, classes, 2, 4, 0);
-    CHECK(xi2_parse_query_device(&x, q, n) == 1, "§25 initial snapshot");
+    CHECK(x11_xi2_parse_query_device(&x, q, n) == 1, "§25 initial snapshot");
     double value = 3;
     CHECK(sum_dy(&x, 12, 8, &value, 1, NULL) == 256, "§25 live motion after query snapshot");
-    CHECK(xi2_adopt_query_device(&x, q, n, 0) == 1, "§25 adopt queued snapshot");
     value = 4;
-    CHECK(sum_dy(&x, 12, 8, &value, 1, NULL) == 256, "§25 adoption cannot replay already decoded motion");
+    CHECK(sum_dy(&x, 12, 8, &value, 1, NULL) == 256, "§25 continued motion uses the live baseline");
     /* Unrelated DeviceChanged must not invalidate source 12. */
     memset(ev, 0, sizeof ev); ev[0] = 35; ev[1] = 131;
     p16(ev + 8, 1); p16(ev + 18, 99);
     xi2_result result;
-    CHECK(xi2_decode(&x, ev, 32, false, &result), "§25 unrelated DeviceChanged");
+    CHECK(x11_xi2_decode(&x, ev, 32, false, &result), "§25 unrelated DeviceChanged");
     value = 5;
     CHECK(sum_dy(&x, 12, 8, &value, 1, NULL) == 256, "§25 unrelated source preserves live baseline");
     /* Changed source supplies classes/current value at the ordered boundary. */
@@ -235,12 +234,11 @@ static void test_rescan_interleavings(void) {
     p16(ev + 8, 1); p16(ev + 10, 2); p16(ev + 16, 2); p16(ev + 18, 12);
     memcpy(ev + 32, q + 48, n - 48);
     p32(ev + 4, (uint32_t)((n - 48) / 4));
-    CHECK(xi2_decode(&x, ev, 32 + n - 48, false, &result), "§25 seeded DeviceChanged classes");
+    CHECK(x11_xi2_decode(&x, ev, 32 + n - 48, false, &result), "§25 seeded DeviceChanged classes");
     value = 3;
     CHECK(sum_dy(&x, 12, 8, &value, 1, NULL) == 256, "§25 intervening first motion uses class seed");
-    CHECK(xi2_adopt_query_device(&x, q, n, 0) == 1, "§25 changed-source reply adoption");
     value = 4;
-    CHECK(sum_dy(&x, 12, 8, &value, 1, NULL) == 256, "§25 changed-source live history survives stale reply");
+    CHECK(sum_dy(&x, 12, 8, &value, 1, NULL) == 256, "§25 changed-source live history advances");
 }
 int main(void) {
     uint8_t buf[512], req[20];
@@ -248,79 +246,78 @@ int main(void) {
     memset(&x, 0, sizeof x);
     x.opcode = 131;
     /* request bytes */
-    CHECK(xi2_build_query_version(131, req, 2, 1) == 8 && req[0] == 131 && req[1] == 47 && req[2] == 2 && req[4] == 2 && req[6] == 1, "QueryVersion");
-    CHECK(xi2_build_query_device(131, req, 0) == 8 && req[1] == 48, "QueryDevice");
-    CHECK(xi2_build_select_events(131, req, 0x1234) == 20 && req[1] == 46 && req[2] == 5 && req[16] == 0x72, "SelectEvents");
+    CHECK(x11_xi2_build_query_version(131, req, 2, 1) == 8 && req[0] == 131 && req[1] == 47 && req[2] == 2 && req[4] == 2 && req[6] == 1, "QueryVersion");
+    CHECK(x11_xi2_build_query_device(131, req, 0) == 8 && req[1] == 48, "QueryDevice");
+    CHECK(x11_xi2_build_select_events(131, req, 0x1234) == 20 && req[1] == 46 && req[2] == 5 && req[16] == 0x72, "SelectEvents");
     /* parse */
     size_t n = mk_query(buf);
-    CHECK(xi2_parse_query_device(&x, buf, n) == 2, "two scroll classes");
+    CHECK(x11_xi2_parse_query_device(&x, buf, n) == 2, "two scroll classes");
     CHECK(x.ndev == 1 && x.dev[0].naxes == 2 && x.dev[0].axis[0].num == 3 && x.dev[0].axis[0].dir == 0 && x.dev[0].axis[1].num == 2 && x.dev[0].axis[1].dir == 1, "classes recorded");
     CHECK(x.dev[0].axis[1].inc > 2.49 && x.dev[0].axis[1].inc < 2.51, "fraction increment");
-    CHECK(xi2_has_scroll(&x), "has scroll");
     /* decode: first event primes, second yields deltas (vertical +2 notches => +512; horizontal -2.5 => -256) */
     xi2_result r;
     double v1[3] = { 100, 5.0, 10.0 };       /* valuators 0/1 absent here: mask has bits 2,3 only */
     n = mk_motion(buf, 12, 0x0c, v1 + 1, 2, 50, 60);
-    CHECK(xi2_decode(&x, buf, n, false, &r) && !r.wheel && r.time_ms == 777 && r.x == 50 && r.y == 60, "prime");
+    CHECK(x11_xi2_decode(&x, buf, n, false, &r) && !r.wheel && r.time_ms == 777 && r.x == 50 && r.y == 60, "prime");
     CHECK(r.buttons == 1 && (r.mods & 4) && (r.mods >> 8) == 1, "buttons/mods");
     CHECK(!r.motion, "no x/y valuators => not a motion");
     double v2[2] = { 2.5, 12.0 };      /* valuator 2 (H) 5.0 -> 2.5 = -1 notch; valuator 3 (V) 10 -> 12 = +2 notches */
     n = mk_motion(buf, 12, 0x0c, v2, 2, 51, 61);
-    CHECK(xi2_decode(&x, buf, n, false, &r) && r.wheel, "wheel decoded");
+    CHECK(x11_xi2_decode(&x, buf, n, false, &r) && r.wheel, "wheel decoded");
     CHECK(r.dy == 512, "dy %d want 512", r.dy);
     CHECK(r.dx == -256, "dx %d want -256", r.dx);
     /* with x/y valuators present */
     double v3[4] = { 1.0, 2.0, -2.5, 12.0 };
     n = mk_motion(buf, 12, 0x0f, v3, 4, 52, 62);
-    CHECK(xi2_decode(&x, buf, n, false, &r) && r.motion && r.wheel && r.dx == -512, "motion+wheel dx %d", r.dx);
+    CHECK(x11_xi2_decode(&x, buf, n, false, &r) && r.motion && r.wheel && r.dx == -512, "motion+wheel dx %d", r.dx);
     /* unknown source device: motion only */
     n = mk_motion(buf, 99, 0x0f, v3, 4, 1, 2);
-    CHECK(xi2_decode(&x, buf, n, false, &r) && r.motion && !r.wheel, "unknown source");
+    CHECK(x11_xi2_decode(&x, buf, n, false, &r) && r.motion && !r.wheel, "unknown source");
     /* device changed resets history */
     memset(buf, 0, 32); buf[0] = 35; buf[1] = 131; p16(buf + 8, 1); p16(buf + 18, 12);
-    CHECK(xi2_decode(&x, buf, 32, false, &r) && r.device_changed, "device changed");
+    CHECK(x11_xi2_decode(&x, buf, 32, false, &r) && r.device_changed, "device changed");
     n = mk_motion(buf, 12, 0x0c, v2, 2, 51, 61);
-    CHECK(xi2_decode(&x, buf, n, false, &r) && !r.wheel, "history reset: first sample after change gives no delta");
+    CHECK(x11_xi2_decode(&x, buf, n, false, &r) && !r.wheel, "history reset: first sample after change gives no delta");
     for (int order = 0; order < 2; order++) {
         xi2 z;
         memset(&z, 0, sizeof z);
         n = mk_master_slave(buf, order == 0);
-        CHECK(xi2_parse_query_device(&z, buf, n) == 1, "only the master's class counts (order %d)", order);
+        CHECK(x11_xi2_parse_query_device(&z, buf, n) == 1, "only the master's class counts (order %d)", order);
         CHECK(z.ndev == 1 && z.dev[0].source == 9 && z.dev[0].naxes == 1 && z.dev[0].axis[0].num == 3,
               "master numbering wins (order %d): num %u", order, z.ndev ? z.dev[0].axis[0].num : 0u);
     }
     /* DeviceChanged carries its server time */
     memset(buf, 0, 32); buf[0] = 35; buf[1] = 131; p16(buf + 8, 1); p32(buf + 12, 4242);
-    CHECK(xi2_decode(&x, buf, 32, false, &r) && r.device_changed && r.time_ms == 4242, "device changed time %u", r.time_ms);
+    CHECK(x11_xi2_decode(&x, buf, 32, false, &r) && r.device_changed && r.time_ms == 4242, "device changed time %u", r.time_ms);
     /* MINOR #3 time parsing must also reject every truncated DeviceChanged header. */
     for (size_t l = 0; l < 32; l++) {
         uint8_t *short_event = malloc(l ? l : 1); memcpy(short_event, buf, l);
-        CHECK(!xi2_decode(&x, short_event, l, false, &r), "truncated DeviceChanged %zu rejected", l);
+        CHECK(!x11_xi2_decode(&x, short_event, l, false, &r), "truncated DeviceChanged %zu rejected", l);
         free(short_event);
     }
     { uint8_t xb[36] = {0}; memcpy(xb, buf, 32);
       for (size_t l = 0; l < sizeof xb; l++) {
           uint8_t *short_event = malloc(l ? l : 1); memcpy(short_event, xb, l);
-          CHECK(!xi2_decode(&x, short_event, l, true, &r), "truncated xcb DeviceChanged %zu rejected", l);
+          CHECK(!x11_xi2_decode(&x, short_event, l, true, &r), "truncated xcb DeviceChanged %zu rejected", l);
           free(short_event);
       } }
     /* wrong extension / not generic */
     n = mk_motion(buf, 12, 0x0c, v2, 2, 0, 0);
     buf[1] = 7;
-    CHECK(!xi2_decode(&x, buf, n, false, &r), "other extension ignored");
+    CHECK(!x11_xi2_decode(&x, buf, n, false, &r), "other extension ignored");
     /* xcb layout: same event with the 4-byte full_sequence inserted after byte 32 */
     n = mk_motion(buf, 12, 0x0f, v3, 4, 7, 8);
     { uint8_t xb[512]; memcpy(xb, buf, 32); memset(xb + 32, 0xee, 4); memcpy(xb + 36, buf + 32, n - 32);
       xi2 y = x; for (uint32_t i = 0; i < y.ndev; i++) for (uint32_t q = 0; q < y.dev[i].naxes; q++) y.dev[i].axis[q].last_ok = false;
-      CHECK(xi2_decode(&y, xb, n + 4, true, &r) && r.motion && r.x == 7 && r.y == 8 && r.buttons == 1 && (r.mods & 4), "xcb layout");
-      for (size_t l = 0; l < n + 4; l++) { uint8_t *c = malloc(l ? l : 1); memcpy(c, xb, l); xi2_decode(&y, c, l, true, &r); free(c); } }
+      CHECK(x11_xi2_decode(&y, xb, n + 4, true, &r) && r.motion && r.x == 7 && r.y == 8 && r.buttons == 1 && (r.mods & 4), "xcb layout");
+      for (size_t l = 0; l < n + 4; l++) { uint8_t *c = malloc(l ? l : 1); memcpy(c, xb, l); x11_xi2_decode(&y, c, l, true, &r); free(c); } }
     /* truncation at every length must not crash or over-read (ASan checks) */
     n = mk_motion(buf, 12, 0x0f, v3, 4, 5, 5);
-    for (size_t l = 0; l < n; l++) { uint8_t *c = malloc(l ? l : 1); memcpy(c, buf, l); xi2_decode(&x, c, l, false, &r); free(c); }
+    for (size_t l = 0; l < n; l++) { uint8_t *c = malloc(l ? l : 1); memcpy(c, buf, l); x11_xi2_decode(&x, c, l, false, &r); free(c); }
     n = mk_query(buf);
-    for (size_t l = 0; l < n; l++) { uint8_t *c = malloc(l ? l : 1); memcpy(c, buf, l); xi2 y; memset(&y, 0, sizeof y); xi2_parse_query_device(&y, c, l); free(c); }
+    for (size_t l = 0; l < n; l++) { uint8_t *c = malloc(l ? l : 1); memcpy(c, buf, l); xi2 y; memset(&y, 0, sizeof y); x11_xi2_parse_query_device(&y, c, l); free(c); }
     test_e6x20();
-    test_rescan_interleavings();
+    test_live_device_changes();
     if (g_fail) { puts("x11_xi2_test: FAILED"); return 1; }
     puts("x11_xi2_test: ok");
     return 0;

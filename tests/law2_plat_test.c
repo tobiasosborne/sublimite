@@ -9,7 +9,7 @@ int main(void)
     (void)f_next(p);
     atomic_store(&f_hold, true);
     f_fill();
-    f_owner_idle();
+    f_owner_idle(1);
     base_malloc_guard_begin();
     for (unsigned i = 0; i < F_CREDITS; i++) {
         plat_event e;

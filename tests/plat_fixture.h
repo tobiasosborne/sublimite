@@ -12,7 +12,7 @@ enum { F_CREDITS = 256 }; /* G: signed ordinary FIFO size. */
 #define F_LIMIT (UINT64_C(5) * 1000000000) /* G: signed peer deadline as fixture watchdog. */
 static xcb_connection_t *f_x;
 static xcb_window_t f_root, f_window;
-static _Atomic bool f_full;
+static _Atomic unsigned f_full_entries;
 static _Atomic bool f_hold;
 
 os_err __real_os_waitset_modify(os_waitset *, int, unsigned, uint64_t);
@@ -21,21 +21,132 @@ os_err __wrap_os_waitset_modify(os_waitset *ws, int fd, unsigned mask, uint64_t 
 {
     os_err r = __real_os_waitset_modify(ws, fd, mask, tag);
     if (r == OS_OK) {
-        atomic_store(&f_full, !mask);
+        if (!mask) (void)atomic_fetch_add(&f_full_entries, 1);
         /* The global base guard is valid only when the owner is idle. */
         while (!mask && atomic_load(&f_hold)) os_sleep_ns(UINT64_C(1000000));
     }
     return r;
 }
 
+/* Hook only the copy delivered by xcb to the owner. Core SendEvent cannot
+ * carry an XGE variable-length payload. Root/client traffic still runs
+ * through the private live server and the owner uses the shipped XI decoder. */
+static uint8_t f_xi_opcode;
+static xcb_atom_t f_xi_marker;
+static _Atomic unsigned f_cursor_requests;
+
+xcb_void_cookie_t __real_xcb_change_window_attributes(xcb_connection_t *, xcb_window_t, uint32_t, const void *);
+xcb_void_cookie_t __wrap_xcb_change_window_attributes(xcb_connection_t *, xcb_window_t, uint32_t, const void *);
+xcb_void_cookie_t __wrap_xcb_change_window_attributes(xcb_connection_t *c, xcb_window_t w, uint32_t mask, const void *value)
+{
+    if (mask == XCB_CW_CURSOR) (void)atomic_fetch_add(&f_cursor_requests, 1);
+    return __real_xcb_change_window_attributes(c, w, mask, value);
+}
+
+static _Atomic bool f_stop_before_reply, f_stopped_in_reply;
+xcb_get_property_reply_t *__real_xcb_get_property_reply(xcb_connection_t *, xcb_get_property_cookie_t, xcb_generic_error_t **);
+xcb_get_property_reply_t *__wrap_xcb_get_property_reply(xcb_connection_t *, xcb_get_property_cookie_t, xcb_generic_error_t **);
+xcb_get_property_reply_t *__wrap_xcb_get_property_reply(xcb_connection_t *c, xcb_get_property_cookie_t cookie,
+                                                       xcb_generic_error_t **error)
+{
+    if (c != f_x && atomic_exchange(&f_stop_before_reply, false)) {
+        REQUIRE(kill(xvfb_pid, SIGSTOP) == 0);
+        int status = 0;
+        REQUIRE(waitpid(xvfb_pid, &status, WUNTRACED) == xvfb_pid && WIFSTOPPED(status));
+        atomic_store(&f_stopped_in_reply, true);
+    }
+    return __real_xcb_get_property_reply(c, cookie, error);
+}
+
+static inline void f_put16(uint8_t *p, uint16_t value) { memcpy(p, &value, sizeof value); }
+static inline void f_put32(uint8_t *p, uint32_t value) { memcpy(p, &value, sizeof value); }
+
+static inline xcb_generic_event_t *f_xi_packet(uint32_t form)
+{
+    /* P: XGE prefix incl. xcb's extra full_sequence word, XI2
+     * DeviceChanged or DeviceEvent payloads in the donor's wire layout. */
+    size_t wire = form == 1 ? 100u : form == 2 ? 104u : 84u;
+    uint8_t *b = calloc(1, wire + 4);
+    REQUIRE(b);
+    b[0] = XCB_GE_GENERIC;
+    b[1] = f_xi_opcode;
+    f_put32(b + 4, (uint32_t)(wire - 32) / 4u);
+    f_put16(b + 8, form == 1 ? 1 : form == 2 ? 6 : 4);
+    if (form == 1) {
+        f_put16(b + 16, 2);
+        f_put16(b + 18, 123); /* synthetic master source */
+        f_put16(b + 36, 2); f_put16(b + 38, 11); /* ValuatorClass */
+        f_put16(b + 40, 123); f_put16(b + 42, 3);
+        f_put16(b + 80, 3); f_put16(b + 82, 6); /* ScrollClass, 1 unit/notch */
+        f_put16(b + 84, 123); f_put16(b + 86, 3);
+        f_put16(b + 88, 1); f_put32(b + 96, 1);
+    } else {
+        f_put32(b + 16, 5);
+        f_put32(b + 44, 12u << 16);
+        f_put32(b + 48, 13u << 16);
+        f_put16(b + 52, 1);
+        f_put16(b + 54, form == 2 ? 1 : 0);
+        f_put16(b + 56, 123);
+        f_put32(b + 60, form == 3 ? 1u << 16 : 0);
+        f_put32(b + 76, XCB_MOD_MASK_CONTROL);
+        b[84] = 2; /* button 1 held */
+        if (form == 2) {
+            b[88] = 9; /* X and scroll axis 3 */
+            f_put32(b + 100, 1);
+        }
+    }
+    return (xcb_generic_event_t *)b;
+}
+
+xcb_generic_event_t *__real_xcb_poll_for_event(xcb_connection_t *c);
+xcb_generic_event_t *__wrap_xcb_poll_for_event(xcb_connection_t *c);
+xcb_generic_event_t *__wrap_xcb_poll_for_event(xcb_connection_t *c)
+{
+    xcb_generic_event_t *e = __real_xcb_poll_for_event(c);
+    if (!e || c == f_x) return e;
+    if ((e->response_type & 0x7fu) == XCB_CLIENT_MESSAGE) {
+        const xcb_client_message_event_t *m = (const xcb_client_message_event_t *)e;
+        if (m->type == f_xi_marker) {
+            uint32_t form = m->data.data32[0];
+            xcb_window_t window = m->window;
+            free(e);
+            if (form == 4) {
+                xcb_generic_event_t *packet = calloc(1, sizeof *packet);
+                REQUIRE(packet);
+                xcb_button_press_event_t button = {.response_type = XCB_BUTTON_PRESS,
+                    .detail = 5, .event = window};
+                memcpy(packet, &button, sizeof button);
+                return packet;
+            }
+            return f_xi_packet(form);
+        }
+    }
+    return e;
+}
+
+static inline xcb_atom_t f_atom(const char *s);
+
+static inline uint8_t f_extension(const char *name)
+{
+    xcb_query_extension_reply_t *r = xcb_query_extension_reply(f_x,
+        xcb_query_extension(f_x, (uint16_t)strlen(name), name), NULL);
+    REQUIRE(r && r->present);
+    uint8_t value = r->major_opcode;
+    free(r);
+    return value;
+}
+
 static inline void f_init(void)
 {
     REQUIRE(atexit(xvfb_stop) == 0);
     REQUIRE(xvfb_start());
-    atomic_store(&f_full, false);
+    atomic_store(&f_full_entries, 0);
     f_x = xcb_connect(xvfb_display, NULL);
     REQUIRE(!xcb_connection_has_error(f_x));
     f_root = xcb_setup_roots_iterator(xcb_get_setup(f_x)).data->root;
+    f_xi_opcode = f_extension("XInputExtension");
+    f_xi_marker = f_atom("_SUBLIMITE_TEST_XGE");
+    atomic_store(&f_cursor_requests, 0);
 }
 
 static inline void f_fini(void)
@@ -141,6 +252,13 @@ static inline void f_send(const void *ev, size_t size)
     REQUIRE(xcb_flush(f_x) > 0);
 }
 
+static inline void f_xi_send(uint32_t form)
+{
+    xcb_client_message_event_t m = {.response_type = XCB_CLIENT_MESSAGE, .format = 32,
+        .window = f_window, .type = f_xi_marker, .data.data32 = {form}};
+    f_send(&m, sizeof m);
+}
+
 static inline void f_key(uint8_t code, bool down, uint16_t mods)
 {
     xcb_key_press_event_t e = {.response_type = down ? XCB_KEY_PRESS : XCB_KEY_RELEASE,
@@ -176,10 +294,10 @@ static inline void f_fill(void)
     f_sync();
 }
 
-static inline void f_owner_idle(void)
+static inline void f_owner_idle(unsigned entry)
 {
     uint64_t end = os_now_ns() + F_LIMIT;
-    while (!atomic_load(&f_full)) {
+    while (atomic_load(&f_full_entries) < entry) {
         REQUIRE(os_now_ns() < end);
         os_sleep_ns(UINT64_C(1000000)); /* P: 1 ms waitset granularity. */
     }

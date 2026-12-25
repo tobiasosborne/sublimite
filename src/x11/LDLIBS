@@ -1,0 +1,1 @@
+-lxcb -lxcb-randr -lxcb-render -lxcb-xkb -lxkbcommon -lxkbcommon-x11

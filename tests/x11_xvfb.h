@@ -22,6 +22,7 @@ static void xvfb_stop(void)
 {
     if (!xvfb_pid) return;
     (void)kill(xvfb_pid, SIGTERM);
+    (void)kill(xvfb_pid, SIGCONT);
     while (waitpid(xvfb_pid, NULL, 0) < 0 && errno == EINTR) {}
     xvfb_pid = 0;
 }
@@ -59,7 +60,7 @@ static bool xvfb_start(void)
         pid_t pid = fork();
         if (pid == 0) {
             (void)close(ready[0]);
-            (void)prctl(PR_SET_PDEATHSIG, SIGKILL);
+            (void)prctl(PR_SET_PDEATHSIG, SIGTERM);
             execlp("Xvfb", "Xvfb", xvfb_display, "-displayfd", arg, "-screen", "0",
                    "640x480x24", "-dpi", "120", "-nolisten", "tcp", "-noreset", (char *)NULL);
             _exit(127);
@@ -69,7 +70,11 @@ static bool xvfb_start(void)
         xvfb_pid = pid;
         struct pollfd pfd = {.fd = ready[0], .events = POLLIN};
         char digit;
-        bool started = poll(&pfd, 1, 5000) > 0 && read(ready[0], &digit, 1) == 1;
+        bool started = false;
+        uint64_t deadline = os_now_ns() + UINT64_C(5000000000);
+        while (os_now_ns() < deadline && poll(&pfd, 1, 5000) > 0 && read(ready[0], &digit, 1) == 1) {
+            if (digit == '\n') { started = true; break; }
+        }
         (void)close(ready[0]);
         if (started && setenv("DISPLAY", xvfb_display, 1) == 0) return true;
         xvfb_stop();
