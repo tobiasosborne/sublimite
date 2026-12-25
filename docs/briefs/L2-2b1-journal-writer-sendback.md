@@ -27,7 +27,9 @@ of MF1 to MF5 in the old writer, or say which it cannot. Do not change that
 checkout.
 
 Each of MF1 to MF5 has a NAMED test that fails on e6eb9d7b, and rules (a) to (d) of A37 have one each. Show the red run of
-each. The same reviewer re-checks your changes.
+each. The same reviewer re-checks your changes once. The driver must cover two open saves, syncs that belong to no save
+and reloads before landing; if the full request table or the replacement conflict checkpoint would hold you up, leave them
+out and say so.
 
 Not in this round: the review's backlog list. If an item turns out to be larger than it says, stop and report.
 
