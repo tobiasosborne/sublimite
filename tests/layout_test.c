@@ -1365,6 +1365,65 @@ static void relabel_follow(layout *l, piece_reserve *r)
     piece_close(tree);
 }
 
+/* Home shows the line from its first column where its target fits there.
+ * Elsewhere, and for every other motion, the least scroll that shows it. */
+static void home_uncovers(layout *l, piece_reserve *r)
+{
+    enum { COLS = 10 };
+    static const struct {
+        const char *name, *first;       /* the first cluster after the spaces */
+        uint32_t spaces;
+        viewport_action action;
+        bool from_target;               /* the caret stands there: Home goes to column 0 */
+        uint64_t scrolled, want;
+    } cases[] = {
+        {"fits", "x", 4, VIEWPORT_HOME, false, 60, 0},
+        {"fits, seen already", "x", 4, VIEWPORT_HOME, false, 3, 0},
+        {"last column that fits", "x", COLS - 1, VIEWPORT_HOME, false, 60, 0},
+        {"one column beyond", "x", COLS, VIEWPORT_HOME, false, 60, COLS},
+        {"wide, last that fits", "\xe4\xb8\x80", COLS - 2, VIEWPORT_HOME, false, 60, 0},
+        {"wide across the edge", "\xe4\xb8\x80", COLS - 1, VIEWPORT_HOME, false, 60, COLS - 1},
+        {"wide across the edge, not scrolled", "\xe4\xb8\x80", COLS - 1, VIEWPORT_HOME, false, 0, 0},
+        {"line start", "x", COLS, VIEWPORT_HOME, true, 5, 0},
+        {"another motion", "x", 4, VIEWPORT_LEFT, false, 0, 4 + 80 - COLS},
+    };
+    for (size_t c = 0; c < sizeof cases / sizeof *cases; ++c) {
+        uint8_t text[128];
+        size_t first = strlen(cases[c].first), n = cases[c].spaces;
+        memset(text, ' ', n);
+        memcpy(text + n, cases[c].first, first);
+        memset(text + n + first, 'y', 80 - first);
+        size_t end = n + 80;
+        piece_tree *tree = copy_text(r, text, end);
+        piece_snapshot *s = take(tree);
+        for (size_t credit = 1; credit <= UTF8_GRAPHEME_BUDGET; credit += UTF8_GRAPHEME_BUDGET - 1) {
+            layout_input in = review_input(s, COLS, 3, false);
+            in.intent.action = cases[c].action;
+            in.intent.origin.top.hscroll_cols = cases[c].scrolled;
+            in.intent.selection.caret = in.intent.selection.mark = cases[c].from_target ? n : end;
+            viewport_answer a;
+            layout_view v;
+            assert(layout_begin(l, &in) == LAYOUT_READY);
+            finish(l, credit, &a, &v);
+            layout_row row;
+            bool caret = false;
+            assert(layout_row_at(&v, 0, &row));
+            for (uint32_t x = 0; x < COLS; ++x)
+                caret |= (row.cells[x].attrs & RENDER_ATTR_CURSOR) != 0;
+            uint64_t target = cases[c].action == VIEWPORT_LEFT ? end - 1 : cases[c].from_target ? 0 : n;
+            if (a.selection.caret != target || a.top.hscroll_cols != cases[c].want || !caret) {
+                fprintf(stderr, "home: %s: caret %llu %s, offset %llu, wanted %llu\n", cases[c].name,
+                        PH_U(a.selection.caret), caret ? "seen" : "off screen", PH_U(a.top.hscroll_cols),
+                        PH_U(cases[c].want));
+                assert(false);
+            }
+            layout_cancel(l);
+        }
+        piece_snapshot_release(s);
+        piece_close(tree);
+    }
+}
+
 int main(int argc, char **argv)
 {
     base_arena arena;
@@ -1387,6 +1446,7 @@ int main(int argc, char **argv)
             clip_grid_proof(l, reserve);
         }
         else if (strcmp(argv[1], "M7") == 0) relabel_follow(l, reserve);
+        else if (strcmp(argv[1], "HOME") == 0) home_uncovers(l, reserve);
         else if (strcmp(argv[1], "E11") == 0) {
             reader_wait_case(l, reserve, &reader, RESUME_READ);
             late_rank(l, reserve);
@@ -1405,6 +1465,7 @@ int main(int argc, char **argv)
     clip_grid_proof(l, reserve);
     relabel_gutter(l, reserve);
     relabel_follow(l, reserve);
+    home_uncovers(l, reserve);
     const uint8_t short_text[] = "ab\r\ncd\n";
     compare_flat(l, reserve, short_text, sizeof short_text - 1, 0, 0, 1);
     const uint8_t wrap_text[] = "  abc de    f\tgh\n\xff" "A\xcc\x81\n";

@@ -12,6 +12,7 @@ typedef enum injection {
     CLEAN, FOREIGN, EARLY_SKIP, LATE_SKIP, MISSING, REAL_TIMEOUT, BAD_REQUEST,
     DRAW_GATE, FENCE_GATE, CLOSE_GATE, OLD_SHM, BAD_FENCE
 } injection;
+enum { RF_LINES = 2 * RF_ROWS * RF_H }; /* more lines than any window of this test */
 static _Atomic injection script;
 static _Atomic bool reached, proceed;
 static _Thread_local bool presenter, delivered, fence_read, expire;
@@ -57,11 +58,29 @@ void __wrap_xcb_disconnect(xcb_connection_t *c)
     __real_xcb_disconnect(c);
 }
 
+/* Of the last frame, by window line: how often each was drawn and sent. The
+ * owner writes them before its notices and the test reads them after. */
+static unsigned drawn[RF_LINES], sent[RF_LINES];
+
 void __real_raster_draw_row(const raster_scene *, uint32_t, uint32_t *, uint32_t *, bool);
 void __wrap_raster_draw_row(const raster_scene *s, uint32_t y, uint32_t *dst, uint32_t *tmp, bool sse2)
 {
     if (atomic_load(&script) == DRAW_GATE && !atomic_load(&reached)) gate();
+    ASSERT(y < RF_LINES);
+    ++drawn[y];
     __real_raster_draw_row(s, y, dst, tmp, sse2);
+}
+
+xcb_void_cookie_t __real_xcb_shm_put_image(xcb_connection_t *, xcb_drawable_t, xcb_gcontext_t, uint16_t, uint16_t,
+    uint16_t, uint16_t, uint16_t, uint16_t, int16_t, int16_t, uint8_t, uint8_t, uint8_t, xcb_shm_seg_t, uint32_t);
+xcb_void_cookie_t __wrap_xcb_shm_put_image(xcb_connection_t *c, xcb_drawable_t to, xcb_gcontext_t gc,
+    uint16_t total_w, uint16_t total_h, uint16_t sx, uint16_t sy, uint16_t w, uint16_t h, int16_t x, int16_t y,
+    uint8_t depth, uint8_t format, uint8_t event, xcb_shm_seg_t segment, uint32_t offset)
+{
+    ASSERT(sx == 0 && x == 0 && y == (int16_t)sy && h && (uint32_t)sy + h <= RF_LINES);
+    for (uint32_t i = sy; i < (uint32_t)sy + h; ++i) ++sent[i];
+    return __real_xcb_shm_put_image(c, to, gc, total_w, total_h, sx, sy, w, h, x, y, depth, format, event,
+                                    segment, offset);
 }
 
 xcb_sync_query_fence_cookie_t __real_xcb_sync_query_fence(xcb_connection_t *, xcb_sync_fence_t);
@@ -217,6 +236,79 @@ static void run_frame(render_fixture *f, render_mode mode, injection s, render_n
     if (want == RENDER_NOTICE_PRESENTED) ASSERT(counts.presentation == RENDER_PRESENTED);
 }
 
+/* Submits the offer and requires that just the lines of these rectangles were
+ * drawn and sent, each once. */
+static void only(render_fixture *f, const render_rect *areas, size_t count)
+{
+    memset(drawn, 0, sizeof drawn);
+    memset(sent, 0, sizeof sent);
+    render_frame_id id;
+    ASSERT(rf_submit(f, &id, NULL) == RENDER_OK);
+    (void)raster_finish(f, RENDER_NOTICE_PRESENTED);
+    for (uint32_t y = 0; y < RF_LINES; ++y) {
+        unsigned want = 0;
+        for (size_t i = 0; i < count; ++i) want |= y >= areas[i].y && y - areas[i].y < areas[i].height;
+        if (drawn[y] != want || sent[y] != want)
+            fprintf(stderr, "line %u: drawn %u, sent %u, wanted %u\n", y, drawn[y], sent[y], want);
+        ASSERT(drawn[y] == want && sent[y] == want);
+    }
+}
+
+/* A frame costs what changed, not what lies between two changes (v2-dvw). */
+static void offer_still(render_fixture *f, render_mode mode)
+{
+    rf_offer(f, mode);
+    f->offer.scroll.origin_y_q8 = 0; /* whole pixels: a row covers its own lines alone */
+}
+
+static void damage(render_fixture *f)
+{
+    arm(CLEAN);
+    uint32_t height = f->binding.client_height;
+    ASSERT(height <= RF_LINES && RF_ROWS >= 3);
+    offer_still(f, RENDER_FULL);
+    only(f, &(render_rect){0, 0, 1, height}, 1);
+
+    /* the caret leaves the first row for the last */
+    const uint32_t last = RF_ROWS - 1;
+    offer_still(f, RENDER_PATCH);
+    f->offer.run_count = 2;
+    f->runs[0] = (render_strip){0, 1};
+    f->runs[1] = (render_strip){last, 1};
+    only(f, (const render_rect[]){{0, 0, 1, RF_H}, {0, last * RF_H, 1, RF_H}}, 2);
+
+    /* a region appears, moves and goes: its old and its new place */
+    offer_still(f, RENDER_PATCH);
+    f->offer.region = RENDER_REPLACE;
+    render_rect first = f->region.rect;
+    first.y = 0;
+    f->region.rect = first;
+    only(f, &first, 1);
+    render_rect second = first;
+    second.y = height - second.height;
+    ASSERT(second.y > first.height);
+    offer_still(f, RENDER_PATCH);
+    f->offer.region = RENDER_REPLACE;
+    f->region.rect = second;
+    only(f, (const render_rect[]){first, second}, 2);
+    offer_still(f, RENDER_PATCH);
+    f->offer.region = RENDER_REMOVE;
+    f->offer.run_count = 1;
+    f->runs[0] = (render_strip){0, 1};
+    only(f, (const render_rect[]){{0, 0, 1, RF_H}, second}, 2);
+
+    /* a row and an area of the layers */
+    offer_still(f, RENDER_PATCH);
+    f->offer.run_count = 1;
+    f->runs[0] = (render_strip){last, 1};
+    f->offer.layer_damage = (render_rect){0, 1, 1, 1};
+    only(f, (const render_rect[]){{0, 1, 1, 1}, {0, last * RF_H, 1, RF_H}}, 2);
+
+    /* nothing changed: nothing drawn or sent, and the frame still ends */
+    offer_still(f, RENDER_PATCH);
+    only(f, NULL, 0);
+}
+
 static size_t count_fds(void)
 {
     size_t n = 0;
@@ -354,6 +446,8 @@ int main(int argc, char **argv)
     cycles(&x);
     ASSERT(raster_fixture_open(&x) == RENDER_OK);
     rebind(&x.f);
+    run_frame(&x.f, RENDER_FULL, CLEAN, RENDER_NOTICE_PRESENTED);
+    damage(&x.f);
     run_frame(&x.f, RENDER_FULL, CLEAN, RENDER_NOTICE_PRESENTED);
     run_frame(&x.f, RENDER_PATCH, EARLY_SKIP, RENDER_NOTICE_DISCARDED);
     run_frame(&x.f, RENDER_PATCH, LATE_SKIP, RENDER_NOTICE_DISCARDED);

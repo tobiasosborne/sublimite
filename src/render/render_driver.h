@@ -13,19 +13,23 @@
  * RGB on REPLACE is tightly packed RGB32 with stride region.width. KEEP
  * and REMOVE carry no RGB payload. Tile offsets index packed R8 rows with
  * stride delta.width and no padding; clip sampling to width and height.
- * sheet is present on the first full packet of its epoch. */
+ * sheet is present on the first full packet of its epoch.
+ * areas are the rectangles that change whatever the rows do: the layers,
+ * the old and the new clip, the old and the new region, or the whole
+ * client. damage is their bounding rectangle. */
+enum { RENDER_AREAS = 5 };
 typedef struct render_packet {
     render_frame_id id;
     render_offer offer;
     render_binding binding;
     const render_sheet *sheet;
-    render_rect damage, region;
+    render_rect damage, region, areas[RENDER_AREAS];
     const render_strip *runs;
     const render_cell *cells;
     const uint32_t *region_rgb;
     const render_delta *deltas;
     const uint8_t *r8;
-    size_t overscan_count, tiles;
+    size_t overscan_count, tiles, area_count;
 } render_packet;
 
 typedef struct render_scene render_scene;
@@ -33,14 +37,16 @@ typedef struct render_resident { uint32_t version, width, height, frame; } rende
 
 /* Owner borrow until next apply/quiescence. cells are dense including the
  * extra row. Redraw flags tag source rows with the current packet's frame.
- * Damage also includes margins, old/new clips and the independent fixed
- * region. region_rgb is meaningful for a nonempty region, tightly packed.
+ * Line flags tag the client's pixel lines the same way: a line without the
+ * tag looks as it did in the frame before, so a backend that keeps its
+ * pixels may leave it. Damage bounds the tagged lines, which also include
+ * margins, old/new clips and the independent fixed region. region_rgb is meaningful for a nonempty region, tightly packed.
  * The atlas writer receives dense checked indices and tight bytes. Real
  * backends can install them directly on their device without a CPU shadow. */
 typedef struct render_scene_view {
     const render_cell *cells;
     const render_resident *installed;
-    const uint32_t *row_frames, *region_rgb;
+    const uint32_t *row_frames, *line_frames, *region_rgb;
     render_rect damage, region;
 } render_scene_view;
 /* The byte pointer is the tile's first byte: delta.offset is already applied. */

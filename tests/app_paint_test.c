@@ -207,6 +207,53 @@ static void sequence(void)
     ap_close(&f);
 }
 
+/* One move from the state the one before it left, painted or not. */
+static void move(ap_fixture *f, viewport_action action, bool painted)
+{
+    viewport_answer got;
+    ++f->frame.intent.serial;
+    f->frame.intent.action = action;
+    if (painted) {
+        got = ap_submit(f).answer;
+    } else {
+        layout_result rc;
+        assert(app_paint_begin(f->paint, &f->frame) == LAYOUT_READY);
+        while ((rc = app_paint_layout(f->paint, UTF8_GRAPHEME_BUDGET, &got)) == LAYOUT_MORE) {}
+        assert(rc == LAYOUT_READY);
+    }
+    f->frame.intent.origin.top = got.top;
+    f->frame.intent.selection = got.selection;
+}
+
+/* An answer is good without its frame, and a picture that was never
+ * submitted leaves the one on the screen as it is. */
+static void unpainted_moves(void)
+{
+    static const char text[] = "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine\nten";
+    static const viewport_action moves[] = { VIEWPORT_RIGHT, VIEWPORT_DOWN, VIEWPORT_END, VIEWPORT_PAGE_DOWN,
+        VIEWPORT_LEFT, VIEWPORT_DOWN, VIEWPORT_WORD_LEFT, VIEWPORT_UP, VIEWPORT_DOWN, VIEWPORT_DOWN };
+    static render_cell shown[ROWS + 1][COLS];
+    viewport_intent end[2];
+    uint32_t frames[2];
+    for (int painted = 0; painted < 2; ++painted) {
+        ap_fixture f;
+        ap_open(&f, COLS, ROWS, 8, text);
+        uint32_t first = ap_submit(&f).frame.frame;
+        for (size_t i = 0; i < sizeof moves / sizeof *moves; ++i) move(&f, moves[i], painted);
+        if (!painted) assert(point(&f, 6, 1, 0).byte == 1);
+        app_paint_result r = painted ? ap_submit(&f) : ap_step(&f);
+        while (!r.frame.frame) r = ap_step(&f);
+        frames[painted] = r.frame.frame - first;
+        end[painted] = f.frame.intent;
+        if (!painted) memcpy(shown, picture, sizeof picture);
+        ap_close(&f);
+    }
+    assert(frames[0] == 1 && frames[1] == sizeof moves / sizeof *moves + 1);
+    assert(!memcmp(&end[0].selection, &end[1].selection, sizeof end[0].selection));
+    assert(end[0].origin.top.byte == end[1].origin.top.byte && end[0].origin.top.byte > 0);
+    assert(!memcmp(shown, picture, sizeof picture));
+}
+
 static void chrome_scroll(void)
 {
     ap_fixture f;
@@ -234,12 +281,113 @@ static void chrome_scroll(void)
     expected_key = (font_key){0};
 }
 
+typedef struct seen { app_paint_hit at[ROWS][COLS][4]; } seen; /* by quarters of a cell */
+
+static void see(ap_fixture *f, seen *s)
+{
+    for (uint32_t row = 0; row < ROWS; ++row)
+        for (uint32_t col = 0; col < COLS; ++col)
+            for (uint32_t q = 0; q < 4; ++q) s->at[row][col][q] = point(f, col, row, q * RENDER_Q8_ONE / 4);
+}
+
+static size_t unlike(const seen *a, const seen *b)
+{
+    size_t n = 0;
+    for (uint32_t row = 1; row < ROWS; ++row)
+        for (uint32_t col = 0; col < COLS; ++col)
+            for (uint32_t q = 0; q < 4; ++q) {
+                app_paint_hit x = a->at[row][col][q], y = b->at[row][col][q];
+                n += x.kind != y.kind || x.byte != y.byte || x.lo != y.lo || x.hi != y.hi ||
+                    x.trailing != y.trailing || x.key.text != y.key.text || x.top.byte != y.top.byte ||
+                    x.top.hscroll_cols != y.top.hscroll_cols || x.top.subrow_q8 != y.top.subrow_q8;
+            }
+    return n;
+}
+
+/* A point means the picture that is on the screen: the frame before, until
+ * the accepted one is shown (v2-dvw). */
+static void seen_picture(void)
+{
+    for (int wrap = 0; wrap < 2; ++wrap) {
+        ap_fixture f;
+        ap_open(&f, COLS, ROWS, 8, "one\n\ttwo 界 two\n\nthree and four and five and six and seven\n"
+                                   "é\nsix\nseven\neight\nnine\nten\neleven\ntwelve\nthirteen\n");
+        f.frame.intent.origin.wrap = wrap != 0;
+        static seen before, now;
+        ap_submit(&f);
+        see(&f, &before);
+        for (unsigned i = 0; i < 9; ++i) {
+            switch (i % 3) {
+            case 0: ap_replace(&f, 1, 0, i ? "z" : "ab\n", 2); break;   /* a row, or all below it */
+            case 1:
+                ++f.frame.intent.serial;
+                f.frame.intent.action = VIEWPORT_SEEK_BYTE;
+                f.frame.intent.target = i < 3 ? 4 : 0;
+                if (!wrap) f.frame.intent.origin.top.hscroll_cols = i % 5;
+                break;
+            case 2: ap_replace(&f, 6, 2, "", 6); break;
+            default: assert(false);
+            }
+            assert(app_paint_begin(f.paint, &f.frame) == LAYOUT_READY);
+            app_paint_result r = ap_step(&f);
+            assert(r.layout == LAYOUT_READY && r.render == RENDER_OK);
+            f.frame.intent.origin.top = r.answer.top;
+            f.frame.intent.action = VIEWPORT_RESTORE;
+            see(&f, &now);
+            assert(unlike(&before, &now) == 0);
+            /* nor does laying the next one out change what is seen */
+            app_paint_frame next = f.frame;
+            next.intent.serial += 100;
+            next.intent.action = VIEWPORT_SEEK_BYTE;
+            next.intent.target = 30;
+            viewport_answer answer;
+            layout_result laid;
+            assert(app_paint_begin(f.paint, &next) == LAYOUT_READY);
+            do laid = app_paint_layout(f.paint, UTF8_GRAPHEME_BUDGET, &answer); while (laid == LAYOUT_MORE);
+            assert(laid == LAYOUT_READY);
+            see(&f, &now);
+            assert(unlike(&before, &now) == 0);
+            app_paint_cancel(f.paint);
+            ap_retire(&f);
+            see(&f, &now);
+            assert((i % 3 == 1 || unlike(&before, &now)) &&
+                   now.at[1][6][0].key.text == f.frame.intent.key.text &&
+                   now.at[1][6][0].top.byte == r.answer.top.byte);
+            before = now;
+        }
+        ap_close(&f);
+    }
+}
+
 static bool status_has(const char *text)
 {
     char status[COLS + 1] = {0};
     for (size_t i = 0; i < COLS; ++i) status[i] = (char)ascii(picture[ROWS - 1][i]);
     const char *found = strstr(status, text);
     return found && (!found[strlen(text)] || found[strlen(text)] == ' ');
+}
+
+/* The frame says whether its row holds all of the message: its length, a
+ * cell of the name, three spaces and the mark (P: draw_status). */
+static void status_whole(void)
+{
+    static const char message[] = "Unsaved. Ctrl+Enter discards", narrow[] = "Widen the window";
+    for (uint32_t mark = 0; mark < 2; ++mark) {
+        for (uint32_t cols = 1; cols <= COLS; ++cols) {
+            ap_fixture f;
+            ap_open(&f, cols, ROWS, 8, "one");
+            f.frame.status = (app_paint_status){.modified = mark, .message = message, .narrow = narrow};
+            app_paint_result r = ap_submit(&f);
+            char row[COLS + 1] = {0};
+            for (size_t i = 0; i < cols; ++i) row[i] = (char)ascii(picture[ROWS - 1][i]);
+            assert(r.whole_message == (strstr(row, message) != NULL));
+            assert(r.whole_message == (cols >= sizeof message - 1 + 4 + mark));
+            /* What does not fit gives its place to the other one, cut where that does not fit either. */
+            assert((strstr(row, narrow) != NULL) == (!r.whole_message && cols >= sizeof narrow - 1 + 4 + mark));
+            assert(r.whole_message || !strstr(row, "Uns"));
+            ap_close(&f);
+        }
+    }
 }
 
 static void status_navigation(void)
@@ -670,7 +818,9 @@ int main(int argc, char **argv)
 {
     if (argc == 1 || !strcmp(argv[1], "capacity")) admit_capacity();
     if (argc == 1 || !strcmp(argv[1], "sequence")) sequence();
+    if (argc == 1 || !strcmp(argv[1], "unpainted-moves")) unpainted_moves();
     if (argc == 1 || !strcmp(argv[1], "chrome-scroll")) chrome_scroll();
+    if (argc == 1 || !strcmp(argv[1], "seen-picture")) seen_picture();
     if (argc == 1 || !strcmp(argv[1], "status-fields")) status_fields();
     if (argc == 1 || !strcmp(argv[1], "wrap-relabel")) wrap_and_relabel();
     if (argc == 1 || !strcmp(argv[1], "markers")) markers_stand_out();
@@ -678,6 +828,7 @@ int main(int argc, char **argv)
     if (argc == 1 || !strcmp(argv[1], "settlement")) settled_damage();
     if (argc == 1 || !strcmp(argv[1], "over-capacity")) over_capacity();
     if (argc == 1 || !strcmp(argv[1], "activation")) font_activation();
+    if (argc == 1 || !strcmp(argv[1], "status-whole")) status_whole();
     if (argc == 1 || !strcmp(argv[1], "status-navigation")) status_navigation();
     if (argc == 1 || !strcmp(argv[1], "supersede-seek")) supersede_rank(true);
     if (argc == 1 || !strcmp(argv[1], "supersede-notice")) supersede_rank(false);

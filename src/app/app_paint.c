@@ -27,6 +27,7 @@ typedef struct picture {
     layout_geometry geometry;
     render_binding binding;
     render_cell *tabs, *status;
+    bool whole_message;
     uint64_t *tab_owners;
 } picture;
 
@@ -52,6 +53,13 @@ struct app_paint {
     render_frame_id accepted;
     picture pictures[2];
     unsigned front;
+    /* The picture before the front one, to be asked while the front one is
+     * not shown yet. A row both have is read from the front one's, any other
+     * is copied into past_hits, since the next layout writes over it. */
+    picture past; /* view.serial 0: none */
+    layout_row *past_row;
+    layout_hit *past_hits;
+    uint32_t past_rows;
     render_cell *rows;
     render_strip *runs;
     tab_glyph *tab_glyphs;
@@ -118,12 +126,16 @@ render_rc app_paint_open(base_arena *arena, layout *l, const render_limits *limi
     uint64_t *owners = base_arena_alloc(arena, 2 * cols * sizeof *owners, _Alignof(uint64_t));
     render_strip *runs = base_arena_alloc(arena, rows / 2 * sizeof *runs, _Alignof(render_strip));
     tab_glyph *keys = base_arena_alloc(arena, tab_bytes, _Alignof(tab_glyph));
-    if (!p || !grid || !chrome || !owners || !runs || !keys) {
+    size_t past_bytes;
+    bool fits = !__builtin_mul_overflow(count, sizeof(layout_hit), &past_bytes);
+    layout_row *past_row = base_arena_alloc(arena, rows * sizeof *past_row, _Alignof(layout_row));
+    layout_hit *past_hits = fits ? base_arena_alloc(arena, past_bytes, _Alignof(layout_hit)) : NULL;
+    if (!p || !grid || !chrome || !owners || !runs || !keys || !past_row || !past_hits) {
         base_arena_reset_to_mark(arena, mark);
         return RENDER_CAPACITY;
     }
     *p = (app_paint){.layout = l, .limits = *limits, .runtime_slots = (uint32_t)font->slots,
-        .rows = grid, .runs = runs, .tab_glyphs = keys};
+        .rows = grid, .runs = runs, .tab_glyphs = keys, .past_row = past_row, .past_hits = past_hits};
     for (size_t i = 0; i < 2; ++i) {
         p->pictures[i].tabs = chrome + 2 * i * cols;
         p->pictures[i].status = p->pictures[i].tabs + cols;
@@ -613,7 +625,10 @@ static void draw_status(app_paint *p, picture *pic)
     /* Keep a name cell and, when needed, its modified mark. Give each
      * following field a separating cell and fit their text independently. */
     uint32_t mark = s->modified && cols > 1, room = cols - 1 - mark;
-    uint32_t n_notice = room > 3 ? min32((uint32_t)strlen(notice), room - 3) : 0;
+    uint32_t most = room > 3 ? room - 3 : 0;
+    pic->whole_message = !s->message || strlen(notice) <= most;
+    if (!pic->whole_message && s->narrow) notice = s->narrow;
+    uint32_t n_notice = min32((uint32_t)strlen(notice), most);
     room -= n_notice ? n_notice + 1 : 0;
     uint32_t n_pos = room > 1 ? min32((uint32_t)position_len, room - 1) : 0;
     uint32_t notice_at = cols - n_notice;
@@ -749,26 +764,44 @@ static render_rc get_tile(void *ctx, render_image_id id, render_tile_view *out)
         ? RENDER_OK : RENDER_STALE;
 }
 
-app_paint_result app_paint_step(app_paint *p, size_t credit)
+/* Between the acceptance of next and its presentation in layout, where the
+ * rows of both can be read. */
+static void keep_past(app_paint *p, const picture *next)
 {
-    app_paint_result r = {.layout = LAYOUT_STALE};
-    if (!p) return r;
+    p->past = p->pictures[p->front];
+    p->past_rows = 0;
+    if (!p->past.view.serial) return;
+    layout_row old, new;
+    for (uint32_t y = 0; layout_row_at(&p->past.view, y, &old); ++y) {
+        if (!layout_row_at(&next->view, y, &new) || new.hits != old.hits) {
+            layout_hit *copy = p->past_hits + (size_t)y * p->limits.cols;
+            memcpy(copy, old.hits, p->past.view.cols * sizeof *copy);
+            old.hits = copy;
+        }
+        p->past_row[p->past_rows++] = old;
+    }
+}
+
+layout_result app_paint_layout(app_paint *p, size_t credit, viewport_answer *answer)
+{
+    if (!p) return LAYOUT_STALE;
     picture *pic = candidate(p);
+    layout_result rc;
     switch (p->phase) {
     case PAINT_IDLE:
-        return r;
+        return LAYOUT_STALE;
     case PAINT_RESTART:
-        r.layout = begin_layout(p, &p->frame, false);
-        if (r.layout != LAYOUT_READY) {
+        rc = begin_layout(p, &p->frame, false);
+        if (rc != LAYOUT_READY) {
             app_paint_cancel(p);
-            return r;
+            return rc;
         }
         /* fall through */
     case PAINT_LAYOUT:
-        r.layout = layout_step(p->layout, credit, &pic->answer, &pic->view);
-        if (r.layout != LAYOUT_READY) {
-            if (r.layout != LAYOUT_MORE && r.layout != LAYOUT_WAIT) forget_request(p);
-            return r;
+        rc = layout_step(p->layout, credit, &pic->answer, &pic->view);
+        if (rc != LAYOUT_READY) {
+            if (rc != LAYOUT_MORE && rc != LAYOUT_WAIT) forget_request(p);
+            return rc;
         }
         draw_status(p, pic);
         p->phase = PAINT_SUBMIT;
@@ -776,8 +809,17 @@ app_paint_result app_paint_step(app_paint *p, size_t credit)
     case PAINT_SUBMIT:
         break;
     }
+    *answer = pic->answer;
+    return LAYOUT_READY;
+}
 
-    r.layout = LAYOUT_READY;
+app_paint_result app_paint_step(app_paint *p, size_t credit)
+{
+    app_paint_result r = {0};
+    viewport_answer answer;
+    r.layout = app_paint_layout(p, credit, &answer);
+    if (r.layout != LAYOUT_READY) return r;
+    picture *pic = candidate(p);
     prepare(p, pic);
     render_source source = {p, current, get_run, get_row, get_region, get_identity, get_tile};
     r.render = render_submit(p->renderer, &p->offer, &source, &r.frame, &r.need);
@@ -790,16 +832,18 @@ app_paint_result app_paint_step(app_paint *p, size_t credit)
     p->first = p->last = 0;
     p->staged = false;
     font_async_activate(p->font, version(pic->binding.font));
+    keep_past(p, pic);
     if (layout_present(p->layout, &pic->view)) {
         p->front = 1 - p->front;
         p->shown_rank = p->frame.source.rank_serial;
         p->shown_ink = p->ink;
         p->shown_pressure = p->pressure;
         r.answer = pic->answer;
+        r.whole_message = pic->whole_message;
         r.retry_pressure = p->pressure && !p->pressure_retry;
     } else {
         /* A mapped backing may fault between submit and the signed commit. */
-        p->pictures[p->front].view.serial = 0;
+        p->pictures[p->front].view.serial = p->past.view.serial = 0;
         layout_cancel(p->layout);
         r.layout = LAYOUT_CONFLICT;
     }
@@ -819,18 +863,41 @@ bool app_paint_step_all(app_paint *const *painters, size_t count, size_t credit,
     return more;
 }
 
+/* layout_hit_at for a picture layout no longer has. */
+static void past_point(const picture *pic, const layout_row *r, layout_hit h, int64_t x, app_paint_hit *hit)
+{
+    int64_t cell = (int64_t)pic->binding.cell_width * RENDER_Q8_ONE;
+    hit->byte = h.lo;
+    if (h.kind == LAYOUT_TEXT) {
+        uint32_t mid = h.width / 2;
+        bool after = h.part > mid || (h.part == mid && (!(h.width % 2) || x % cell >= cell / 2));
+        hit->byte = r->cert.byte + (after ? h.hi : h.lo);
+    }
+    hit->trailing = hit->byte == r->cert.end && hit->byte == r->cert.next;
+}
+
+static bool front_is_shown(const app_paint *p)
+{
+    render_counters c;
+    render_stats(p->renderer, &c);
+    return c.presentation == RENDER_PRESENTED || !same_frame(c.accepted, p->accepted);
+}
+
 app_paint_hit app_paint_hit_at(const app_paint *p, int64_t x, int64_t y)
 {
     app_paint_hit hit = {0};
     if (!p || x < 0 || y < 0) return hit;
     const picture *pic = &p->pictures[p->front];
     if (!pic->view.serial) return hit;
+    bool past = p->past.view.serial && !front_is_shown(p);
+    const uint64_t *tab_owners = pic->tab_owners;
+    if (past) pic = &p->past;
     uint32_t cols = pic->binding.cols;
     uint64_t col = (uint64_t)x / ((uint64_t)pic->binding.cell_width * RENDER_Q8_ONE);
     int64_t row_q8 = (int64_t)pic->binding.cell_height * RENDER_Q8_ONE;
     if (col >= cols) return hit;
     if (y < row_q8) {
-        uint64_t tab = pic->tab_owners[col];
+        uint64_t tab = tab_owners[col];
         if (tab) return (app_paint_hit){.kind = APP_PAINT_TAB, .key = pic->view.key, .tab = tab};
         return hit;
     }
@@ -838,13 +905,18 @@ app_paint_hit app_paint_hit_at(const app_paint *p, int64_t x, int64_t y)
     uint32_t row, within;
     if (!viewport_pixel_row(&pic->view.frame, y, &row, &within)) return hit;
     layout_row r;
-    if (!layout_row_at(&pic->view, row, &r)) return hit;
+    if (past) {
+        if (row >= p->past_rows) return hit;
+        r = p->past_row[row];
+    } else if (!layout_row_at(&pic->view, row, &r)) return hit;
     layout_hit h = r.hits[col];
     if (h.kind == LAYOUT_GUTTER)
         return (app_paint_hit){.kind = APP_PAINT_GUTTER, .key = pic->view.key,
-            .byte = h.lo, .lo = h.lo, .hi = h.lo};
-    if (!layout_hit_at(&pic->view, pic->view.key, x, y, &hit.byte, &hit.trailing))
+            .byte = h.lo, .lo = h.lo, .hi = h.lo, .top = pic->answer.top};
+    if (past) past_point(pic, &r, h, x, &hit);
+    else if (!layout_hit_at(&pic->view, pic->view.key, x, y, &hit.byte, &hit.trailing))
         return (app_paint_hit){0};
+    hit.top = pic->answer.top;
     hit.kind = APP_PAINT_TEXT;
     hit.key = pic->view.key;
     hit.lo = h.kind == LAYOUT_TEXT ? r.cert.byte + h.lo : hit.byte;
