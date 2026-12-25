@@ -7,14 +7,17 @@ Each prints one line: ok or FAIL, what was measured, and a picture. Texts are co
 
 import argparse
 import multiprocessing
+import os
 from pathlib import Path
 import random
+import shutil
 import signal
 import sys
 import time
 
-from attack import SCRATCH, difference
-from drive import Editor, Server, die_with_parent, target_for
+import answers
+from attack import SCRATCH, calibrate, difference
+from drive import DISPLAYS, Editor, Server, die_with_parent, target_for
 import questions
 
 BIG = 100_000_000
@@ -320,8 +323,8 @@ def new_name(editor):
 
 ALL = [big_file, big_line, key_storm, undo_run, resize_typing, held_key, save_typing, quit_saving, early_resize,
        small_window, held_arrow, fast_saves, hidden_indent, quick_click, write_protected, new_name,
-       *questions.ALL]
-ENDED = {quit_saving, early_resize, *questions.ENDED}     # these end the editor themselves
+       *questions.ALL, *answers.ALL]
+ENDED = {quit_saving, early_resize, *questions.ENDED, *answers.ENDED}     # these end the editor themselves
 
 
 def one(job):
@@ -329,10 +332,15 @@ def one(job):
     die_with_parent()
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(3))
     play = next(f for f in ALL if f.__name__ == name)
-    base = SCRATCH / f"edge-{name}"
-    server = Server(base, offset=ALL.index(play))
-    editor = Editor(server, target_for("v2", exe), base, sanitized=sanitized)
-    begun = time.monotonic()
+    base = SCRATCH / f"edge-{name}-{os.getpid()}"       # two runs at once share nothing
+    server = Server(base, offset=(ALL.index(play) + os.getpid()) % len(DISPLAYS))
+    target = target_for("v2", exe)
+    if play in answers.ALL:
+        calibrate(server, target)
+    if play in answers.SMALL_DISK:
+        base = answers.small_disk(base, play)
+    editor = Editor(server, target, base, sanitized=sanitized)
+    begun, wrong = time.monotonic(), "not finished"
     try:
         try:
             wrong, note = play(editor)
@@ -341,7 +349,10 @@ def one(job):
         except Exception as error:
             wrong, note = f"{type(error).__name__}: {error}", []
         if editor.process and editor.process.poll() is None:
-            editor.screenshot(out / f"{name}.png")
+            try:
+                editor.screenshot(out / f"{name}.png")
+            except Exception as error:      # the window is closing
+                note = [*note, f"no picture: {type(error).__name__}"]
         elif not wrong and play not in ENDED:
             wrong = "it ended"
         reports = editor.reports()
@@ -351,6 +362,8 @@ def one(job):
     finally:
         editor.close()
         server.close()
+        if not wrong:
+            shutil.rmtree(base, ignore_errors=True)
 
 
 def main():

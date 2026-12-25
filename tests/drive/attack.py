@@ -66,6 +66,7 @@ class Asked(Exception):
 
 
 THEIRS = b"written by another program\n"
+KEEPS = {"ask", "answer", "other", "save", "check", "sleep", "wheel", "resize", "focus", "cover"}   # no withdrawal
 
 
 class Run:
@@ -79,12 +80,16 @@ class Run:
         name, _ = files.FILES[case["file"]]
         self.path = self.editor.work / "d" / name       # the directory can go away without the sandbox
         self.stats = {"events": 0, "checks": 0, "slowest": 0.0, "slow": 0, "odd": 0, "rss": 0,
-                      "resaved": 0, "asked": 0, "drain": 0.0, "looks": 0, "read": 0}
+                      "resaved": 0, "asked": 0, "drain": 0.0, "looks": 0, "read": 0,
+                      "questions": 0, "replaced": 0, "left": 0, "nothing": 0, "stale": 0, "either": 0}
         self.probes = 0
         self.owed = False       # input that may take a while is on its way
         self.focused = True
         self.size = tuple(case["size"])
         self.conflict = None    # what another program did to the file since the last save
+        self.standing = None    # the question that stands: "replace", "close" or None
+        self.about = None       # the file as it was when the question about it was asked
+        self.sure = True        # False where a step may or may not have withdrawn the question
         self.step = None
         self.last_key = None
 
@@ -169,7 +174,20 @@ class Run:
         if self.model.unknown_caret() and name in ("type", "key", "hold", "save") or \
                 name == "click" and rest[2] and self.model.unknown_caret():
             self.probe()
+        text = self._where()
         getattr(self, "do_" + name.replace("-", "_"))(*rest)
+        if self.standing and name not in KEEPS:
+            now = self._where()
+            if name == "type" or step[:2] == ["key", "Escape"] or None not in (text, now) and text != now:
+                self.standing = None
+            else:
+                self.sure = False
+
+    def _where(self):
+        """Text and caret where they are certain, or None."""
+        if len(self.model.states) > 1 or self.model.unknown_caret():
+            return None
+        return self.model.states[0].text, self.model.states[0].caret
 
     def _send(self, act, *args, events=1, **more):
         self.stats["events"] += events
@@ -316,6 +334,8 @@ class Run:
             return  # see _save
         self.model.maybe_seal()     # not if it is refused, because another save runs
         self.owed = True
+        if self.conflict or self._protected():      # it asks again; after "touch" it may save
+            self.standing, self.about, self.sure = "replace", self._facts(), self.conflict != "touch"
         self._send(self.editor.key, "ctrl+s")
 
     def _drain(self):
@@ -427,6 +447,147 @@ class Run:
             self.path.chmod(0o444)
         self.conflict = what
 
+    # -- questions ----------------------------------------------------------------------
+
+    def _facts(self):
+        """What the editor may compare. A chmod to the same mode also counts as a change."""
+        changed = self.path.stat().st_ctime_ns if self.path.exists() else None
+        return self._identity(), self._protected(), changed
+
+    def do_other(self, what):
+        """Another program changes the file, whether a question stands or not."""
+        self._drain()
+        time.sleep(.02)                     # a later time stamp than our own save
+        self.serial = getattr(self, "serial", 0) + 1
+        letters = THEIRS + b"%d\n" % self.serial
+        old = self.path.read_bytes() if self.path.exists() else None
+        if what == "readonly" and old is not None:
+            self.path.chmod(0o444)
+        elif what == "delete" and old is not None:
+            self.path.unlink()
+        elif what == "replace" or old is None:
+            other = self.path.with_name("other")
+            other.write_bytes(letters)
+            other.rename(self.path)
+        else:                               # in place, as a shell's > and >> do
+            mode = self.path.stat().st_mode & 0o777
+            self.path.chmod(0o600)
+            with self.path.open("ab" if what == "append" else "r+b") as f:
+                if what == "rewrite":
+                    f.write(bytes(b ^ 1 if b > 32 else b for b in old[:4096]) or letters)
+                elif what == "cut":
+                    f.truncate(len(old) // 2)
+                    f.seek(0, os.SEEK_END)
+                    f.write(b"!")
+                else:
+                    f.write(letters)
+            self.path.chmod(mode)
+        self.conflict = what
+
+    def do_ask(self, how):
+        """Asks for a save that needs an answer, or to close over unsaved text."""
+        if not self.focused:
+            self.do_focus(True)
+        if how in ("quit", "button"):
+            if self.model.unknown_caret():
+                self.probe()
+            self.model.insert("q", time.monotonic())
+            self.editor.key("q")
+            self._drain()
+            before = self._facts()
+            self.editor.key("ctrl+q") if how == "quit" else self.editor.ask_close()
+            what, row = "close", "Ctrl+Enter discards"
+        elif self.conflict in (None, "touch") and not self._protected():
+            return self.check()
+        else:
+            self._drain()
+            before = self._facts()
+            if how == "held-save":
+                self.editor.hold("ctrl", True)
+                self.editor.hold("s", True)
+                time.sleep(.9)              # the server repeats a key after 660 ms
+                self.editor.hold("s", False)
+                self.editor.hold("ctrl", False)
+            else:
+                self.editor.key("ctrl+s", 5 if how == "saves" else 1)
+            what, row = "replace", "Ctrl+Enter replaces it"
+        self.model.maybe_seal()
+        self.stats["questions"] += 1
+        self._says(row)
+        if not self.editor.alive():
+            raise Failure("lost-text", f"{how} ended the editor without an answer")
+        if self._facts() != before:
+            raise Failure("overwrote", f"{how} wrote without an answer ({self.conflict})")
+        self.standing, self.about, self.sure = what, before, True
+
+    def do_answer(self):
+        """ANSWER counts for the question that stands, if the file is still as it was then."""
+        if not self.focused:
+            self.do_focus(True)
+        self._drain()
+        what, self.standing = self.standing, None
+        facts = self._facts()
+        self.editor.key(ANSWER)
+        if what == "close":
+            return self._left(facts)
+        due = what == "replace" and facts == self.about
+        end = time.monotonic() + (HANG_S if due and self.sure else ASKED_S)
+        while self.editor.alive() and self._facts() == facts and time.monotonic() < end:
+            time.sleep(.01)
+        time.sleep(.05)
+        if not self.editor.alive():
+            self._dead()
+        if self._facts() == facts:
+            if due and self.sure:
+                raise Failure("no-answer", f"{ANSWER} did not replace the file ({self.conflict})")
+            if what and not due and self.sure:
+                self.stats["stale"] += 1
+                self._says("nothing replaced", "nothing written")
+            else:
+                self.stats["either" if due else "nothing"] += 1
+                self._says("Ctrl+Enter", absent=True) if self.sure else None
+            return
+        if not due:
+            raise Failure("overwrote", f"{ANSWER} wrote though " + (
+                f"the file had changed since the question ({self.conflict})" if what else "no question stood"))
+        data = self.path.read_bytes()
+        if not self.model.saved(data):
+            self._wrong(data)
+        self.conflict = None
+        self.stats["replaced"] += 1
+
+    def _left(self, facts):
+        """The answer to the question about closing: the text goes, the file stays as it was."""
+        try:
+            code = self.editor.process.wait(timeout=HANG_S if self.sure else 1)
+        except Exception:
+            if self.sure:
+                raise Failure("no-answer", f"{ANSWER} did not close the editor") from None
+            self.stats["either"] += 1
+            return
+        if code:
+            self._dead()
+        self._reports()
+        if self._facts() != facts:
+            raise Failure("overwrote", "closing without saving wrote the file")
+        self.stats["left"] += 1
+        self.conflict, self.owed, self.size = None, False, tuple(self.editor.size)
+        self._launch()
+
+    def _says(self, *parts, absent=False):
+        """The status row holds one of `parts`, or none of them, soon."""
+        if self.size[0] < 1000 or self.size[1] < 150 or self.size[0] > 1900 or self.size[1] > 1190:
+            time.sleep(ASKED_S)
+            return
+        end = time.monotonic() + HANG_S
+        while self.editor.alive():
+            row = self.screen.status()
+            if any(part in row for part in parts) != absent:
+                return
+            if time.monotonic() > end:
+                raise Failure("status", f"the row says {row!r}, {'still' if absent else 'not'} {parts}")
+            time.sleep(.02)
+
     def _refused(self, what, letter):
         """A save that cannot work: the editor lives, and later saves show that it kept the text."""
         self.model.insert(letter, time.monotonic())
@@ -507,6 +668,7 @@ class Run:
         """Ctrl+S, then the file's bytes once `accept` takes them, or the last bytes seen."""
         if not self.focused:
             self.do_focus(True)
+        self.standing = None        # by the letter typed before, or by this save
         if self.conflict or self._protected():
             return self._answered(accept)
         before = self._identity()
@@ -554,7 +716,7 @@ class Run:
         """Ctrl+S where the editor has to ask first, and the answer; the file's bytes at the end."""
         what, self.conflict = self.conflict or "protected", None
         before, theirs = self._identity(), self.path.read_bytes() if self.path.exists() else None
-        for n, press in enumerate(("ctrl+s", ANSWER, ANSWER)):  # changed and protected are two questions
+        for n, press in enumerate(("ctrl+s", ANSWER)):      # changed and protected are one question
             if press is None:
                 self.editor.key("ctrl+q")           # the text is unsaved, so this is refused as well
                 time.sleep(ASKED_S)
@@ -876,13 +1038,17 @@ def main():
     done = [r for r in results if r[1] != "harness"]
     failed = [r for r in done if r[1]]
     total = {k: sum(r[3].get(k, 0) for r in done)
-             for k in ("events", "checks", "slow", "odd", "resaved", "asked", "looks", "read")}
+             for k in ("events", "checks", "slow", "odd", "resaved", "asked", "looks", "read",
+                       "questions", "replaced", "left", "nothing", "stale", "either")}
     print(f"\n{len(done)} sessions, {total['events']} events, {total['checks']} checks, "
           f"{total['looks']} pictures judged and {total['read']} of them read; "
           f"{len(failed)} failed; slow answers {total['slow']}, "
           f"slowest {max((r[3].get('slowest', 0) for r in done), default=0):.2f} s, "
           f"undo groups against the clock {total['odd']}, saves pressed again {total['resaved']}, "
           f"ended at a question {total['asked']}, "
+          f"{total['questions']} questions: {ANSWER} replaced {total['replaced']}, closed {total['left']}, "
+          f"was refused after a new change {total['stale']}, rightly did nothing {total['nothing']}, "
+          f"found it perhaps withdrawn {total['either']}, "
           f"largest {max((r[3].get('rss', 0) for r in done), default=0) >> 20} MiB")
     for seed, kind, text, _ in failed:
         print(f"  seed {seed}: {text[:300]}")

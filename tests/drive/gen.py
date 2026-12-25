@@ -151,13 +151,38 @@ def disk(r):
     return [["disk", r.choice(["replace", "delete", "readonly", "touch", "directory", "directory"])], *writing(r)[:2]]
 
 
+OTHERS = ["replace", "replace", "append", "rewrite", "cut", "delete", "readonly"]
+
+
+def question(r):
+    """Another program or a close request makes v2 ask; the answer comes, comes late, or never."""
+    withdraw = r.choice([["key", "Escape", 1], ["type", r.choice(["a", "x y", "\n"])], ["key", "Left", 1],
+                         ["key", "Right", 2], ["key", "ctrl+z", 1], ["key", "ctrl+End", 1], ["key", "BackSpace", 1],
+                         ["click", round(r.random(), 3), round(r.random(), 3), False]])
+    keep = r.choice([["wheel", 3], ["resize", *r.choice(SIZES)], ["cover"], ["sleep", 400], ["save"]])
+    save, close = ["ask", r.choice(["save", "save", "saves", "held-save"])], ["ask", r.choice(["quit", "button"])]
+    other, more = ["other", r.choice(OTHERS)], ["other", r.choice(OTHERS)]
+    out = [other, *writing(r)[:r.randint(0, 2)]]
+    return out + r.choice([
+        [save, ["answer"]], [save, ["answer"], ["answer"]], [save, keep, ["answer"]],
+        [save, withdraw, ["answer"]], [save, withdraw, ["answer"], save, ["answer"]],
+        [save, more, ["answer"], ["answer"]], [save, more, ["answer"], save, ["answer"]],
+        [save, more, save, ["answer"]], [save, withdraw], [save], [["answer"]],
+        [save, close, ["answer"]], [close, save, ["answer"]], [save, close, withdraw, ["answer"]],
+        [close, withdraw, ["answer"], save, ["answer"]], [close, ["answer"]], [close, more, ["answer"]],
+        [close, keep, save, more, ["answer"]], [save, *save_while_typing(r), ["answer"]],
+    ]) + writing(r)[:r.randint(0, 3)]
+
+
 NORMAL = [(writing, 10), (selecting, 4), (undoing, 4), (scripts, 2), (mouse, 2), (brackets, 2), (cover, 1)]
 HOSTILE = [(writing, 5), (selecting, 3), (undoing, 2), (scripts, 2), (mouse, 3), (key_flood, 3),
            (resize_storm, 2), (extreme_window, 1), (small_saves, 2), (undo_storm, 2), (paste_sized, 1),
            (wheel_while_typing, 2), (save_while_typing, 3), (focus_games, 1), (fonts, 1), (cover, 1)]
 
 DISK = [(writing, 4), (disk, 3), (undoing, 1), (save_while_typing, 1), (small_saves, 1)]
-TABLES = {"normal": NORMAL, "hostile": HOSTILE, "disk": DISK}
+ASK = [(question, 9), (writing, 2), (undoing, 2), (selecting, 1), (scripts, 1), (mouse, 1), (save_while_typing, 1),
+       (small_saves, 1), (focus_games, 1)]
+TABLES = {"normal": NORMAL, "hostile": HOSTILE, "disk": DISK, "ask": ASK}     # "ask" only by --mode
 
 
 def make(seed, *, bursts=14, files=None, mode=None):
@@ -169,7 +194,7 @@ def make(seed, *, bursts=14, files=None, mode=None):
     steps = []
     for _ in range(r.randint(bursts // 2, bursts)):
         burst = r.choices([f for f, _ in table], [w for _, w in table])[0]
-        steps += [*burst(r), ["check"]]
+        steps += [*burst(r), *([["check"]] if mode != "ask" or r.random() < .4 else [])]
     steps += r.choice([[], [], [["idle"]], [["reopen"], *writing(r), ["check"]], [["close-save"]],
                        [["resize", *r.choice(TINY)], ["close-save"]],
                        [["resize", *r.choice(TINY)], ["close-dirty"], ["check"]], [["repaint"]],

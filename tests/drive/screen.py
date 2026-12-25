@@ -82,6 +82,19 @@ class Screen:
             return None
         return x, y, width, height
 
+    def status(self, picture=None):
+        """The text of v2's last row as it is on the screen, or "" where there is no such row."""
+        letters = self.letters[self.role]
+        picture = self.editor.picture() if picture is None else picture
+        w, h = letters.width, letters.height
+        rows, columns = picture.shape[0] // h, picture.shape[1] // w
+        if rows < 3 or not columns:
+            return ""
+        row = picture[(rows - 1) * h:rows * h, :columns * w]
+        found = shapes_of(row.reshape(h, columns, w, 3).swapaxes(0, 1))
+        away = np.abs(found[:, None] - letters.table[None]).mean(axis=(2, 3))
+        return "".join((" " + CHARS)[i] for i in away.argmin(axis=1)).strip()
+
     def wait_caret(self, other=None, timeout=3):
         end = time.monotonic() + timeout
         while time.monotonic() < end:

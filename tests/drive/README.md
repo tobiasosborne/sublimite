@@ -10,12 +10,12 @@ profile directory outside its sandbox. Needs python3-xlib, numpy, PIL.
 | `drive.py` | Xvfb, keyboard, mouse, window, pictures, process figures, sanitizer reports |
 | `model.py` | What text, caret, selection and undo history should be, written from the signed headers |
 | `files.py` | The files to edit, each a function of a seed |
-| `gen.py` | Random sessions: `normal` (a person at work), `hostile`, `disk` (another program changes the file) |
+| `gen.py` | Random sessions: `normal` (a person at work), `hostile`, `disk` (another program changes the file), `ask` (questions answered, withdrawn, ignored or overtaken; only with `--mode ask`) |
 | `screen.py` | Finds the caret and reads the rows back from pixels |
 | `attack.py` | Runs, judges, replays and shrinks sessions |
 | `hand.py` | Keeps one editor open and drives it step by step, with pictures |
 | `san.mk` | Builds the program with ASan and UBSan |
-| `edge.py`, `questions.py` | Scripted scenarios; the second file has those about questions, new names and small windows |
+| `edge.py`, `questions.py`, `answers.py` | Scripted scenarios; the second file has those about questions, new names and small windows, the third the attacks on the answer key, links and full disks |
 | `selftest.py`, `broken.c` | Plants faults and shows that each is caught |
 
     unset DISPLAY WAYLAND_DISPLAY
@@ -32,13 +32,17 @@ in `small/` the shortest session that still fails the same way. `--role v1` is f
 
 `python3 -B tests/drive/edge.py --exe build/sublimite-v2 [NAME ...]` plays what the random attack does not reach: a
 95 MiB file, a 10 MB line, 4,000 keys at once, 1,500 undo steps, resizing and saving while typing, one scenario for
-each fault found by hand, and those of `questions.py`. Each prints `ok` or `FAIL` and leaves a picture in `--out`.
+each fault found by hand, and those of `questions.py` and `answers.py`. Each prints `ok` or `FAIL` and leaves a picture in `--out`.
 
 The questions follow one rule: the key that asks can never answer. Before a save replaces another program's change or a
 write-protected file, and before a close drops text, v2 asks. Ctrl+S, Ctrl+Q and the close button only ask again,
 however often or long they are pressed. `ANSWER` in `attack.py` (Ctrl+Enter), pressed after the question is on the
 screen, is the answer. Escape, an edit or a caret move withdraws the question. The preview e502059a still takes a
 second press as the answer, so there every scenario that has to answer fails.
+
+`full_disk` and `full_profile` mount a 1 MiB tmpfs in a user namespace of their own; no root is needed. `link_race`
+counts how often a version that arrives between the last look at the name and the rename is replaced, a known gap (N1
+in `docs/decisions/L2-1-file.md`), and fails above 7 of 150 (E, 1 to 3 seen (M)).
 
 ## Faults the attack steps around
 
