@@ -267,6 +267,13 @@ EDIT_DOUBLE_WRAPS := journal_state journal_range_allowed journal_request_result 
                      $(addprefix journal_command_,begin payload member abort final) os_file_pwrite_once os_file_sync_data
 LDFLAGS_edit_double_test := $(foreach s,$(EDIT_DOUBLE_WRAPS),-Wl,--wrap=$(s))
 $(foreach c,rel san tsan,$(eval $(B)/$(c)/tests/edit_double_test: $(B)/$(c)/tests/support/edit_journal_test_hooks.o))
+# The unit suite again, on the writer: edit_real_test.c answers the double's
+# interface, the cases are edit_test's own object.
+EDIT_REAL_WRAPS := $(EDIT_TEST_WRAPS) journal_state journal_request_release \
+                   $(addprefix journal_command_,begin member final) os_file_pwrite_once os_file_sync_data
+LDFLAGS_edit_real_test = $(filter %/tests/edit_test.o,$^) $(foreach s,$(EDIT_REAL_WRAPS),-Wl,--wrap=$(s))
+$(foreach c,rel san tsan,$(eval $(B)/$(c)/tests/edit_real_test: $(B)/$(c)/tests/edit_test.o $(B)/$(c)/src/piece/piece_test_hooks.o $(B)/$(c)/src/edit/edit_test_hooks.o))
+LDFLAGS_edit_kill_test := -Wl,--wrap=os_file_pwrite_once,--wrap=os_file_sync,--wrap=os_dir_sync
 # Law 2 runs on the writer itself.
 LDFLAGS_law2_edit_test := $(foreach s,os_vm_reserve os_file_pwrite_once journal_command_begin journal_command_abort,-Wl,--wrap=$(s))
 $(B)/fuzz/edit_fuzz: $(B)/fuzz/tests/support/edit_journal.o
