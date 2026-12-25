@@ -64,7 +64,11 @@ struct journal;
  * survives any of these cutoffs.
  *
  * IDLE_CLEAN permits ordinary save and IDLE_CHANGED offers Keep or
- * reload. CLEAN means no classified external change. RELOADING acquires
+ * reload. CLEAN means no classified external change: no conflict, not
+ * "saved". A cancelled Save As whose name another program took ends
+ * there when the buffer's own file is untouched (A38 a), with the saved
+ * ID as it was, SAVE_FAILED and CHANGED; native_error is OS_E_EXIST when
+ * the name was expected to be free. RELOADING acquires
  * a replacement source. PREPARING secures the temp, peers and PREPARED.
  * WRITING publishes the target. DIRSYNC_RETRY owns an installed target
  * awaiting only its directory barrier. VERIFYING_FD compares the path
@@ -158,7 +162,8 @@ typedef struct savectl_model {
  * authority relying on a disproved destination and preserves independently
  * verified claims and recoverable text. It applies to a classified foreign
  * destination on definitive failure or protected cancellation, including
- * conflict protection after a complete FINISHED. Classify the destination
+ * conflict protection after a complete FINISHED. A Save As onto a taken
+ * name is FOREIGN also when the buffer itself ends IDLE_CLEAN. Classify the destination
  * itself: a conflict solely on the saver's old source during Save As does
  * not disprove the destination. The three outcomes correspond to retaining,
  * transferring and withdrawing ownership. */
@@ -263,8 +268,10 @@ typedef struct savectl_reload_result {
  * prior recovery, SOURCE for missing validation, NOMEM or LIMIT. */
 savectl_err savectl_create(savectl **out, const savectl_options *options);
 
-/* Edit publishes every committed revision here, even when undo restores a
- * previous ID. This invalidates older reload results without I/O. */
+/* The caller's duty after every edit: publish the committed revision here,
+ * also when undo restores a previous ID. Dirty, the admission of a save and
+ * the text a checkpoint is asked for all rest on it, and it invalidates older
+ * reload results. No I/O. */
 void savectl_content_identity(savectl *s, uint64_t current_id);
 
 /* The model is a value copy. Dirty means saved_id is zero or differs from
@@ -272,7 +279,11 @@ void savectl_content_identity(savectl *s, uint64_t current_id);
  * capture token for this buffer. NO_SAVE precedes admission. ADMITTED
  * retains an open request, SAVED reports verified durable finish and
  * CANCELLED reports durable cancellation. SAVE_FAILED carries the
- * failure diagnosis. An ambiguous effect still owns its cutoff. Failure
+ * failure diagnosis, also for the settled Save As onto a taken name.
+ * Deletion of the bound file makes the saved ID unknown (A38 b), and a file
+ * that appears under the name later does not bring it back. After any other
+ * external change a buffer that still equals its saved text keeps the ID,
+ * so that it can be reloaded silently (A28). An ambiguous effect still owns its cutoff. Failure
  * describes the most recent operation failure, including asynchronous I/O.
  * On failed verification of a complete FINISHED, publish SAVE_FAILED
  * with CHANGED on entry to IDLE_CHANGED. Checkpoint progress and its
@@ -293,7 +304,20 @@ const file_expectation *savectl_target_identity(const savectl *s);
  * before capture or be aborted and restaged by value. BUSY covers a
  * stale boundary, outstanding check or conflicting dependency. CLOSED,
  * CHANGED, SOURCE, LIMIT and NOMEM describe pre-admission refusal.
- * Success retains the cutoff while file writes and syncs S. */
+ * Success retains the cutoff while file writes and syncs S.
+ *
+ * A capture that must WAIT answers BUSY, with JOURNAL_WAIT as the model's
+ * service_error. Nothing was admitted: ask again next turn, with a fresh
+ * snapshot and content ID, because the text may have changed since.
+ *
+ * FILE_IO while the last look at the bound name failed: a save over that
+ * name waits until it can be seen, and this call looks again. A save to
+ * another name is admitted (A38 e), and the look stays owed. S's source is
+ * validated through its held descriptor before the temp is written and
+ * after its last byte, and a temp that failed it is never published. A
+ * save over the bound name validates it once more before the rename; a Save
+ * As does not (A38 d). A source that changed later is reported after SAVED,
+ * by IDLE_CHANGED with SOURCE. */
 savectl_err savectl_save_request(savectl *s, const savectl_request *request);
 
 /* Queue the sole eligible action, including during close. Retry the
@@ -303,21 +327,30 @@ savectl_err savectl_save_request(savectl *s, const savectl_request *request);
  * Return BUSY elsewhere or while the action is pending. */
 savectl_err savectl_resolve(savectl *s);
 
-/* Coalesce watch and focus hints and schedule an off-path identity check. */
+/* Coalesce watch and focus hints and schedule an off-path identity check.
+ * In IDLE_CHANGED it asks only whether the file is gone (A38 b), and offers a
+ * protection that its source denied another try. */
 void savectl_file_event(savectl *s);
 /* Reload accepts discarding local edits through the captured revision.
  * Keep accepts the observed destination after securing the current text.
  * Both require an open idle controller and Keep requires IDLE_CHANGED.
- * Admission may return BUSY, CLOSED, SOURCE or FILE_IO. An asynchronous
- * failure leaves the old tree installed and supplies a model diagnostic. */
+ * Admission may return BUSY, CLOSED, SOURCE or FILE_IO, and reload NOMEM
+ * when there is no memory for the acquisition. An asynchronous failure
+ * leaves the old tree installed and supplies a model diagnostic. A reload
+ * that fails or is superseded leaves the change it answered to a new check. */
 savectl_err savectl_reload(savectl *s);
 savectl_err savectl_keep(savectl *s);
 /* Transfer the ready, validated tree and source to the UI owner. The
  * caller installs both with fresh history and the supplied new domain's
  * initial ID in the same session publication before dispatching input.
- * Return BUSY while unready, CLOSED on close or CHANGED if superseded. */
+ * Return BUSY while unready, CLOSED on close or CHANGED if superseded. The
+ * caller owns out->source until savectl_release_source gives it back. */
 savectl_err savectl_take_reload(savectl *s, uint64_t new_id,
                                 savectl_reload_result *out);
+/* Close and free a source that savectl_take_reload handed over, its storage
+ * included. BUSY while a job of it still runs: call again next turn. OK ends
+ * its life. Snapshots, trees and controllers hold the backing on their own. */
+savectl_err savectl_release_source(struct file *source);
 /* Adopt an idle peer's reconciled binding. NULL detaches the peer and
  * keeps its former target in the session root. Preserve text and history.
  * Return BUSY, CLOSED or CHANGED if another disposition owns the peer. */
@@ -351,9 +384,25 @@ bool savectl_runnable(const savectl *s);
 /* Begin close idempotently. Refuse fresh requests and reload installation
  * while settling admitted effects. The session owner secures kept text
  * or settles explicit discard and detaches membership before destruction.
+ *
+ * The caller's duty before it: ask the user when the model is dirty, and
+ * whenever the phase is IDLE_CHANGED even if it is not. An unmodified text
+ * there can be the last copy of what the file held. After close nobody can be
+ * asked: a look that failed is dropped, and so is an idle conflict's
+ * protection that its source denies.
+ *
+ * Discard is close_begin plus the user's explicit word that this text can go,
+ * idempotent and also valid after close_begin. It matters while a token is
+ * open and the conflict checkpoint is refused with SOURCE. If this save's
+ * rename is known not to have happened, resolve then writes CANCELLED without
+ * a checkpoint, and it claims none (A38 c). After a rename, or with its
+ * outcome unknown, the token stays until a checkpoint succeeds, which takes a
+ * text that does not read the changed source.
+ *
  * Destroy returns BUSY unless closing, idle and clear of all outstanding
  * holds and obligations. On success it releases setup references and
  * consumes the object. Final backing cleanup runs off the UI path. */
 void savectl_close_begin(savectl *s);
+void savectl_discard(savectl *s);
 savectl_err savectl_destroy(savectl *s);
 #endif

@@ -622,23 +622,39 @@ static inline void s_changed_before_the_rename(void)
     rig_stop(&r);
 }
 
-/* ---- F5: the source of the custody ----------------------------------------------------------- */
-/* The mapped original is written in place after the temp was made from it, and
- * the host has opened the file anew meanwhile, so that a valid newer source
- * exists. The temp's own source decides, and it refuses the rename. */
+/* ---- the source of the custody: F5 and A38 (c), (d) -------------------------------------------- */
+/* A second save over the own name, stopped with PREPARED durable. Its text and
+ * its temp come from the mapped original, which the first save displaced and
+ * *fd can still write: the source can change while the name does not. */
+static inline void to_displaced_source(rig_t *r, buf *b, int *fd)
+{
+    buf_open(r, 0, b, "mapped.txt", "mapped original bytes", true);
+    *fd = open(b->path, O_WRONLY);
+    CHECK(*fd >= 0);
+    type(b, "y ");
+    CHECK(save(b) == SAVECTL_OK);
+    pump(r);
+    expect(b, SAVECTL_IDLE_CLEAN, SAVECTL_SAVED, SAVECTL_OK, false);
+    type(b, "z ");
+    to_writing(r, b);
+}
+static inline void spoil(int fd) { CHECK(pwrite(fd, "MAPPED", 6, 0) == 6); }
+/* The host replaces its text by one that reads no file. */
+static inline void salvage(rig_t *r, buf *b)
+{
+    piece_close(b->tree);
+    CHECK(piece_open_copy(r->reserve, (const uint8_t *)"salvaged", 8, &b->tree) == PIECE_OK);
+    b->id = ++b->next_id;
+    savectl_content_identity(b->s, b->id);
+}
 static inline void s_custody_source(void)
 {
+    /* The host has opened the file anew meanwhile, so that a valid newer source
+     * exists. The temp's own source decides, and it refuses the rename. */
     TEST("custody source");
-    char other[OS_PATH_MAX];
-    CHECK(snprintf(other, sizeof other, "%s/other.txt", r.dir) > 0);
-    buf_open(&r, 0, &a, "mapped.txt", "mapped original bytes", true);
-    type(&a, "y ");
-    a.fence_after = 1;
-    a.fence_answer = SAVECTL_BUSY;
-    CHECK(save_as(&a, other) == SAVECTL_OK);
-    pump(&r);
-    CHECK(phase(&a) == SAVECTL_WRITING);
-    write_file(a.path, "MAPPED", 6, 0); /* in place: the same inode */
+    int fd;
+    to_displaced_source(&r, &a, &fd);
+    spoil(fd);
     file *newer = calloc(1, sizeof *newer);
     CHECK(newer != NULL && file_open_begin(newer, r.pool, a.path, NULL) == FILE_OK);
     pump(&r);
@@ -647,27 +663,123 @@ static inline void s_custody_source(void)
     a.fence_answer = SAVECTL_OK;
     pump(&r);
     expect(&a, SAVECTL_RECOVERY_PENDING_CLEAN, SAVECTL_SAVE_FAILED, SAVECTL_SOURCE, true);
-    CHECK(atomic_load(&renames) == renamed && count_names(r.dir, "other.txt") == 0);
+    CHECK(atomic_load(&renames) == renamed && holds(a.path, "y mapped original bytes"));
     CHECK(savectl_resolve(a.s) == SAVECTL_OK);
     pump(&r);
     /* The live text reads the same broken map, so no checkpoint of it is true.
      * The token stays, and so does the diagnosis. */
     expect(&a, SAVECTL_RECOVERY_PENDING_CHANGED, SAVECTL_SAVE_FAILED, SAVECTL_SOURCE, true);
-    CHECK(wrote(&r).checkpoints == 0 && a.releases == 0);
+    CHECK(wrote(&r).checkpoints == 0 && a.releases == 1);
     /* Once the host has text of its own, the same steps end the save. */
-    piece_close(a.tree);
-    CHECK(piece_open_copy(r.reserve, (const uint8_t *)"salvaged", 8, &a.tree) == PIECE_OK);
-    a.id = ++a.next_id;
-    savectl_content_identity(a.s, a.id);
+    salvage(&r, &a);
     CHECK(savectl_resolve(a.s) == SAVECTL_OK);
     pump(&r);
     CHECK(wrote(&r).checkpoints == 1 && savectl_resolve(a.s) == SAVECTL_OK);
     pump(&r);
     expect(&a, SAVECTL_IDLE_CHANGED, SAVECTL_CANCELLED, SAVECTL_SOURCE, true);
-    expect_written(&r, 1, 0, 0, 1);
+    expect_written(&r, 2, 1, 1, 1);
     buf_close(&r, 0);
     close_source(&r, newer);
     free(newer);
+    CHECK(close(fd) == 0);
+    rig_stop(&r);
+}
+/* The same dead end, and the user gives the text up: that ends the token, but
+ * only when nothing was renamed, and CANCELLED claims no protection. */
+static inline void s_discard(void)
+{
+    for (int refused = 0; refused < 2; refused++) { /* the rename: never issued, proven undone */
+        TEST(refused ? "discard after a refused rename" : "discard before the rename");
+        int fd;
+        to_displaced_source(&r, &a, &fd);
+        if (refused) atomic_store(&fault_rename, RENAME_REFUSED);
+        else spoil(fd);
+        a.fence_answer = SAVECTL_OK;
+        pump(&r);
+        CHECK(phase(&a) == SAVECTL_RECOVERY_PENDING_CLEAN);
+        if (refused) spoil(fd);
+        CHECK(!buf_settle(&r, &a)); /* a close is not that choice */
+        expect(&a, SAVECTL_RECOVERY_PENDING_CHANGED, SAVECTL_SAVE_FAILED, SAVECTL_SOURCE, true);
+        CHECK(a.releases == 1 && wrote(&r).cancelled == 0);
+        savectl_discard(a.s);
+        savectl_discard(a.s); /* idempotent */
+        pump(&r);
+        CHECK(savectl_resolve(a.s) == SAVECTL_OK);
+        pump(&r);
+        expect(&a, SAVECTL_IDLE_CHANGED, SAVECTL_CANCELLED, SAVECTL_SOURCE, true);
+        CHECK(a.releases == 2 && a.last.result == SAVECTL_PRIOR);
+        expect_written(&r, 2, 1, 1, 1);
+        written w = wrote(&r);
+        CHECK(w.checkpoints == 0 && w.cancel.cancelled.outcome == JOURNAL_SAVE_CANCEL_CONFLICT &&
+              w.cancel.cancelled.flags == 0 && cancel_protects_nothing(&a));
+        CHECK(savectl_destroy(a.s) == SAVECTL_OK && holds(a.path, "y mapped original bytes"));
+        a.s = NULL;
+        buf_close(&r, 0);
+        CHECK(close(fd) == 0);
+        rig_stop(&r);
+    }
+    /* The rename happened, or nobody knows: the choice changes nothing. */
+    for (int lost = 0; lost < 2; lost++) {
+        TEST(lost ? "discard after a lost rename" : "discard after the rename");
+        int fd;
+        to_displaced_source(&r, &a, &fd);
+        if (lost) atomic_store(&fault_rename, RENAME_LOST);
+        else foreign_at(FILE_STEP_RENAMED, a.path, "foreign");
+        a.checkpoint_answer = SAVECTL_BUSY;
+        a.fence_answer = SAVECTL_OK;
+        pump(&r);
+        expect(&a, SAVECTL_CONFLICT_CANCEL, SAVECTL_SAVE_FAILED, SAVECTL_CHANGED, true);
+        spoil(fd);
+        a.checkpoint_answer = SAVECTL_OK;
+        savectl_discard(a.s);
+        CHECK(!buf_settle(&r, &a) && phase(&a) == SAVECTL_CONFLICT_CANCEL);
+        CHECK(a.releases == 1 && wrote(&r).cancelled == 0);
+        salvage(&r, &a);
+        CHECK(buf_settle(&r, &a) && a.releases == 2);
+        written w = wrote(&r);
+        CHECK(w.checkpoints == 1 && w.cancel.cancelled.checkpoint_commit_sequence == w.commit);
+        buf_close(&r, 0);
+        CHECK(close(fd) == 0);
+        rig_stop(&r);
+    }
+}
+/* Save As from a mapped original that is written in place. */
+static inline void s_save_as_source(void)
+{
+    char other[OS_PATH_MAX];
+    TEST("source changed while the copy is written");
+    CHECK(snprintf(other, sizeof other, "%s/other.txt", r.dir) > 0);
+    buf_open(&r, 0, &a, "mapped.txt", "mapped original bytes", true);
+    type(&a, "y ");
+    gate_at(FILE_STEP_TEMP_CREATED);
+    CHECK(save_as(&a, other) == SAVECTL_OK);
+    pump(&r);
+    write_file_in_place(a.path, "MAPPED");
+    gate_release();
+    pump(&r); /* a temp that failed its validation is never published */
+    expect(&a, SAVECTL_IDLE_CHANGED, SAVECTL_SAVE_FAILED, SAVECTL_CHANGED, true);
+    CHECK(count_names(r.dir, "other.txt") == 0 && a.fences == 0);
+    buf_close(&r, 0);
+    rig_stop(&r);
+
+    AGAIN("source changed after the copy was validated");
+    CHECK(snprintf(other, sizeof other, "%s/other.txt", r.dir) > 0);
+    buf_open(&r, 0, &a, "mapped.txt", "mapped original bytes", true);
+    type(&a, "y ");
+    a.fence_after = 1;
+    a.fence_answer = SAVECTL_BUSY;
+    CHECK(save_as(&a, other) == SAVECTL_OK);
+    pump(&r);
+    CHECK(phase(&a) == SAVECTL_WRITING);
+    write_file_in_place(a.path, "MAPPED");
+    a.fence_answer = SAVECTL_OK;
+    pump(&r);
+    CHECK(holds(other, "y mapped original bytes") && a.last.result == SAVECTL_INSTALLED);
+    /* Saved, and then told that the live text's source has changed. */
+    expect(&a, SAVECTL_IDLE_CHANGED, SAVECTL_SAVED, SAVECTL_SOURCE, false);
+    CHECK(savectl_target_identity(a.s)->stat.id.index[0] == a.incoming.index[0]);
+    expect_written(&r, 1, 1, 1, 0);
+    buf_close(&r, 0);
     rig_stop(&r);
 }
 /* The mapped backing outlives its other owners until the job has ended. */
@@ -730,9 +842,47 @@ static inline void s_save_as(void)
     CHECK(holds(path, "theirs"));
     CHECK(savectl_resolve(a.s) == SAVECTL_OK);
     pump(&r);
+    /* No conflict of ours: the text is as unsaved as before, and the user hears
+     * that the name exists (A38 a). */
+    expect(&a, SAVECTL_IDLE_CLEAN, SAVECTL_SAVE_FAILED, SAVECTL_CHANGED, true);
+    CHECK(model(&a).failure.native_error == OS_E_EXIST && holds(path, "theirs"));
     CHECK(savectl_target_identity(a.s) == NULL && a.last.result == SAVECTL_FOREIGN);
+    CHECK(wrote(&r).cancel.cancelled.outcome == JOURNAL_SAVE_CANCEL_UNTITLED &&
+          wrote(&r).cancel.cancelled.flags == 0);
     buf_close(&r, 0);
     CHECK(unlink(path) == 0);
+
+    /* The same with a file of our own: untouched, then changed as well. */
+    for (int own = 0; own < 2; own++) {
+        buf_open(&r, 0, &a, "own.txt", "own", false);
+        type(&a, "x ");
+        foreign_at(FILE_STEP_FSYNCED, path, "theirs");
+        CHECK(save_as(&a, path) == SAVECTL_OK);
+        pump(&r);
+        expect(&a, SAVECTL_RECOVERY_PENDING_CHANGED, SAVECTL_SAVE_FAILED, SAVECTL_CHANGED, true);
+        if (own) replace_file(a.path, "own too");
+        CHECK(savectl_resolve(a.s) == SAVECTL_OK);
+        pump(&r);
+        CHECK(a.last.result == SAVECTL_FOREIGN && holds(path, "theirs"));
+        written w = wrote(&r);
+        if (own) {
+            expect(&a, SAVECTL_IDLE_CHANGED, SAVECTL_CANCELLED, SAVECTL_CHANGED, true);
+            CHECK(model(&a).saved_id == 0 && holds(a.path, "own too"));
+            CHECK(w.cancel.cancelled.outcome == JOURNAL_SAVE_CANCEL_CONFLICT &&
+                  w.cancel.cancelled.flags == 0);
+        } else {
+            expect(&a, SAVECTL_IDLE_CLEAN, SAVECTL_SAVE_FAILED, SAVECTL_CHANGED, true);
+            CHECK(model(&a).failure.native_error == OS_E_EXIST && model(&a).saved_id == 1);
+            CHECK(w.cancel.cancelled.outcome == JOURNAL_SAVE_CANCEL_PRIOR_TARGET &&
+                  w.cancel.cancelled.flags == JOURNAL_SAVE_CANCEL_HAS_SAVED &&
+                  w.cancel.cancelled.saved_content_id == 1);
+            CHECK(save(&a) == SAVECTL_OK); /* the own name was never in question */
+            pump(&r);
+            expect(&a, SAVECTL_IDLE_CLEAN, SAVECTL_SAVED, SAVECTL_OK, false);
+        }
+        buf_close(&r, 0);
+        CHECK(unlink(path) == 0);
+    }
 
     buf_open(&r, 0, &a, "own.txt", "own", false);
     type(&a, "x ");
@@ -755,6 +905,8 @@ static inline void s_keep(void)
     pump(&r);
     CHECK(phase(&a) == SAVECTL_IDLE_CHANGED && model(&a).failure.error == SAVECTL_NOMEM);
     a.checkpoint_answer = SAVECTL_OK;
+    pump(&r); /* and what it protects from is protected again, unasked */
+    CHECK(wrote(&r).checkpoints == 2 && phase(&a) == SAVECTL_IDLE_CHANGED);
     CHECK(savectl_keep(a.s) == SAVECTL_OK);
     pump(&r);
     expect(&a, SAVECTL_IDLE_CLEAN, SAVECTL_NO_SAVE, SAVECTL_OK, true);
@@ -769,6 +921,108 @@ static inline void s_keep(void)
     expect(&a, SAVECTL_IDLE_CLEAN, SAVECTL_SAVED, SAVECTL_OK, false);
     buf_close(&r, 0);
     rig_stop(&r);
+}
+/* What Keep accepts is not the buffer's text, and may not move under it. */
+static inline void s_keep_looks(void)
+{
+    TEST("keep of an unmodified buffer");
+    buf_open(&r, 0, &a, "keep.txt", "disk", false);
+    replace_file(a.path, "foreign");
+    savectl_file_event(a.s);
+    pump(&r);
+    expect(&a, SAVECTL_IDLE_CHANGED, SAVECTL_NO_SAVE, SAVECTL_CHANGED, false);
+    CHECK(savectl_keep(a.s) == SAVECTL_OK);
+    pump(&r);
+    expect(&a, SAVECTL_IDLE_CLEAN, SAVECTL_NO_SAVE, SAVECTL_OK, true);
+    CHECK(model(&a).saved_id == 0);
+    /* The file changes again while the checkpoint is on its way. */
+    replace_file(a.path, "second");
+    savectl_file_event(a.s);
+    pump(&r);
+    a.hold_barriers_at_protect = true;
+    CHECK(savectl_keep(a.s) == SAVECTL_OK);
+    pump(&r);
+    replace_file(a.path, "third");
+    a.hold_barriers_at_protect = false;
+    bk_hold_barriers(r.log, false);
+    pump(&r);
+    expect(&a, SAVECTL_IDLE_CHANGED, SAVECTL_NO_SAVE, SAVECTL_CHANGED, true);
+    buf_close(&r, 0);
+    rig_stop(&r);
+
+    /* So may the bytes that the kept text reads. */
+    AGAIN("keep with a source that changes");
+    int fd;
+    to_displaced_source(&r, &a, &fd);
+    a.fence_answer = SAVECTL_LIMIT;
+    pump(&r);
+    CHECK(savectl_resolve(a.s) == SAVECTL_OK);
+    pump(&r);
+    replace_file(a.path, "foreign");
+    savectl_file_event(a.s);
+    pump(&r);
+    CHECK(phase(&a) == SAVECTL_IDLE_CHANGED);
+    a.hold_barriers_at_protect = true;
+    CHECK(savectl_keep(a.s) == SAVECTL_OK);
+    pump(&r);
+    spoil(fd);
+    a.hold_barriers_at_protect = false;
+    bk_hold_barriers(r.log, false);
+    pump(&r);
+    expect(&a, SAVECTL_IDLE_CHANGED, SAVECTL_CANCELLED, SAVECTL_SOURCE, true);
+    buf_close(&r, 0);
+    CHECK(close(fd) == 0);
+    rig_stop(&r);
+}
+/* A38 (b): with the file, the saved text is gone, whoever notices it. */
+static inline void s_deleted(void)
+{
+    static const char *const how[] = {"deleted, hint", "changed, then deleted", "deleted, reload",
+                                      "deleted, save", "deleted before the rename"};
+    for (int i = 0; i < 5; i++) {
+        TEST(how[i]);
+        buf_open(&r, 0, &a, "gone.txt", "disk", false);
+        char away[OS_PATH_MAX];
+        CHECK(snprintf(away, sizeof away, "%s/away.txt", r.dir) > 0);
+        if (i == 1) {
+            replace_file(a.path, "foreign");
+            savectl_file_event(a.s);
+            pump(&r);
+            expect(&a, SAVECTL_IDLE_CHANGED, SAVECTL_NO_SAVE, SAVECTL_CHANGED, false);
+        }
+        if (i == 4) {
+            a.fence_after = 1;
+            a.fence_answer = SAVECTL_BUSY;
+            CHECK(save(&a) == SAVECTL_OK);
+            pump(&r);
+            CHECK(phase(&a) == SAVECTL_WRITING);
+        }
+        CHECK(!model(&a).dirty && rename(a.path, away) == 0);
+        if (i < 2) savectl_file_event(a.s);
+        if (i == 2) CHECK(savectl_reload(a.s) == SAVECTL_OK); /* finds nothing to read */
+        if (i == 3) { /* the metadata read before PREPARED finds the name empty */
+            CHECK(save(&a) == SAVECTL_OK);
+        }
+        if (i == 4) a.fence_answer = SAVECTL_OK;
+        pump(&r);
+        CHECK(model(&a).saved_id == 0 && model(&a).dirty);
+        if (phase(&a) == SAVECTL_RECOVERY_PENDING_CHANGED) {
+            CHECK(savectl_resolve(a.s) == SAVECTL_OK);
+            pump(&r);
+            CHECK(wrote(&r).cancel.cancelled.flags == 0);
+        }
+        CHECK(phase(&a) == SAVECTL_IDLE_CHANGED && model(&a).failure.error == SAVECTL_CHANGED);
+        /* The same file comes back: the check decides, not the memory. */
+        CHECK(rename(away, a.path) == 0);
+        savectl_file_event(a.s);
+        pump(&r);
+        CHECK(phase(&a) == SAVECTL_IDLE_CHANGED && model(&a).saved_id == 0);
+        CHECK(savectl_keep(a.s) == SAVECTL_OK);
+        pump(&r);
+        CHECK(phase(&a) == SAVECTL_IDLE_CLEAN && model(&a).saved_id == 0 && model(&a).dirty);
+        buf_close(&r, 0);
+        rig_stop(&r);
+    }
 }
 static inline void s_reload(void)
 {
@@ -803,9 +1057,122 @@ static inline void s_reload(void)
     pump(&r);
     expect(&a, SAVECTL_IDLE_CLEAN, SAVECTL_SAVED, SAVECTL_OK, false);
     CHECK(holds(a.path, "mine foreign"));
+    /* No memory: an answer of its own, and nothing else happens. */
+    savectl_model before = model(&a), after;
+    fault_reserve = true;
+    CHECK(savectl_reload(a.s) == SAVECTL_NOMEM);
+    after = model(&a);
+    CHECK(same_model(&before, &after) && !savectl_runnable(a.s));
+    /* The change that a reload was to answer outlives the reload. */
+    replace_file(a.path, "newer");
+    savectl_file_event(a.s);
+    CHECK(savectl_reload(a.s) == SAVECTL_OK);
+    type(&a, "z");
+    pump(&r);
+    expect(&a, SAVECTL_IDLE_CHANGED, SAVECTL_SAVED, SAVECTL_CHANGED, true);
     buf_close(&r, 0);
     rig_stop(&r);
 }
+/* Close after every single turn of everything that can be under way, with every
+ * foreign act before the start or just before the close. The close always ends,
+ * by resolve alone or by the user's word where the text has lost its source. */
+typedef enum deed { D_SAVE, D_SAVE_AS, D_CHECK, D_RELOAD, D_BUSY_CHECKPOINT, D_COUNT } deed;
+typedef enum foreigner { F_NOBODY, F_REPLACE, F_IN_PLACE, F_UNLINK, F_NO_PARENT, F_COUNT } foreigner;
+typedef struct sweep { unsigned runs, words; } sweep;
+
+static inline void interfere(const char *dir, const buf *b, foreigner who)
+{
+    switch (who) {
+    case F_NOBODY: return;
+    case F_REPLACE: replace_file(b->path, "foreign"); return;
+    case F_IN_PLACE: write_file_in_place(b->path, "TEXT"); return;
+    case F_UNLINK: CHECK(unlink(b->path) == 0); return;
+    case F_NO_PARENT: CHECK(chmod(dir, 0) == 0); return;
+    case F_COUNT: break;
+    }
+    BROKEN("foreigner");
+}
+static inline bool is_one_of(const char *path, const char *x, const char *y)
+{
+    return holds(path, x) || holds(path, y);
+}
+/* True when the deed was over before the close. */
+static inline bool close_after(deed what, bool mapped, foreigner who, bool early, unsigned turns,
+                               sweep *sum)
+{
+    static char name[96];
+    (void)snprintf(name, sizeof name, "close: deed %d mapped %d foreigner %d early %d turns %u",
+                   what, mapped, who, early, turns);
+    TEST(name);
+    char dir[OS_PATH_MAX], other[OS_PATH_MAX];
+    CHECK(snprintf(dir, sizeof dir, "%s/own", r.dir) > 0 && mkdir(dir, 0700) == 0);
+    CHECK(snprintf(other, sizeof other, "%s/other.txt", r.dir) > 0);
+    buf_open(&r, 0, &a, "own/race.txt", "text on disk", mapped);
+    type(&a, "typed ");
+    if (early) interfere(dir, &a, who);
+    switch (what) {
+    case D_SAVE: CHECK(save(&a) == SAVECTL_OK); break;
+    case D_SAVE_AS: CHECK(save_as(&a, other) == SAVECTL_OK); break;
+    case D_RELOAD: CHECK(savectl_reload(a.s) == SAVECTL_OK); break;
+    case D_BUSY_CHECKPOINT: a.checkpoint_answer = SAVECTL_BUSY; /* fall through */
+    case D_CHECK: savectl_file_event(a.s); break;
+    case D_COUNT: BROKEN("deed");
+    }
+    for (unsigned i = 0; i < turns; i++) one_turn(&r);
+    bool over = !savectl_runnable(a.s) && !work_mailbox_pending(r.pool) && !journal_runnable(r.log);
+    if (!early) interfere(dir, &a, who);
+    savectl_close_begin(a.s);
+    one_turn(&r);
+    a.checkpoint_answer = SAVECTL_OK;
+    bool gone = buf_settle(&r, &a);
+    if (who == F_NO_PARENT) {
+        /* Only a token whose names nobody can look at waits for the directory. */
+        CHECK(gone || (what == D_SAVE && a.releases < a.admissions));
+        CHECK(chmod(dir, 0700) == 0);
+        gone = gone || buf_settle(&r, &a);
+    }
+    if (!gone) {
+        expect(&a, phase(&a), SAVECTL_SAVE_FAILED, model(&a).failure.error, true);
+        CHECK(mapped && a.releases < a.admissions && who != F_NOBODY);
+        savectl_discard(a.s);
+        gone = buf_settle(&r, &a);
+        CHECK(gone);
+        sum->words++;
+    }
+    sum->runs++;
+    written w = wrote(&r);
+    CHECK(w.prepared == w.finished + w.cancelled && a.releases == a.admissions);
+    switch (who) {
+    case F_NOBODY:
+    case F_NO_PARENT: CHECK(is_one_of(a.path, "text on disk", "typed text on disk")); break;
+    case F_REPLACE: CHECK(holds(a.path, "foreign")); break;
+    case F_IN_PLACE: CHECK(is_one_of(a.path, "TEXT on disk", "TEXTd text on disk")); break;
+    case F_UNLINK: CHECK(access(a.path, F_OK) != 0); break;
+    case F_COUNT: break;
+    }
+    CHECK(access(other, F_OK) != 0 || holds(other, "typed text on disk"));
+    buf_close(&r, 0);
+    /* A temp in a directory that lost its permissions cannot be unlinked. */
+    CHECK(who == F_NO_PARENT || count_names(dir, ".sublimite-v2-") == 0);
+    remove_dir(dir);
+    rig_stop(&r);
+    return over;
+}
+static inline void close_after_every_turn(void)
+{
+    sweep sum = {0};
+    atomic_store(&skip_sync, true);
+    for (int what = 0; what < D_COUNT; what++)
+        for (int mapped = 0; mapped < 2; mapped++)
+            for (int who = 0; who < F_COUNT; who++)
+                for (int early = 0; early < 2; early++)
+                    for (unsigned turns = 0;; turns++)
+                        if (close_after((deed)what, mapped, (foreigner)who, early, turns, &sum)) break;
+    atomic_store(&skip_sync, false);
+    CHECK(sum.words > 0);
+    printf("  close after every turn: %u runs, %u ended by discard\n", sum.runs, sum.words);
+}
+
 /* Close at every phase, with the effect already exposed still settled. */
 static inline void s_close_each_phase(void)
 {
@@ -872,6 +1239,7 @@ static inline void s_close_each_phase(void)
     buf_close(&r, 0);
     expect_written(&r, 1, 0, 0, 1);
     rig_stop(&r);
+    close_after_every_turn();
 }
 
 /* ---- custody at every hand-over --------------------------------------------------------------- */
@@ -924,6 +1292,22 @@ static inline void s_custody_handovers(void)
     CHECK(save(&a) == SAVECTL_OK);
     pump(&r);
     expect(&a, SAVECTL_IDLE_CLEAN, SAVECTL_SAVED, SAVECTL_OK, false);
+    buf_close(&r, 0);
+    rig_stop(&r);
+    AGAIN("rename lost");
+    buf_open(&r, 0, &a, "ren.txt", "disk", false);
+    type(&a, "x ");
+    atomic_store(&fault_rename, RENAME_LOST);
+    CHECK(save(&a) == SAVECTL_OK);
+    pump(&r);
+    /* Neither name proves anything: protect the text, then cancel. */
+    expect(&a, SAVECTL_CONFLICT_CANCEL, SAVECTL_SAVE_FAILED, SAVECTL_CHANGED, true);
+    CHECK(model(&a).saved_id == 0 && wrote(&r).checkpoints == 1 && a.releases == 0);
+    CHECK(savectl_resolve(a.s) == SAVECTL_OK);
+    pump(&r);
+    expect(&a, SAVECTL_IDLE_CHANGED, SAVECTL_CANCELLED, SAVECTL_CHANGED, true);
+    CHECK(a.last.result == SAVECTL_PRIOR && holds(a.path, "disk"));
+    expect_written(&r, 1, 0, 0, 1);
     buf_close(&r, 0);
     rig_stop(&r);
     AGAIN("temp sync refused");
@@ -1007,6 +1391,126 @@ static inline void s_checks(void)
     CHECK(wrote(&r).checkpoints == 1);
     buf_close(&r, 0);
     rig_stop(&r);
+}
+/* Looks that must not be skipped, believed or merged. */
+static inline void s_looks(void)
+{
+    TEST("a hint during a check");
+    buf_open(&r, 0, &a, "look.txt", "disk", false);
+    savectl_file_event(a.s);
+    savectl_tick(a.s);
+    while (rig_jobs(&r)) os_sleep_ns(20000); /* it has looked, and nobody knows yet */
+    replace_file(a.path, "foreign");
+    savectl_file_event(a.s);
+    pump(&r);
+    expect(&a, SAVECTL_IDLE_CHANGED, SAVECTL_NO_SAVE, SAVECTL_CHANGED, false);
+    buf_close(&r, 0);
+    rig_stop(&r);
+
+    /* The name is taken after the verification: FINISHED is not written. */
+    AGAIN("the look before FINISHED");
+    buf_open(&r, 0, &a, "look.txt", "disk", false);
+    type(&a, "x ");
+    gate_at(GATE_VERIFY);
+    CHECK(save(&a) == SAVECTL_OK);
+    pump(&r);
+    CHECK(phase(&a) == SAVECTL_VERIFYING_FD);
+    hold_worker(&r);
+    gate_release();
+    uint64_t until = os_now_ns() + UINT64_C(20000000000);
+    while (phase(&a) == SAVECTL_VERIFYING_FD) { /* pump does not wait for a held worker */
+        CHECK(os_now_ns() < until);
+        pump(&r);
+    }
+    CHECK(phase(&a) == SAVECTL_FINISHING);
+    replace_file(a.path, "foreign");
+    release_worker(&r);
+    pump(&r);
+    expect(&a, SAVECTL_CONFLICT_CANCEL, SAVECTL_SAVE_FAILED, SAVECTL_CHANGED, true);
+    expect_written(&r, 1, 1, 0, 0);
+    buf_close(&r, 0);
+    rig_stop(&r);
+
+    AGAIN("adoption sees nothing");
+    buf_open(&r, 0, &a, "look.txt", "disk", false);
+    type(&a, "x ");
+    to_writing(&r, &a);
+    bk_hold_barriers(r.log, true);
+    a.fence_answer = SAVECTL_OK;
+    pump(&r);
+    atomic_store(&fault_stat_path, 1);
+    bk_hold_barriers(r.log, false);
+    pump(&r);
+    expect(&a, SAVECTL_FINISHING, SAVECTL_SAVE_FAILED, SAVECTL_FILE_IO, true);
+    CHECK(a.releases == 0 && savectl_resolve(a.s) == SAVECTL_OK);
+    pump(&r);
+    expect(&a, SAVECTL_IDLE_CLEAN, SAVECTL_SAVED, SAVECTL_OK, false);
+    buf_close(&r, 0);
+    rig_stop(&r);
+
+    /* An unmodified buffer still knows its saved text; its file does not. */
+    AGAIN("CANCELLED for a changed file");
+    buf_open(&r, 0, &a, "look.txt", "disk", false);
+    foreign_at(FILE_STEP_FSYNCED, a.path, "foreign");
+    CHECK(save(&a) == SAVECTL_OK);
+    pump(&r);
+    expect(&a, SAVECTL_RECOVERY_PENDING_CHANGED, SAVECTL_SAVE_FAILED, SAVECTL_CHANGED, false);
+    CHECK(savectl_resolve(a.s) == SAVECTL_OK);
+    pump(&r);
+    expect(&a, SAVECTL_IDLE_CHANGED, SAVECTL_CANCELLED, SAVECTL_CHANGED, false);
+    CHECK(wrote(&r).cancel.cancelled.flags == 0 && wrote(&r).cancel.cancelled.saved_content_id == 0);
+    buf_close(&r, 0);
+    rig_stop(&r);
+}
+/* A38 (e): the own name cannot be looked at, and the text can go elsewhere. */
+static inline void s_save_as_unseen(void)
+{
+    for (int i = 0; i < 4; i++) {
+        static const char *const how[] = {"own name unseen", "own name unseen, stale source",
+                                          "own name unseen, cancelled", "own name unseen, taken"};
+        TEST(how[i]);
+        char dir[OS_PATH_MAX], other[OS_PATH_MAX];
+        CHECK(snprintf(dir, sizeof dir, "%s/own", r.dir) > 0 && mkdir(dir, 0700) == 0);
+        CHECK(snprintf(other, sizeof other, "%s/other.txt", r.dir) > 0);
+        buf_open(&r, 0, &a, "own/file.txt", "mapped original bytes", true);
+        type(&a, "x ");
+        if (i == 1) write_file_in_place(a.path, "MAPPED");
+        CHECK(chmod(dir, 0) == 0);
+        savectl_file_event(a.s);
+        pump(&r);
+        expect(&a, SAVECTL_IDLE_CLEAN, SAVECTL_NO_SAVE, SAVECTL_FILE_IO, true);
+        CHECK(save(&a) == SAVECTL_FILE_IO); /* over the own name: not before it is seen */
+        pump(&r);
+        if (i == 2) { a.fence_after = 1; a.fence_answer = SAVECTL_LIMIT; }
+        if (i == 3) foreign_at(FILE_STEP_FSYNCED, other, "theirs");
+        gate_at(FILE_STEP_TEMP_CREATED);
+        CHECK(save_as(&a, other) == SAVECTL_OK);
+        pump(&r);
+        CHECK((atomic_load(&gate_entered) == 0) == (i == 1)); /* stale: not one byte is copied */
+        gate_release();
+        pump(&r);
+        if (i == 0) {
+            expect(&a, SAVECTL_IDLE_CLEAN, SAVECTL_SAVED, SAVECTL_OK, false);
+            CHECK(holds(other, "x mapped original bytes"));
+        } else if (i == 1) {
+            CHECK(model(&a).outcome == SAVECTL_SAVE_FAILED && count_names(r.dir, "other.txt") == 0);
+            CHECK(a.last.result == SAVECTL_PRIOR);
+        } else {
+            CHECK(savectl_resolve(a.s) == SAVECTL_OK);
+            pump(&r);
+            CHECK(phase(&a) == SAVECTL_IDLE_CLEAN && model(&a).saved_id == 1 && a.releases == 1);
+            CHECK(model(&a).outcome == (i == 2 ? SAVECTL_CANCELLED : SAVECTL_SAVE_FAILED));
+            CHECK(wrote(&r).cancel.cancelled.flags == 0); /* nobody saw the saved text */
+        }
+        if (i != 0) CHECK(save(&a) == SAVECTL_FILE_IO); /* still unseen */
+        CHECK(chmod(dir, 0700) == 0);
+        savectl_file_event(a.s);
+        pump(&r);
+        CHECK(phase(&a) == (i == 1 ? SAVECTL_IDLE_CHANGED : SAVECTL_IDLE_CLEAN));
+        buf_close(&r, 0);
+        remove_dir(dir);
+        rig_stop(&r);
+    }
 }
 typedef struct mail { work_msg m[32]; int n; } mail;
 static inline void keep_mail(const work_msg *m, void *ud)
@@ -1314,12 +1818,18 @@ static inline void run_scenarios(void)
     s_torn_records();
     s_changed_before_the_rename();
     s_custody_source();
+    s_discard();
+    s_save_as_source();
     s_mapped_lease();
     s_bad_paths();
     s_checks();
+    s_looks();
+    s_save_as_unseen();
     s_messages();
     s_save_as();
     s_keep();
+    s_keep_looks();
+    s_deleted();
     s_reload();
     s_close_each_phase();
     s_custody_handovers();

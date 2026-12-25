@@ -191,12 +191,17 @@ static inline int count_names(const char *dir, const char *needle)
     return n;
 }
 /* A rig's own directory and the files in it. */
+static inline void write_file_in_place(const char *path, const char *text)
+{
+    write_file(path, text, strlen(text), 0); /* the same inode, new times */
+}
 static inline void remove_dir(const char *path)
 {
     DIR *d = opendir(path);
     CHECK(d != NULL);
     for (struct dirent *e; (e = readdir(d)) != NULL;)
-        if (e->d_name[0] != '.') CHECK(unlinkat(dirfd(d), e->d_name, 0) == 0);
+        if (strcmp(e->d_name, ".") != 0 && strcmp(e->d_name, "..") != 0)
+            CHECK(unlinkat(dirfd(d), e->d_name, 0) == 0);
     CHECK(closedir(d) == 0 && rmdir(path) == 0);
 }
 static inline int count_fds(void) { return count_names("/proc/self/fd", ""); }
@@ -301,6 +306,26 @@ static inline written bk_written(const journal *j)
 }
 #endif
 
+/* What recovery makes of the owner's latest CANCELLED: a complete end of its
+ * token that names no checkpoint, and no text that rests on one. */
+#ifdef SAVECTL_REAL_WRITER
+static inline bool bk_cancel_protects_nothing(const rig *r, uint64_t owner)
+{
+    image im;
+    image_read(&im, r->fd);
+    const journal_operation *cancel = NULL;
+    for (const journal_operation *op = im.plan.operations; op != NULL; op = op->next)
+        if (op->owner == owner && op->prepared != NULL && op->prepared->terminal == op) cancel = op;
+    bool ok = cancel != NULL && cancel->use == JOURNAL_ELIGIBLE && cancel->checkpoint == NULL &&
+              cancel->declaration == 0;
+    const journal_owner_plan *p = image_owner(&im, owner);
+    for (const journal_origin *o = p != NULL ? p->origins : NULL; o != NULL; o = o->older)
+        ok = ok && o->decision != cancel && o->test != JOURNAL_INDEPENDENT_TEXT;
+    image_free(&im);
+    return ok;
+}
+#endif
+
 /* ---- the rig ------------------------------------------------------------------------ */
 typedef struct rig_s rig_t;
 typedef struct buf {
@@ -342,6 +367,14 @@ static inline written wrote(const rig_t *r)
 #else
     return bk_written(r->log);
 #endif
+}
+
+static inline bool cancel_protects_nothing(const buf *b)
+{
+#ifdef SAVECTL_REAL_WRITER
+    if (!bk_cancel_protects_nothing(&b->r->real, b->owner)) return false;
+#endif
+    return wrote(b->r).cancel.cancelled.checkpoint_commit_sequence == 0;
 }
 
 /* room 0: as much as there is. Otherwise bytes of the image, or units. */
@@ -425,6 +458,15 @@ static inline void pump(rig_t *r)
         if (!jobs || r->worker_held || atomic_load(&gate_entered) || bk_waiting(r->log)) quiet++;
         else { quiet = 0; os_sleep_ns(20000); }
     }
+}
+/* One turn of the host, and the jobs that it started. */
+static inline void one_turn(rig_t *r)
+{
+    (void)work_mailbox_drain(r->pool, rig_route, r);
+    journal_service(r->log);
+    for (int i = 0; i < 2; i++)
+        if (r->bufs[i] != NULL && r->bufs[i]->s != NULL) savectl_tick(r->bufs[i]->s);
+    while (rig_jobs(r)) os_sleep_ns(20000);
 }
 /* Occupy the only worker, so that every later job stays queued. */
 static _Atomic int worker_release;
@@ -611,19 +653,34 @@ static inline void close_source(rig_t *r, struct file *f)
     }
     file_close_finish(f);
 }
-/* What an owner does at close: settle whatever is stuck, then destroy. */
-static inline void buf_close(rig_t *r, int slot)
+static inline void release_reloaded(rig_t *r, struct file *f)
 {
-    buf *b = r->bufs[slot];
+    while (savectl_release_source(f) != SAVECTL_OK) {
+        (void)work_mailbox_drain(r->pool, rig_route, r);
+        os_sleep_ns(20000);
+    }
+}
+/* What an owner does at close: settle whatever is stuck, then destroy. True
+ * when the controller is gone. (P) The longest way out is five resolves: the
+ * directory, the finish, the names, the names again once protected, and the
+ * barrier of CANCELLED. */
+static inline bool buf_settle(rig_t *r, buf *b)
+{
     savectl_close_begin(b->s);
     pump(r);
-    for (int turns = 0; savectl_destroy(b->s) != SAVECTL_OK; turns++) {
-        CHECK(turns < 20);
+    for (int resolves = 0; savectl_destroy(b->s) != SAVECTL_OK; resolves++) {
+        if (resolves == 5) return false;
         (void)savectl_resolve(b->s);
         pump(r);
     }
-    r->bufs[slot] = NULL;
     b->s = NULL;
+    return true;
+}
+static inline void buf_close(rig_t *r, int slot)
+{
+    buf *b = r->bufs[slot];
+    CHECK(b->s == NULL || buf_settle(r, b));
+    r->bufs[slot] = NULL;
     CHECK(b->releases == b->admissions);
     piece_close(b->tree);
     if (b->file != NULL) {
@@ -631,11 +688,7 @@ static inline void buf_close(rig_t *r, int slot)
         free(b->file);
     }
     for (int i = 0; i < 4; i++)
-        if (b->spent[i] != NULL) {
-            close_source(r, b->spent[i]);
-            size_t page = os_page_size(); /* the rule for whoever takes a reload */
-            os_vm_release(b->spent[i], (sizeof(struct file) + page - 1) / page * page);
-        }
+        if (b->spent[i] != NULL) release_reloaded(r, b->spent[i]);
 }
 /* Everything is given back: requests, cutoffs, descriptors, temps. */
 static inline void rig_stop(rig_t *r)

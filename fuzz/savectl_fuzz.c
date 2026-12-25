@@ -210,9 +210,7 @@ static void user(side *s, action what, uint8_t arg)
     if (what == A_TAKE && want == SAVECTL_OK) {
         if (s->b.next_id + 2 >= VERSIONS || !adopt_reload(&s->b)) return;
         NEED(s->news == s->reloaded); /* anything newer revokes it */
-        size_t page = os_page_size();
-        close_source(&R, s->b.spent[0]);
-        os_vm_release(s->b.spent[0], (sizeof(struct file) + page - 1) / page * page);
+        release_reloaded(&R, s->b.spent[0]);
         s->b.spent[0] = NULL;
         s->version[s->b.id] = live(s->b.tree);
         s->names[s->bound].accepted = true;

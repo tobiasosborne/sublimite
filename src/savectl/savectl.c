@@ -33,7 +33,12 @@ typedef enum transport {
 } transport;
 
 typedef enum job_state { JOB_NOT_RUN, JOB_RAN } job_state;
-typedef enum verdict { SAME, DIFFERS } verdict;
+/* UNSEEN: the look failed, and nothing depends on it. */
+typedef enum verdict { SAME, DIFFERS, GONE, UNSEEN } verdict;
+/* What closing may cost: the user's word that the text can go (A38 c). */
+typedef enum word { KEEP_TEXT, DISCARD_TEXT } word;
+/* What is known of this save's one rename. */
+typedef enum exposure { NOT_RENAMED, PERHAPS_RENAMED } exposure;
 typedef enum binding_kind { UNTITLED, BOUND, DETACHED } binding_kind;
 
 /* A job's report. A queued job that a cancel removed leaves JOB_NOT_RUN. */
@@ -66,6 +71,7 @@ struct savectl {
     uint64_t hinted, checked;  /* counts file hints; the last one answered */
     savectl_phase phase;
     savectl_closing closing;
+    word text;
     savectl_outcome outcome;
     savectl_failure failure;
 
@@ -84,6 +90,7 @@ struct savectl {
     journal_capture_info capture;
     uint64_t content_id;
     piece_snapshot *snapshot;
+    exposure renamed;
     file_target dest;
     file_temp temp;
     os_identity incoming;
@@ -187,6 +194,13 @@ static void blame_journal(savectl *s, journal_err e, int native)
 {
     s->failure = (savectl_failure){of_journal(e), SAVECTL_JOURNAL, (int)e, native};
 }
+/* The destination is not what was accepted. Where nothing was expected, the
+ * user hears that the name exists now. */
+static void blame_destination(savectl *s)
+{
+    blame_file(s, FILE_ERR_CHANGED,
+               s->dest.expectation.presence == FILE_ABSENT ? OS_E_EXIST : OS_OK);
+}
 /* A protection that fails says why; what it protects from stays the error. */
 static void blame_protection(savectl *s, savectl_failure why)
 {
@@ -248,11 +262,14 @@ static bool same_path(const savectl *s)
     return s->bound == BOUND && strcmp(s->binding.path, s->dest.path) == 0;
 }
 
+static bool moved(verdict v) { return v == DIFFERS || v == GONE; }
+
 /* An external change loses the saved text's file. A buffer that still equals
- * it stays clean, so that an unmodified text can be reloaded silently (A28). */
-static void lose_saved(savectl *s)
+ * it stays clean, so that an unmodified text can be reloaded silently (A28);
+ * without a file there is nothing to reload, and no saved text (A38 b). */
+static void lose_saved(savectl *s, verdict home)
 {
-    if (s->current_id != s->saved_id) s->saved_id = 0;
+    if (home == GONE || s->current_id != s->saved_id) s->saved_id = 0;
 }
 
 /* ---- the worker's half ------------------------------------------------------ */
@@ -262,7 +279,9 @@ static int look(const file_target *t, verdict *v, os_err *oe)
     file_expectation now;
     int rc = file_expectation_observe_path(t->path, &now, oe);
     if (rc == FILE_OK)
-        *v = file_expectation_diff(&t->expectation, &now) == FILE_CHG_NONE ? SAME : DIFFERS;
+        *v = file_expectation_diff(&t->expectation, &now) == FILE_CHG_NONE ? SAME
+             : now.presence == FILE_ABSENT                                 ? GONE
+                                                                           : DIFFERS;
     return rc;
 }
 
@@ -311,25 +330,35 @@ static void installed_or_lost(savectl *s, job_report *r)
     r->rc = FILE_ERR_CONFLICT;
 }
 
+static bool custody_stale(savectl *s)
+{
+    os_err ignored = OS_OK;
+    /* The custody's own source: the controller's may be a later one (F5). */
+    return s->temp.source != NULL && file_source_validate(s->temp.source, &ignored) != FILE_OK;
+}
+
 static void publish(savectl *s, job_report *r)
 {
     file_save_outcome out;
-    /* The custody's own source: the controller's may be a later one (F5). */
-    if (s->temp.source != NULL && file_source_validate(s->temp.source, &r->oserr) != FILE_OK) {
+    /* The temp holds S, proved when it was written. Over the own name a source
+     * that changed since is a conflict all the same. Elsewhere the rename harms
+     * nothing, and adoption reports the source (A38 d). */
+    if (same_path(s) && custody_stale(s)) {
         r->rc = FILE_ERR_SOURCE;
         r->pub = FILE_PUB_PRE_RENAME;
         file_temp_discard(&s->temp);
-        /* A changed destination is the stronger news. */
-        os_err ignored = OS_OK;
-        if (look(&s->dest, &r->destination, &ignored) == FILE_OK && r->destination == DIFFERS)
-            r->rc = FILE_ERR_CHANGED;
-        return;
+    } else {
+        r->rc = file_temp_publish(&s->temp, &out);
+        if (out.pub == FILE_PUB_RENAME_UNCERTAIN) r->rc = file_temp_retry_barrier(&s->temp, &out);
+        r->pub = out.pub;
+        r->oserr = out.oserr;
+        installed_or_lost(s, r);
     }
-    r->rc = file_temp_publish(&s->temp, &out);
-    if (out.pub == FILE_PUB_RENAME_UNCERTAIN) r->rc = file_temp_retry_barrier(&s->temp, &out);
-    r->pub = out.pub;
-    r->oserr = out.oserr;
-    installed_or_lost(s, r);
+    if (r->pub != FILE_PUB_PRE_RENAME) return;
+    /* Refused: a changed destination is the strongest news. */
+    os_err ignored = OS_OK;
+    if (look(&s->dest, &r->destination, &ignored) == FILE_OK && moved(r->destination))
+        r->rc = FILE_ERR_CHANGED;
 }
 
 /* Settle the names of a save that is to be cancelled. */
@@ -350,7 +379,13 @@ static int reconcile_names(savectl *s, job_report *r)
     }
     if (r->oserr != OS_OK) return FILE_ERR_IO;
     int rc = look(&s->dest, &r->destination, &r->oserr);
-    return rc == FILE_OK ? look_home(s, r) : rc;
+    if (rc != FILE_OK) return rc;
+    rc = look_home(s, r);
+    if (rc == FILE_OK || same_path(s)) return rc;
+    /* A Save As ends without it (A38 e); what it leaves unsaid is not claimed. */
+    r->binding = UNSEEN;
+    r->oserr = OS_OK;
+    return FILE_OK;
 }
 
 static void recover(savectl *s, job_report *r)
@@ -368,7 +403,7 @@ static void recover(savectl *s, job_report *r)
     }
     bool prior = same_wire(&now, s->dest.expectation.presence == FILE_PRESENT ? JOURNAL_PRESENT
                                                                             : JOURNAL_ABSENT, &old);
-    r->destination = prior ? SAME : DIFFERS;
+    r->destination = prior ? SAME : now.presence == FILE_ABSENT ? GONE : DIFFERS;
     if (prior) s->dest.expectation = now; /* the wire carries no mode or owner */
 }
 
@@ -378,12 +413,18 @@ static void run(work_ctx *ctx)
     job_report *r = &s->job;
     r->state = JOB_RAN;
     switch (s->op) {
-    case OP_PREPARE:
-        r->rc = file_temp_prepare_job(&s->temp, s->dest.path, s->snapshot, &s->dest.expectation,
-                                      0, ctx, &r->oserr);
+    case OP_PREPARE: {
+        /* Nothing is copied from a source that is known to have changed; prepare
+         * validates it again after the last byte. */
+        const piece_backing *from = piece_view_backing(piece_snapshot_view(s->snapshot));
+        r->rc = from != NULL && !file_backing_validate(NULL, from)
+                    ? FILE_ERR_SOURCE
+                    : file_temp_prepare_job(&s->temp, s->dest.path, s->snapshot,
+                                            &s->dest.expectation, 0, ctx, &r->oserr);
         piece_snapshot_release(s->snapshot); /* the last owner's work stays off the UI */
         s->snapshot = NULL;
         return;
+    }
     case OP_PUBLISH:
         publish(s, r);
         return;
@@ -403,7 +444,9 @@ static void run(work_ctx *ctx)
         return;
     case OP_ADOPT:
         r->rc = confirm(s, r);
-        if (r->rc == FILE_OK && r->destination == SAME) drop_custody(s);
+        if (r->rc != FILE_OK || r->destination != SAME) return;
+        if (custody_stale(s)) r->source = DIFFERS;
+        drop_custody(s);
         return;
     case OP_NAMESPACE:
         r->rc = reconcile_names(s, r);
@@ -538,7 +581,8 @@ static void pending(savectl *s, savectl_phase phase)
     s->outcome = SAVECTL_SAVE_FAILED;
     if (phase == SAVECTL_RECOVERY_PENDING_CHANGED) {
         /* A foreign Save As destination says nothing about our own file. */
-        if (same_path(s) || s->job.binding == DIFFERS || s->job.source == DIFFERS) lose_saved(s);
+        verdict home = same_path(s) ? s->job.destination : s->job.binding;
+        if (same_path(s) || moved(home) || s->job.source == DIFFERS) lose_saved(s, home);
         go(s, OP_PROTECT);
     } else {
         stop(s, OP_NAMESPACE);
@@ -567,7 +611,7 @@ static void consumed(savectl *s)
     if (s->op == OP_NAMESPACE || s->op == OP_CANCEL) go(s, OP_DISCARD); /* secured already */
 }
 
-/* The conflict checkpoint is as safe as its phase needs. */
+/* The conflict checkpoint is as safe as its phase needs, or waived. */
 static void secured(savectl *s)
 {
     if (s->phase != SAVECTL_IDLE_CHANGED) {
@@ -580,13 +624,41 @@ static void secured(savectl *s)
     }
 }
 
-static void idle_conflict(savectl *s, savectl_err e, int rc)
+static void idle_conflict(savectl *s, savectl_err e, int rc, verdict home)
 {
     blame_file(s, rc, OS_OK);
     s->failure.error = e;
     s->phase = SAVECTL_IDLE_CHANGED;
-    lose_saved(s);
+    lose_saved(s, home);
     go(s, OP_PROTECT);
+}
+
+/* After a close nobody is left to ask: a look that failed owes nothing, nor
+ * does a protection that its own source denies. While a token is open that
+ * takes the user's word, and that nothing was renamed (A38 c). */
+static bool waived(const savectl *s)
+{
+    if (s->closing != SAVECTL_CLOSE_PENDING || s->transport != STOPPED) return false;
+    if (s->op == OP_CHECK) return true;
+    return s->op == OP_PROTECT &&
+           (s->phase == SAVECTL_IDLE_CHANGED ||
+            (s->text == DISCARD_TEXT && s->renamed == NOT_RENAMED));
+}
+
+/* Where CANCELLED leaves the buffer, by the look before it. A Save As whose
+ * destination alone is another's leaves no conflict (A38 a). */
+static bool at_peace(const savectl *s)
+{
+    return s->phase == SAVECTL_RECOVERY_PENDING_CLEAN ||
+           (s->phase == SAVECTL_RECOVERY_PENDING_CHANGED && !same_path(s) &&
+            !moved(s->job.binding) && s->job.source == SAME);
+}
+static void cancelled(savectl *s, savectl_outcome outcome)
+{
+    if (s->phase == SAVECTL_RECOVERY_PENDING_CHANGED && at_peace(s))
+        outcome = SAVECTL_SAVE_FAILED; /* the news is that the name is taken */
+    if (s->job.binding == UNSEEN) s->hinted++;
+    settle(s, at_peace(s) ? SAVECTL_IDLE_CLEAN : SAVECTL_IDLE_CHANGED, outcome, destination(s));
 }
 
 static void keep_failed(savectl *s)
@@ -638,6 +710,8 @@ static void finish_failed(savectl *s)
 static void land_publish(savectl *s)
 {
     const job_report *r = &s->job;
+    s->renamed = r->state == JOB_NOT_RUN || r->pub == FILE_PUB_NONE || r->pub == FILE_PUB_PRE_RENAME
+                     ? NOT_RENAMED : PERHAPS_RENAMED;
     if (r->state == JOB_NOT_RUN) { /* withdrawn by close before the rename */
         blame(s, SAVECTL_CLOSED);
         pending(s, SAVECTL_RECOVERY_PENDING_CLEAN);
@@ -646,9 +720,13 @@ static void land_publish(savectl *s)
     switch (r->pub) {
     case FILE_PUB_NONE:
     case FILE_PUB_PRE_RENAME:
-        blame_file(s, r->rc, r->oserr);
-        pending(s, r->rc == FILE_ERR_CHANGED ? SAVECTL_RECOVERY_PENDING_CHANGED
-                                             : SAVECTL_RECOVERY_PENDING_CLEAN);
+        if (r->rc == FILE_ERR_CHANGED) {
+            blame_destination(s);
+            pending(s, SAVECTL_RECOVERY_PENDING_CHANGED);
+        } else {
+            blame_file(s, r->rc, r->oserr);
+            pending(s, SAVECTL_RECOVERY_PENDING_CLEAN);
+        }
         return;
     case FILE_PUB_INSTALLED_UNSYNCED:
         blame_file(s, r->rc, r->oserr);
@@ -676,10 +754,11 @@ static void land_namespace(savectl *s)
         stop(s, OP_NAMESPACE);
         return;
     }
-    bool changed = r->destination == DIFFERS || r->binding == DIFFERS || r->source == DIFFERS;
-    if (s->phase == SAVECTL_RECOVERY_PENDING_CLEAN && changed) {
-        blame_file(s, r->source == DIFFERS && r->destination == SAME ? FILE_ERR_SOURCE
-                                                                     : FILE_ERR_CHANGED, OS_OK);
+    bool home = moved(r->binding) || r->source == DIFFERS;
+    if (home) lose_saved(s, r->binding);
+    if (s->phase == SAVECTL_RECOVERY_PENDING_CLEAN && (home || moved(r->destination))) {
+        if (moved(r->destination)) blame_destination(s);
+        else blame_file(s, moved(r->binding) ? FILE_ERR_CHANGED : FILE_ERR_SOURCE, OS_OK);
         pending(s, SAVECTL_RECOVERY_PENDING_CHANGED); /* and one more resolve */
         return;
     }
@@ -692,10 +771,11 @@ static void land_discard(savectl *s)
         settle(s, s->phase, s->outcome, (savectl_settlement){.result = SAVECTL_FOREIGN});
         return;
     }
-    bool lost = s->job.destination == DIFFERS && same_path(s);
+    verdict home = s->job.destination;
+    bool lost = moved(home) && same_path(s);
     if (s->failure.error == SAVECTL_SOURCE) s->hinted++; /* the check says what is left */
     settle(s, SAVECTL_IDLE_CLEAN, SAVECTL_SAVE_FAILED, destination(s));
-    if (lost) idle_conflict(s, SAVECTL_CHANGED, FILE_ERR_CHANGED);
+    if (lost) idle_conflict(s, SAVECTL_CHANGED, FILE_ERR_CHANGED, home);
 }
 
 static void land_keep(savectl *s)
@@ -706,7 +786,7 @@ static void land_keep(savectl *s)
     bool observing = s->op == OP_KEEP_OBSERVE, there = r->seen.presence == FILE_PRESENT;
     if (rc == FILE_OK && observing && there && r->seen.stat.kind != OS_KIND_FILE)
         rc = FILE_ERR_NOTREG;
-    if (rc == FILE_OK && !observing && r->binding == DIFFERS) rc = FILE_ERR_CHANGED;
+    if (rc == FILE_OK && !observing && moved(r->binding)) rc = FILE_ERR_CHANGED;
     if (rc != FILE_OK) {
         blame_file(s, rc, r->oserr);
         keep_failed(s);
@@ -759,8 +839,12 @@ static void land_job(savectl *s)
             blame_file(s, r->rc, r->oserr);
             finish_failed(s);
         } else if (r->destination == SAME) {
-            if (s->op == OP_ADOPT) adopted(s);
-            else next_finish(s);
+            if (s->op == OP_CONFIRM) {
+                next_finish(s);
+                return;
+            }
+            if (r->source == DIFFERS) s->hinted++; /* saved; the check reports the source */
+            adopted(s);
         } else if (s->request[R_FINISHED] != NULL && effect_of(s->request[R_FINISHED]) == VISIBLE) {
             consumed(s);
         } else {
@@ -774,14 +858,19 @@ static void land_job(savectl *s)
         land_discard(s);
         return;
     case OP_CHECK:
+        if (s->phase == SAVECTL_IDLE_CHANGED) { /* asked only whether the file is gone */
+            rest(s);
+            if (r->binding == GONE) idle_conflict(s, SAVECTL_CHANGED, FILE_ERR_CHANGED, GONE);
+            return;
+        }
         if (r->rc != FILE_OK) { /* the binding stands, but no save until it is seen */
             blame_file(s, r->rc, r->oserr);
             stop(s, OP_CHECK);
             return;
         }
         rest(s);
-        if (r->binding == DIFFERS) idle_conflict(s, SAVECTL_CHANGED, FILE_ERR_CHANGED);
-        else if (r->source == DIFFERS) idle_conflict(s, SAVECTL_SOURCE, FILE_ERR_SOURCE);
+        if (moved(r->binding)) idle_conflict(s, SAVECTL_CHANGED, FILE_ERR_CHANGED, r->binding);
+        else if (r->source == DIFFERS) idle_conflict(s, SAVECTL_SOURCE, FILE_ERR_SOURCE, SAME);
         return;
     case OP_KEEP_OBSERVE:
     case OP_KEEP_CONFIRM:
@@ -795,9 +884,11 @@ static void land_job(savectl *s)
             blame_file(s, r->rc, r->oserr);
             stop(s, OP_RECOVER);
         } else if (r->destination == SAME) {
+            /* The displaced file is still there. An absent one proves nothing. */
+            if (s->dest.expectation.presence == FILE_PRESENT) s->renamed = NOT_RENAMED;
             pending(s, SAVECTL_RECOVERY_PENDING_CLEAN);
         } else {
-            blame_file(s, FILE_ERR_CHANGED, OS_OK);
+            blame_destination(s);
             pending(s, SAVECTL_RECOVERY_PENDING_CHANGED);
         }
         return;
@@ -932,9 +1023,7 @@ static void land_request(savectl *s, effect e)
         return;
     case OP_CANCEL_SYNC:
         if (e == FAILED) land_barrier_failure(s);
-        else settle(s, s->phase == SAVECTL_RECOVERY_PENDING_CLEAN ? SAVECTL_IDLE_CLEAN
-                                                                  : SAVECTL_IDLE_CHANGED,
-                    SAVECTL_CANCELLED, destination(s));
+        else cancelled(s, SAVECTL_CANCELLED);
         return;
     case OP_PROTECT_SYNC:
         if (e == FAILED) land_barrier_failure(s);
@@ -1051,9 +1140,7 @@ static void issue_cancel(savectl *s)
      * the next tick comes back here with the record classified. */
     if (s->request[R_PREPARED] != NULL && effect_of(s->request[R_PREPARED]) == FAILED) {
         /* PREPARED never reached the image: there is no token to cancel. */
-        settle(s, s->phase == SAVECTL_RECOVERY_PENDING_CLEAN ? SAVECTL_IDLE_CLEAN
-                                                             : SAVECTL_IDLE_CHANGED,
-               SAVECTL_SAVE_FAILED, destination(s));
+        cancelled(s, SAVECTL_SAVE_FAILED);
         return;
     }
     if (s->request[R_CANCELLED] != NULL) { /* only its barrier failed */
@@ -1065,7 +1152,7 @@ static void issue_cancel(savectl *s)
     journal_save rec = {.phase = JOURNAL_SAVE_CANCELLED, .token = s->capture.token};
     rec.cancelled = (struct journal_save_cancelled){
         .saved_content_id = verified ? s->saved_id : 0,
-        .outcome = s->phase != SAVECTL_RECOVERY_PENDING_CLEAN ? JOURNAL_SAVE_CANCEL_CONFLICT
+        .outcome = !at_peace(s)        ? JOURNAL_SAVE_CANCEL_CONFLICT
                    : s->bound == BOUND ? JOURNAL_SAVE_CANCEL_PRIOR_TARGET
                                        : JOURNAL_SAVE_CANCEL_UNTITLED,
         .flags = verified ? JOURNAL_SAVE_CANCEL_HAS_SAVED : 0};
@@ -1157,8 +1244,6 @@ static void issue(savectl *s)
 
 /* ---- the reload ------------------------------------------------------------------------------ */
 
-/* The host that takes a reload releases the same extent after its
- * file_close_finish (docs/decisions/v2-0fv.32.md). */
 static size_t file_extent(void)
 {
     size_t page = os_page_size();
@@ -1169,8 +1254,10 @@ static bool revoked(const savectl *s)
     return s->closing == SAVECTL_CLOSE_PENDING || s->revision != s->reload_revision ||
            s->hinted != s->reload_hint;
 }
+/* The change that this reload was to answer is still news. */
 static void abandon_reload(savectl *s)
 {
+    s->hinted++;
     if (s->tree != NULL) piece_close(s->tree);
     s->tree = NULL;
     go(s, OP_DROP);
@@ -1190,10 +1277,14 @@ static void land_acquisition(savectl *s)
     blame_file(s, rc, file_os_err(s->acquired));
     abandon_reload(s);
 }
+static void free_file(struct file *f)
+{
+    file_close_finish(f);
+    os_vm_release(f, file_extent());
+}
 static void free_acquired(savectl *s)
 {
-    file_close_finish(s->acquired);
-    os_vm_release(s->acquired, file_extent());
+    free_file(s->acquired);
     s->acquired = NULL;
     s->phase = s->former;
     rest(s);
@@ -1256,7 +1347,10 @@ static operation errand(const savectl *s)
 {
     if (s->retired != NULL) return OP_RETIRE;
     if (s->closing == SAVECTL_CLOSE_PENDING) return s->source != NULL ? OP_RETIRE : OP_NONE;
-    return s->phase == SAVECTL_IDLE_CLEAN && s->hinted != s->checked ? OP_CHECK : OP_NONE;
+    /* A changed file that still counts as the saved text's can yet be deleted. */
+    bool asks = s->phase == SAVECTL_IDLE_CLEAN ||
+                (s->phase == SAVECTL_IDLE_CHANGED && s->saved_id != 0);
+    return asks && s->hinted != s->checked ? OP_CHECK : OP_NONE;
 }
 
 /* One step. False: nothing more can happen in this turn. */
@@ -1306,7 +1400,11 @@ static bool step(savectl *s, bool *wrote)
         }
         return true;
     }
-    case STOPPED: return false;
+    case STOPPED:
+        if (!waived(s)) return false;
+        if (s->op == OP_PROTECT) secured(s);
+        else rest(s);
+        return true;
     }
     return false;
 }
@@ -1328,8 +1426,8 @@ bool savectl_runnable(const savectl *s)
     case IDLE: return errand(s) != OP_NONE;
     case READY: return true;
     case RUNNING: return !old_news(s, running(s));
-    case BLOCKED:
-    case STOPPED: return false;
+    case BLOCKED: return false;
+    case STOPPED: return waived(s);
     }
     return false;
 }
@@ -1363,7 +1461,7 @@ static savectl_err create_recovered(savectl *s, const savectl_options *o)
         }
         s->bound = t->binding == JOURNAL_TARGET_BOUND ? BOUND : DETACHED;
         if (!same && s->bound == BOUND && r->prepared == NULL)
-            idle_conflict(s, SAVECTL_CHANGED, FILE_ERR_CHANGED);
+            idle_conflict(s, SAVECTL_CHANGED, FILE_ERR_CHANGED, DIFFERS);
     }
     if (r->prepared == NULL) return SAVECTL_OK;
     ASSERT(r->pending != NULL && r->prepared->phase == JOURNAL_SAVE_PREPARED);
@@ -1383,6 +1481,7 @@ static savectl_err create_recovered(savectl *s, const savectl_options *o)
     s->request_id = r->prepared->token;
     s->outcome = SAVECTL_ADMITTED;
     s->cutoff = r->pending;
+    s->renamed = PERHAPS_RENAMED;
     s->phase = SAVECTL_RECOVERY_PENDING_CLEAN;
     go(s, OP_FENCE);
     return SAVECTL_OK;
@@ -1457,13 +1556,14 @@ savectl_err savectl_save_request(savectl *s, const savectl_request *q)
     if (s->closing == SAVECTL_CLOSE_PENDING) return SAVECTL_CLOSED;
     if (s->phase == SAVECTL_IDLE_CHANGED) return SAVECTL_CHANGED;
     if (s->phase != SAVECTL_IDLE_CLEAN) return SAVECTL_BUSY;
-    if (s->transport == STOPPED) { /* the binding could not be seen: look again */
+    const file_target *d = q->destination;
+    bool unseen = s->transport == STOPPED; /* the last look at the binding failed */
+    if (unseen && strncmp(d->path, s->binding.path, OS_PATH_MAX) == 0) {
         go(s, OP_CHECK);
         return SAVECTL_FILE_IO;
     }
-    if (s->transport != IDLE || errand(s) != OP_NONE || q->content_id != s->current_id)
+    if ((!unseen && s->transport != IDLE) || errand(s) != OP_NONE || q->content_id != s->current_id)
         return SAVECTL_BUSY;
-    const file_target *d = q->destination;
     os_err fault = name_fault(d->path);
     if (fault != OS_OK) {
         blame_file(s, FILE_ERR_IO, fault);
@@ -1481,6 +1581,8 @@ savectl_err savectl_save_request(savectl *s, const savectl_request *q)
         blame_journal(s, e, 0);
         return of_journal(e);
     }
+    if (unseen) s->hinted++; /* that look is still owed (A38 e) */
+    s->renamed = NOT_RENAMED;
     s->dest = *d;
     s->snapshot = piece_snapshot_retain(q->snapshot);
     s->content_id = q->content_id;
@@ -1548,10 +1650,7 @@ savectl_err savectl_reload(savectl *s)
     if (s->bound != BOUND) return SAVECTL_FILE_IO; /* there is nothing to read */
     if (s->retired != NULL) return SAVECTL_BUSY;
     void *room;
-    if (os_vm_reserve(&room, file_extent()) != OS_OK) {
-        blame(s, SAVECTL_NOMEM); /* the signed answers have no word for it */
-        return SAVECTL_BUSY;
-    }
+    if (os_vm_reserve(&room, file_extent()) != OS_OK) return SAVECTL_NOMEM;
     int rc = file_open_begin(room, s->pool, s->binding.path, NULL);
     if (rc != FILE_OK) { /* the pool is full: nothing was submitted */
         os_vm_release(room, file_extent());
@@ -1604,6 +1703,15 @@ savectl_err savectl_take_reload(savectl *s, uint64_t new_id, savectl_reload_resu
     return SAVECTL_OK;
 }
 
+savectl_err savectl_release_source(struct file *source)
+{
+    ASSERT(source != NULL);
+    file_close_begin(source);
+    if (!file_close_ready(source)) return SAVECTL_BUSY;
+    free_file(source);
+    return SAVECTL_OK;
+}
+
 savectl_err savectl_rebase_target(savectl *s, const file_target *binding)
 {
     ASSERT(s != NULL);
@@ -1631,10 +1739,13 @@ void savectl_close_begin(savectl *s)
     s->closing = SAVECTL_CLOSE_PENDING;
     if (s->transport == RUNNING && (s->op == OP_PREPARE || s->op == OP_PUBLISH))
         work_cancel(s->pool, s->handle);
-    /* A look that failed, a protection its source denies: nothing is owed. */
-    if (s->transport == STOPPED && s->cutoff == NULL &&
-        (s->phase == SAVECTL_IDLE_CLEAN || s->phase == SAVECTL_IDLE_CHANGED))
-        rest(s);
+}
+
+void savectl_discard(savectl *s)
+{
+    ASSERT(s != NULL);
+    s->text = DISCARD_TEXT;
+    savectl_close_begin(s);
 }
 
 savectl_err savectl_destroy(savectl *s)
