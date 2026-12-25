@@ -1073,6 +1073,33 @@ static void case_capture(void)
     CHECK(open_fds() == descriptors);
 }
 
+static void case_shared_map(void)
+{
+    size_t descriptors = open_fds();
+    os_shared_map m = {0};
+    int fd = -1;
+    EXPECT(os_shared_map_create(&m, 0, &fd), OS_E_INVAL);
+    CHECK(!m.addr && !m.len && fd == -1);
+    size_t len = os_page_size() + 1;
+    OK(os_shared_map_create(&m, len, &fd));
+    CHECK(m.addr && m.len == len && fd >= 0);
+    CHECK(fcntl(fd, F_GETFD) & FD_CLOEXEC);
+    struct stat st;
+    CHECK(fstat(fd, &st) == 0 && st.st_size == (off_t)len && st.st_nlink == 0);
+    CHECK(ftruncate(fd, (off_t)(len - 1)) == -1 && errno == EPERM);
+    CHECK(ftruncate(fd, (off_t)(len + 1)) == -1 && errno == EPERM);
+    unsigned char *p = m.addr;
+    unsigned char byte = 0xff;
+    CHECK(p[0] == 0 && p[len - 1] == 0);
+    p[len - 1] = 0x7f;
+    CHECK(pread(fd, &byte, 1, (off_t)(len - 1)) == 1 && byte == 0x7f);
+    CHECK(close(fd) == 0);
+    CHECK(p[len - 1] == 0x7f);
+    os_shared_map_release(&m);
+    os_shared_map_release(&m);
+    CHECK(!m.addr && !m.len && descriptors == open_fds());
+}
+
 static const struct {
     const char *name;
     void (*run)(void);
@@ -1087,6 +1114,7 @@ static const struct {
     {"dirs", case_dirs},
     {"locks", case_locks},
     {"map", case_map},
+    {"shared_map", case_shared_map},
     {"utf8", case_utf8},
     {"paths", case_paths},
     {"proc", case_proc},
