@@ -42,8 +42,8 @@ typedef struct display_line {
     uint8_t *bytes;
     cluster *units;
     row_start *starts;
-    uint64_t byte, end, next, lo, hi;
-    uint32_t count, offset, leading, rows, indent;
+    uint64_t byte, end, next, hi;
+    uint32_t count, offset, loaded, leading, rows, indent;
     size_t paid;
     utf8_cseg segment;
     bool ready, synthetic, newline, full, planned, next_synthetic;
@@ -55,13 +55,13 @@ typedef struct entry {
 
 typedef struct row_plan {
     viewport_row_cert cert;
-    uint64_t lo, hi, draw;
+    uint64_t hi, draw;
     bool next_synthetic;
 } row_plan;
 
 typedef struct row_slot {
     viewport_row_cert cert;
-    uint64_t lo, hi, draw;
+    uint64_t hi, draw;
     uint32_t slot;
 } row_slot;
 
@@ -79,6 +79,7 @@ typedef struct picture {
 typedef struct grid_seam {
     uint64_t attempt, grid, cut;
     uint8_t bytes[2 * HALO];
+    bool empty, aligned;
 } grid_seam;
 
 typedef enum { LOAD_IDLE, LOAD_REVERSE, LOAD_REVERSE_SEAM, LOAD_RAW, LOAD_RAW_SEAM } load_phase;
@@ -88,9 +89,10 @@ typedef struct load_cursor {
     uint64_t target, scan, grid;
     uint32_t halo_count;
     uint8_t halo[2 * HALO];
+    bool tail_cr;
 } load_cursor;
 
-typedef enum { TABLE_IDLE, TABLE_PREP, TABLE_FIT, TABLE_FIRST, TABLE_STARTS } table_phase;
+typedef enum { TABLE_PREP, TABLE_FIT, TABLE_FIRST, TABLE_STARTS } table_phase;
 typedef struct row_table {
     display_line *line;
     table_phase phase;
@@ -99,13 +101,13 @@ typedef struct row_table {
 
 typedef enum { PH_IDLE, PH_MOTION, PH_BAND, PH_PLACE, PH_REVEAL, PH_RANK, PH_EMIT,
                PH_VALIDATE, PH_CANDIDATE } layout_phase;
-typedef enum { BAND_TARGET, BAND_BEFORE, BAND_AFTER, BAND_DONE } band_phase;
+typedef enum { BAND_TARGET, BAND_BEFORE, BAND_AFTER } band_phase;
 typedef enum { PORT_IDLE, PORT_LOCATE, PORT_BOUNDARY, PORT_PROJECT } port_phase;
 typedef struct port_cursor {
     viewport_request request;
     port_phase phase;
     uint64_t byte, distance;
-    bool trailing, backward, known, synthetic;
+    bool trailing, backward, synthetic;
     row_plan plan;
 } port_cursor;
 
@@ -120,10 +122,10 @@ struct layout {
     viewport_answer answer;
     viewport_frame frame;
     uint64_t serial, attempt, length, deadline;
-    uint32_t gutter, columns, wrap, sidebar;
+    uint32_t gutter, columns, wrap;
     layout_phase phase;
     layout_result error;
-    bool indexed, rank_wait, closed;
+    bool indexed, rank_wait, reader_wait, closed;
 
     io_state io;
     work_handle handle;
@@ -148,10 +150,9 @@ struct layout {
     row_plan *band;
     band_phase band_phase;
     uint32_t middle, first, last, top, fill;
-    uint32_t group_index, group_at, group_end;
-    bool group_active;
-    bool band_follow, exact, share_prefix, relabel_only, decorate_only;
-    uint64_t band_point, rank;
+    uint32_t group_written;
+    bool band_follow, exact, share_prefix, reuse_rows;
+    uint64_t rank;
 
     uint32_t cell, unit, part, part_end, cursor_cell;
     uint64_t style_end, paint_origin;
@@ -326,6 +327,7 @@ static bool read_async(layout *l, read_kind kind, uint64_t point, size_t length)
         }
         l->io = IO_IDLE;
     }
+    l->reader_wait = true;
     if (l->io != IO_IDLE)
         return false;
     l->job.kind = kind;
@@ -339,6 +341,7 @@ static bool read_async(layout *l, read_kind kind, uint64_t point, size_t length)
     l->handle = work_submit(l->reader, (work_job){.fn = reader_job, .arg = &l->job, .cls = WORK_BULK});
     if (!l->handle.epoch) {
         piece_snapshot_release(l->job.source.snapshot);
+        l->error = LAYOUT_CAPACITY;
         return false;
     }
     l->io = IO_ACTIVE;
@@ -384,14 +387,22 @@ static bool window(layout *l, uint64_t point, size_t *credit, viewport_evidence 
     return true;
 }
 
-static bool read_byte(layout *l, uint64_t at, size_t *credit, uint8_t *out)
+static bool fill_window(layout *l, uint64_t off, uint8_t *dst, uint32_t *used,
+                        uint32_t need, size_t *credit, bool probe)
 {
-    viewport_evidence e;
-    if (!window(l, at, credit, &e) || !*credit)
-        return false;
-    --*credit;
-    *out = e.bytes[at - e.off];
-    METER(l, raw_bytes, 1);
+    while (*used < need) {
+        viewport_evidence e;
+        uint64_t point = off + *used;
+        if (!window(l, point, credit, &e) || !*credit)
+            return false;
+        size_t at = (size_t)(point - e.off);
+        size_t n = (size_t)minimum(need - *used, minimum(*credit, e.len - at));
+        memcpy(dst + *used, e.bytes + at, n);
+        *used += (uint32_t)n;
+        *credit -= n;
+        if (probe)
+            METER(l, raw_bytes, n);
+    }
     return true;
 }
 
@@ -419,13 +430,21 @@ static bool logical(layout *l, read_kind kind, uint64_t point, size_t *credit, v
     return true;
 }
 
-/* The raw grid predicate has already been proved by the caller. A full
- * halo also distinguishes CRLF and truncated/stray UTF-8 at the cut. */
+static grid_seam *cached_grid(layout *l, uint64_t grid)
+{
+    grid_seam *saved = &l->seams[(grid / GRID) % l->seam_slots];
+    if (saved->attempt != l->attempt || saved->grid != grid)
+        *saved = (grid_seam){.attempt = l->attempt, .grid = grid};
+    return saved;
+}
+
+/* Raw discovery has proved the preceding grid block contains no LF. */
 static bool aligned_grid(layout *l, size_t *credit, uint64_t *cut)
 {
     load_cursor *c = &l->load;
-    grid_seam *saved = &l->seams[(c->grid / GRID) % l->seam_slots];
-    if (saved->attempt == l->attempt && saved->grid == c->grid) {
+    grid_seam *saved = cached_grid(l, c->grid);
+    saved->empty = true;
+    if (saved->aligned) {
         if (!*credit)
             return false;
         --*credit;
@@ -435,12 +454,7 @@ static bool aligned_grid(layout *l, size_t *credit, uint64_t *cut)
     }
     uint64_t start = c->grid - HALO;
     uint32_t n = (uint32_t)minimum(sizeof c->halo, l->length - start);
-    while (c->halo_count < n) {
-        if (!read_byte(l, start + c->halo_count, credit, &c->halo[c->halo_count]))
-            return false;
-        ++c->halo_count;
-    }
-    if (!*credit)
+    if (!fill_window(l, start, c->halo, &c->halo_count, n, credit, true) || !*credit)
         return false;
     --*credit;
     *cut = c->grid;
@@ -452,8 +466,7 @@ static bool aligned_grid(layout *l, size_t *credit, uint64_t *cut)
             break;
         }
     }
-    saved->attempt = l->attempt;
-    saved->grid = c->grid;
+    saved->aligned = true;
     saved->cut = *cut;
     memcpy(saved->bytes, c->halo, sizeof c->halo);
     return true;
@@ -465,8 +478,8 @@ static void start_raw(layout *l, uint64_t byte, bool synthetic)
     display_line *d = c->line;
     d->byte = byte;
     d->synthetic = synthetic;
-    d->lo = synthetic ? byte - byte % GRID - GRID : byte - (byte != 0);
     c->scan = byte;
+    c->tail_cr = false;
     c->grid = byte - byte % GRID + GRID;
     if (!synthetic && byte > c->grid - GRID)
         c->grid += GRID; /* The preceding LF blocks the first raw grid. */
@@ -482,6 +495,7 @@ static void seal_line(layout *l, uint64_t end, uint64_t next, bool lf, bool synt
     d->next_synthetic = synthetic;
     d->hi = synthetic ? minimum(l->length, l->load.grid + HALO) : l->load.scan;
     d->ready = true;
+    d->loaded = l->wrap ? (uint32_t)(end - d->byte) : 0;
     METER(l, line_stages, 1);
     d->units[0] = (cluster){0};
     l->load.phase = LOAD_IDLE;
@@ -492,24 +506,47 @@ static bool contains_line(const display_line *d, uint64_t t)
     return d->ready && t >= d->byte && t < d->next;
 }
 
+static display_line *line_at(layout *l, uint64_t byte)
+{
+    for (size_t i = 0; i < LINE_BANKS; ++i) {
+        if (contains_line(&l->lines[i], byte)) {
+            l->replacement = (uint32_t)(1 - i);
+            return &l->lines[i];
+        }
+    }
+    return NULL;
+}
+
+static display_line *line_bank(layout *l)
+{
+    display_line *d = &l->lines[l->replacement];
+    l->replacement = 1 - l->replacement;
+    if (l->table.line == d)
+        l->table = (row_table){0};
+    *d = (display_line){.bytes = d->bytes, .units = d->units, .starts = d->starts};
+    return d;
+}
+
+static const uint8_t *last_lf(const uint8_t *p, size_t n)
+{
+    const uint8_t *last = NULL, *end = p + n;
+    while ((p = memchr(p, '\n', n))) {
+        last = p++;
+        n = (size_t)(end - p);
+    }
+    return last;
+}
+
 /* Seek by reverse raw blocks, then stage the canonical display line.
  * Successors already have a proved start from the preceding line. */
 static display_line *load_line(layout *l, uint64_t t, bool known, bool synthetic, size_t *credit)
 {
     load_cursor *c = &l->load;
     if (c->phase == LOAD_IDLE) {
-        for (size_t i = 0; i < LINE_BANKS; ++i) {
-            display_line *d = &l->lines[i];
-            if (contains_line(d, t)) {
-                l->replacement = (uint32_t)(1 - i);
-                return d;
-            }
-        }
-        display_line *d = &l->lines[l->replacement];
-        l->replacement = 1 - l->replacement;
-        if (l->table.line == d)
-            l->table = (row_table){0};
-        *d = (display_line){.bytes = d->bytes, .units = d->units, .starts = d->starts};
+        display_line *d = line_at(l, t);
+        if (d)
+            return d;
+        d = line_bank(l);
         *c = (load_cursor){.line = d, .target = t, .scan = t,
                            .grid = t - t % GRID, .phase = LOAD_REVERSE};
         if (c->grid == l->length && c->grid)
@@ -519,7 +556,7 @@ static display_line *load_line(layout *l, uint64_t t, bool known, bool synthetic
     }
     display_line *d = c->line;
     while (*credit && c->phase != LOAD_IDLE) {
-        uint8_t byte;
+        viewport_evidence e;
         uint64_t cut;
         switch (c->phase) {
         case LOAD_REVERSE: {
@@ -533,11 +570,22 @@ static display_line *load_line(layout *l, uint64_t t, bool known, bool synthetic
                 }
                 break;
             }
-            if (!read_byte(l, c->scan - 1, credit, &byte))
+            if (c->grid && c->scan <= c->grid && cached_grid(l, c->grid)->empty) {
+                --*credit;
+                c->scan = floor;
+                break;
+            }
+            if (!window(l, c->scan - 1, credit, &e) || !*credit)
                 return NULL;
-            --c->scan;
-            if (byte == '\n')
-                start_raw(l, c->scan + 1, false);
+            uint64_t stop = c->scan > c->grid && c->grid ? c->grid : floor;
+            size_t n = (size_t)minimum(*credit, minimum(c->scan - stop, c->scan - e.off));
+            const uint8_t *p = e.bytes + (c->scan - e.off - n);
+            const uint8_t *lf = last_lf(p, n);
+            c->scan -= n;
+            *credit -= n;
+            METER(l, raw_bytes, n);
+            if (lf)
+                start_raw(l, c->scan + (uint64_t)(lf - p) + 1, false);
             break;
         }
         case LOAD_REVERSE_SEAM:
@@ -551,7 +599,7 @@ static display_line *load_line(layout *l, uint64_t t, bool known, bool synthetic
                 c->phase = LOAD_REVERSE;
             }
             break;
-        case LOAD_RAW:
+        case LOAD_RAW: {
             if (c->scan == l->length) {
                 seal_line(l, c->scan, UINT64_MAX, false, false);
                 break;
@@ -561,19 +609,37 @@ static display_line *load_line(layout *l, uint64_t t, bool known, bool synthetic
                 c->halo_count = 0;
                 break;
             }
-            if (!read_byte(l, c->scan, credit, &byte))
-                return NULL;
-            if (byte == '\n') {
-                uint64_t end = c->scan;
-                if (end > d->byte && d->bytes[end - d->byte - 1] == '\r')
-                    --end;
-                seal_line(l, end, ++c->scan, true, false);
+            uint64_t limit = minimum(c->grid, l->length);
+            bool empty = c->grid < l->length && c->scan >= c->grid - GRID &&
+                         cached_grid(l, c->grid)->empty;
+            if (empty && !l->wrap) {
+                --*credit;
+                c->scan = limit;
                 break;
             }
-            ASSERT(c->scan - d->byte < SPAN);
-            d->bytes[c->scan - d->byte] = byte;
-            ++c->scan;
+            if (!window(l, c->scan, credit, &e) || !*credit)
+                return NULL;
+            size_t at = (size_t)(c->scan - e.off);
+            const uint8_t *p = e.bytes + at;
+            size_t n = (size_t)minimum(*credit, minimum(e.len - at, limit - c->scan));
+            const uint8_t *lf = empty ? NULL : memchr(p, '\n', n);
+            size_t len = lf ? (size_t)(lf - p) : n;
+            size_t inspected = len + (lf != NULL);
+            *credit -= inspected;
+            if (!empty)
+                METER(l, raw_bytes, inspected);
+            ASSERT(c->scan - d->byte + len <= SPAN);
+            if (l->wrap)
+                memcpy(d->bytes + (c->scan - d->byte), p, len);
+            if (len)
+                c->tail_cr = p[len - 1] == '\r';
+            c->scan += len;
+            if (lf) {
+                uint64_t end = c->scan - c->tail_cr;
+                seal_line(l, end, ++c->scan, true, false);
+            }
             break;
+        }
         case LOAD_RAW_SEAM:
             if (!aligned_grid(l, credit, &cut))
                 return NULL;
@@ -584,7 +650,8 @@ static display_line *load_line(layout *l, uint64_t t, bool known, bool synthetic
                 c->grid += GRID;
                 while (c->scan < cut) {
                     ASSERT(c->scan - d->byte < SPAN);
-                    d->bytes[c->scan - d->byte] = c->halo[HALO + c->scan % GRID];
+                    if (l->wrap)
+                        d->bytes[c->scan - d->byte] = c->halo[HALO + c->scan % GRID];
                     ++c->scan;
                 }
                 if (cut < l->length) {
@@ -600,6 +667,26 @@ static display_line *load_line(layout *l, uint64_t t, bool known, bool synthetic
         }
     }
     return d->ready ? d : NULL;
+}
+
+/* A certified clip row already proves its end. Reload only the
+ * prefix needed by column lookup or paint when its bank was evicted. */
+static display_line *clip_line(layout *l, row_plan r)
+{
+    display_line *d = line_at(l, r.cert.byte);
+    if (!d) {
+        d = line_bank(l);
+        d->byte = r.cert.byte;
+        d->end = r.cert.end;
+        d->next = r.cert.next;
+        d->hi = r.hi;
+        d->synthetic = r.cert.approximate;
+        d->newline = r.cert.newline;
+        d->next_synthetic = r.next_synthetic;
+        d->ready = true;
+        d->units[0] = (cluster){0};
+    }
+    return d;
 }
 
 static bool pay(size_t units, size_t *paid, size_t *credit)
@@ -627,14 +714,17 @@ static bool summaries(layout *l, display_line *d, uint64_t column, uint64_t byte
         }
         if (u->col >= column && d->byte + u->byte >= byte)
             return true;
-        size_t n = end - d->offset;
+        uint32_t need = d->offset + (uint32_t)minimum(end - d->offset, 4);
+        if (!fill_window(l, d->byte, d->bytes, &d->loaded, need, credit, false))
+            return false;
+        size_t n = d->loaded - d->offset;
         const uint8_t *p = d->bytes + d->offset;
         bool ascii = d->offset == u->byte && p[0] < 0x80 && (n == 1 || p[1] < 0x80);
         if (!pay(ascii ? 1 : (size_t)minimum(n, 4), &d->paid, credit))
             return false;
         size_t used = 1;
         int width = 1;
-        int result = ascii ? UTF8_G_END : utf8_cluster_step(&d->segment, p, n, 1, 1, &used, &width);
+        int result = ascii ? UTF8_G_END : utf8_cluster_step(&d->segment, p, n, 1, d->loaded == end, &used, &width);
         if (!ascii)
             METER(l, decoder_steps, 1);
         METER(l, staged_bytes, used);
@@ -668,7 +758,7 @@ static row_plan plan_at(const layout *l, const display_line *d, uint32_t row)
                  .end_column = d->full ? u[j].col : UINT64_MAX,
                  .indent = i ? d->indent : 0,
                  .newline = last && d->newline, .continuation = i != 0, .approximate = d->synthetic},
-        .lo = d->lo, .hi = d->hi, .next_synthetic = d->next_synthetic,
+        .hi = d->hi, .next_synthetic = d->next_synthetic,
         .draw = l->wrap ? d->byte + u[d->starts[row].draw].byte : d->end
     };
     return r;
@@ -736,9 +826,9 @@ static bool plan_line(layout *l, display_line *d, size_t *credit)
             }
             if (p->right < p->index)
                 p->right = p->index;
-            if (p->right < d->count && u[p->right + 1].col - u[p->index].col <= l->wrap - d->indent) {
+            if (p->right < d->count && u[p->right + 1].col - u[p->index].col <= l->wrap - d->indent)
                 ++p->right;
-            } else {
+            else {
                 breaker(l, p->index, p->right, l->wrap - d->indent);
                 ++p->index;
             }
@@ -760,8 +850,6 @@ static bool plan_line(layout *l, display_line *d, size_t *credit)
             d->planned = p->index >= d->count;
             break;
         }
-        case TABLE_IDLE:
-            break;
         }
     }
     return d->planned;
@@ -867,7 +955,7 @@ static viewport_progress row_query(layout *l, const viewport_request *q, size_t 
         case PORT_LOCATE: case PORT_BOUNDARY: {
             bool boundary = p->phase == PORT_BOUNDARY;
             display_line *d = boundary
-                ? load_line(l, p->byte, p->known, p->synthetic, credit)
+                ? load_line(l, p->byte, !p->backward, p->synthetic, credit)
                 : owning_line(l, p->byte, p->trailing, credit);
             if (!plan_line(l, d, credit))
                 return VP_MORE;
@@ -880,7 +968,6 @@ static viewport_progress row_query(layout *l, const viewport_request *q, size_t 
                 --*credit;
                 p->distance -= (uint64_t)available + 1;
                 p->byte = p->backward ? d->byte - 1 : d->next;
-                p->known = !p->backward;
                 p->synthetic = d->next_synthetic;
                 p->phase = PORT_BOUNDARY;
                 break;
@@ -898,9 +985,8 @@ static viewport_progress row_query(layout *l, const viewport_request *q, size_t 
         }
         case PORT_PROJECT: {
             viewport_row_cert r = p->plan.cert;
-            display_line *d = load_line(l, r.line_start, true, r.approximate, credit);
-            if (!d)
-                return VP_MORE;
+            display_line *d = l->wrap ? line_at(l, r.line_start) : clip_line(l, p->plan);
+            ASSERT(d);
             if (q->kind == VP_ROW) {
                 uint64_t t = minimum(r.end, q->as.row.byte);
                 if (!summaries(l, d, 0, minimum(t + 1, d->end), credit))
@@ -995,20 +1081,15 @@ static viewport_progress provider(void *ctx, const viewport_request *q, size_t *
 static bool band_group(layout *l, display_line *d, uint32_t row, uint32_t at,
                        uint32_t n, size_t *credit)
 {
-    if (!l->group_active) {
-        l->group_index = row;
-        l->group_at = at;
-        l->group_end = at + n;
-        l->group_active = true;
-    }
-    while (*credit && l->group_at < l->group_end) {
+    while (*credit && l->group_written < n) {
         --*credit;
-        l->band[l->group_at++] = plan_at(l, d, l->group_index++);
+        uint32_t i = l->group_written++;
+        l->band[at + i] = plan_at(l, d, row + i);
         METER(l, intervals, 1);
     }
-    if (l->group_at != l->group_end)
+    if (l->group_written < n)
         return false;
-    l->group_active = false;
+    l->group_written = 0;
     return true;
 }
 
@@ -1032,15 +1113,16 @@ static bool make_band(layout *l, size_t *credit)
 {
     uint32_t radius = l->frame.layout_rows - 1;
     bool trailing = l->band_follow && l->answer.top.visual_end;
+    uint64_t point = l->band_follow ? l->answer.selection.caret : l->answer.top.byte;
     display_line *d;
     uint32_t before, after, row;
     while (*credit) {
         switch (l->band_phase) {
         case BAND_TARGET:
-            d = owning_line(l, l->band_point, trailing, credit);
+            d = owning_line(l, point, trailing, credit);
             if (!plan_line(l, d, credit))
                 return false;
-            row = row_index(l, d, l->band_point, trailing);
+            row = row_index(l, d, point, trailing);
             before = (uint32_t)minimum(row, radius);
             after = (uint32_t)minimum(d->rows - row - 1, radius);
             if (!band_group(l, d, row - before, l->middle - before, before + 1 + after, credit))
@@ -1067,10 +1149,8 @@ static bool make_band(layout *l, size_t *credit)
         case BAND_BEFORE: {
             row_plan r = l->band[l->first];
             uint32_t need = l->band_follow ? radius : radius - (l->last - l->middle - 1);
-            if (l->middle - l->first >= need || !r.cert.byte) {
-                l->band_phase = BAND_DONE;
-                break;
-            }
+            if (l->middle - l->first >= need || !r.cert.byte)
+                return true;
             d = load_line(l, r.cert.byte - 1, false, false, credit);
             if (!plan_line(l, d, credit))
                 return false;
@@ -1080,11 +1160,9 @@ static bool make_band(layout *l, size_t *credit)
             l->first -= before;
             break;
         }
-        case BAND_DONE:
-            return true;
         }
     }
-    return l->band_phase == BAND_DONE;
+    return false;
 }
 
 static uint32_t find_band(const layout *l, uint64_t point)
@@ -1144,8 +1222,7 @@ static layout_result configure(layout *l, const layout_input *in)
     if (!viewport_plan(a, g.width_px, g.height_px, g.row_px, &f) || f.layout_rows > l->limits.rows)
         return LAYOUT_CAPACITY;
     l->gutter = (uint32_t)minimum(g.cols, g.gutter_cols ? (uint64_t)g.gutter_cols + 4 : 0);
-    l->sidebar = (uint32_t)minimum(g.cols - l->gutter, g.sidebar_cols);
-    l->columns = g.cols - l->gutter - l->sidebar;
+    l->columns = g.cols - l->gutter - (uint32_t)minimum(g.cols - l->gutter, g.sidebar_cols);
     l->wrap = (uint32_t)minimum(l->columns, g.wrap_cols);
     l->frame = f;
     return LAYOUT_READY;
@@ -1164,6 +1241,7 @@ static void release_picture(picture *p)
 void layout_cancel(layout *l)
 {
     abandon_reader(l);
+    l->reader_wait = l->rank_wait = false;
     if (l->input.source.snapshot)
         piece_snapshot_release(l->input.source.snapshot);
     l->input.source.snapshot = NULL;
@@ -1206,7 +1284,6 @@ layout_result layout_begin(layout *l, const layout_input *in)
     piece_snapshot_retain(l->input.source.snapshot);
     l->length = piece_length(piece_snapshot_view(in->source.snapshot));
     l->error = LAYOUT_READY;
-    l->rank_wait = false;
     l->resident_length = 0;
     l->load = (load_cursor){0};
     l->table = (row_table){0};
@@ -1224,15 +1301,6 @@ static bool same_geometry(layout_geometry a, layout_geometry b)
            a.sidebar_cols == b.sidebar_cols && a.tab_cols == b.tab_cols && a.cell_px == b.cell_px &&
            a.row_px == b.row_px && a.width_px == b.width_px && a.height_px == b.height_px &&
            a.margin_rows == b.margin_rows;
-}
-
-static bool same_paint(const layout *l, const picture *p)
-{
-    return p->paint == l->input.paint.serial &&
-           p->answer.selection.caret == l->answer.selection.caret &&
-           p->answer.selection.mark == l->answer.selection.mark &&
-           p->answer.top.visual_end == l->answer.top.visual_end &&
-           p->answer.top.hscroll_cols == l->answer.top.hscroll_cols;
 }
 
 static bool same_marks(const layout *l, const picture *p, viewport_row_cert r)
@@ -1486,16 +1554,10 @@ static bool paint_row(layout *l, const display_line *d, row_plan r, uint32_t slo
 
 static bool reveal_horizontal(layout *l, size_t *credit)
 {
-    if (l->wrap) {
-        l->answer.top.hscroll_cols = 0;
-        return true;
-    }
-    if (!l->band_follow)
+    if (l->wrap || !l->band_follow)
         return true;
     row_plan r = l->band[l->middle];
-    display_line *d = load_line(l, r.cert.line_start, true, r.cert.approximate, credit);
-    if (!d)
-        return false;
+    display_line *d = clip_line(l, r);
     uint64_t t = minimum(r.cert.end, l->answer.selection.caret);
     if (!summaries(l, d, 0, minimum(t + 1, d->end), credit))
         return false;
@@ -1513,16 +1575,16 @@ static bool emit_row(layout *l, picture *p, size_t *credit)
     const picture *old = &l->pictures[l->active];
     uint32_t i = l->fill;
     const row_slot *prior = i < old->real ? &old->directory[i] : NULL;
-    row_plan r = l->relabel_only || l->decorate_only
-        ? (row_plan){.cert = prior->cert, .lo = prior->lo, .hi = prior->hi, .draw = prior->draw}
+    row_plan r = l->reuse_rows
+        ? (row_plan){.cert = prior->cert, .hi = prior->hi, .draw = prior->draw}
         : l->band[l->top + i];
-    if (l->share_prefix && !l->relabel_only) {
+    if (l->share_prefix) {
         uint64_t edit = l->input.change.off;
         l->share_prefix = prior && edit > prior->hi && prior->cert.byte == r.cert.byte &&
                           prior->cert.next == r.cert.next && same_marks(l, old, r.cert);
     }
-    bool share = l->share_prefix || l->relabel_only ||
-        (l->decorate_only && old->paint == l->input.paint.serial && same_marks(l, old, r.cert));
+    bool share = l->share_prefix ||
+        (l->reuse_rows && old->paint == l->input.paint.serial && same_marks(l, old, r.cert));
     if (share)
         r.cert = prior->cert;
     r.cert.ordinal = i;
@@ -1543,7 +1605,8 @@ static bool emit_row(layout *l, picture *p, size_t *credit)
     } else if (share) {
         slot = prior->slot;
     } else {
-        display_line *d = load_line(l, r.cert.line_start, true, r.cert.approximate, credit);
+        display_line *d = l->wrap
+            ? load_line(l, r.cert.line_start, true, r.cert.approximate, credit) : clip_line(l, r);
         uint64_t origin = l->answer.top.hscroll_cols;
         uint64_t edge = origin + minimum(l->columns, UINT64_MAX - origin);
         if (!d || !summaries(l, d, l->wrap ? UINT64_MAX : edge, 0, credit))
@@ -1565,8 +1628,7 @@ static bool emit_row(layout *l, picture *p, size_t *credit)
     if (!share)
         METER(l, rows, 1);
     uint64_t hi = share ? prior->hi : r.hi;
-    p->directory[i] = (row_slot){r.cert, share ? prior->lo : r.lo, hi,
-                                 share ? prior->draw : r.draw, slot};
+    p->directory[i] = (row_slot){r.cert, hi, share ? prior->draw : r.draw, slot};
     l->row_started = false;
     l->cell = 0;
     ++l->fill;
@@ -1577,9 +1639,14 @@ layout_result layout_step(layout *l, size_t credit, viewport_answer *answer, lay
 {
     if (!l || l->closed)
         return LAYOUT_STALE;
+    if (l->rank_wait)
+        return LAYOUT_WAIT;
     if (!credit)
-        return LAYOUT_MORE;
+        return l->reader_wait ? LAYOUT_WAIT : LAYOUT_MORE;
     retire_reader(l);
+    if (l->reader_wait && (l->io == IO_ACTIVE || l->io == IO_ABANDONED))
+        return LAYOUT_WAIT;
+    l->reader_wait = false;
     l->indexed = false;
     credit = (size_t)minimum(credit, minimum(l->limits.quantum, UTF8_GRAPHEME_BUDGET));
     /* G1's UI slice cap, cited with the landed decoder grant in utf8.h. */
@@ -1590,8 +1657,6 @@ layout_result layout_step(layout *l, size_t credit, viewport_answer *answer, lay
         case PH_IDLE:
             return LAYOUT_STALE;
         case PH_MOTION: {
-            if (l->rank_wait)
-                return LAYOUT_MORE;
             viewport_port port = {.ctx = l, .query = provider};
             viewport_progress progress = viewport_motion_step(l->motion, &port, &credit, &l->answer);
             if (progress != VP_DONE) {
@@ -1604,10 +1669,9 @@ layout_result layout_step(layout *l, size_t credit, viewport_answer *answer, lay
                 goto yield;
             }
             l->band_follow = follow_action(l->input.intent.action);
-            l->band_point = l->band_follow ? l->answer.selection.caret : l->answer.top.byte;
             l->middle = l->frame.layout_rows ? l->frame.layout_rows - 1 : 0;
             l->band_phase = BAND_TARGET;
-            l->group_active = false;
+            l->group_written = 0;
             l->fill = 0;
             l->cell = 0;
             l->row_started = false;
@@ -1619,10 +1683,10 @@ layout_result layout_step(layout *l, size_t credit, viewport_answer *answer, lay
                 same_geometry(l->input.geometry, old->geometry) &&
                 l->answer.top.byte == old->answer.top.byte && frame_equal(l->frame, old->view.frame) &&
                 l->answer.top.hscroll_cols == old->answer.top.hscroll_cols;
-            l->relabel_only = same_picture && l->input.update == LAYOUT_RELABEL && same_paint(l, old);
-            l->decorate_only = same_picture && l->input.update == LAYOUT_DECORATE && !l->band_follow;
+            l->reuse_rows = same_picture && (l->input.update == LAYOUT_RELABEL ||
+                (l->input.update == LAYOUT_DECORATE && !l->band_follow));
             l->phase = l->frame.layout_rows && l->columns ? PH_BAND : PH_VALIDATE;
-            if ((l->relabel_only || l->decorate_only) && old->real) {
+            if (l->reuse_rows && old->real) {
                 p->real = old->real;
                 l->phase = PH_RANK;
             }
@@ -1636,9 +1700,9 @@ layout_result layout_step(layout *l, size_t credit, viewport_answer *answer, lay
         case PH_PLACE:
             --credit;
             place(l);
-            if (!viewport_plan(l->answer.top, l->frame.width_px, l->frame.height_px, l->frame.row_px,
-                               &l->frame))
-                return LAYOUT_CAPACITY;
+            /* Placement can only shrink a previously admitted remainder. */
+            ASSERT(viewport_plan(l->answer.top, l->frame.width_px, l->frame.height_px,
+                                 l->frame.row_px, &l->frame));
             p->real = (uint32_t)minimum(l->frame.layout_rows, l->last - l->top);
             l->phase = PH_REVEAL;
             break;
@@ -1668,16 +1732,6 @@ layout_result layout_step(layout *l, size_t credit, viewport_answer *answer, lay
             if (l->fill < p->real) {
                 if (!emit_row(l, p, &credit))
                     goto yield;
-            } else if (l->fill < l->frame.layout_rows) {
-                uint32_t slot = writable_slot(l, l->fill);
-                while (credit && l->cell < l->input.geometry.cols) {
-                    --credit;
-                    store_cell(l, slot, l->cell++, blank_cell(), (layout_hit){.kind = LAYOUT_EOL});
-                }
-                if (l->cell == l->input.geometry.cols) {
-                    ++l->fill;
-                    l->cell = 0;
-                }
             } else {
                 l->phase = PH_VALIDATE;
             }
@@ -1700,7 +1754,7 @@ layout_result layout_step(layout *l, size_t credit, viewport_answer *answer, lay
     } while (credit && l->error == LAYOUT_READY && os_now_ns() < l->deadline);
 yield:
     if (l->error == LAYOUT_READY)
-        return LAYOUT_MORE;
+        return l->rank_wait || l->reader_wait ? LAYOUT_WAIT : LAYOUT_MORE;
     layout_result error = l->error;
     layout_cancel(l);
     return error;
@@ -1789,7 +1843,7 @@ layout_result layout_close(layout *l)
     layout_cancel(l);
     release_picture(&l->pictures[l->active]);
     if (l->io == IO_ABANDONED)
-        return LAYOUT_MORE;
+        return LAYOUT_WAIT;
     l->closed = true;
     return LAYOUT_READY;
 }
