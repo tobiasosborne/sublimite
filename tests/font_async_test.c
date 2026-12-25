@@ -12,7 +12,7 @@ enum { SHEET_SLOTS = RENDER_ASCII_COUNT + RENDER_TILE_MAX_SPAN };
  * discovery or external I/O. */
 #define DEADLINE (os_now_ns() + UINT64_C(3000000000))
 
-typedef enum { HOLD_NONE, HOLD_PREPARE, HOLD_RESOLVE, HOLD_COMPOSE, HOLD_PUBLISH } hold;
+typedef enum { HOLD_NONE, HOLD_RESOLVE, HOLD_COMPOSE, HOLD_PUBLISH } hold;
 typedef struct fixture {
     work_pool pool;
     base_arena arena;
@@ -52,7 +52,6 @@ font_rc __wrap_font_prepare(base_arena *a, const font_request *req, const font_l
 {
     assert(w->worker != WORK_FOREGROUND_WORKER);
     atomic_fetch_add(&seam->prepares, 1);
-    gate(HOLD_PREPARE);
     return __real_font_prepare(a, req, lim, w, out, notice);
 }
 
@@ -284,6 +283,13 @@ static void bootstrap(void)
     assert(ascii.glyph_index && ascii.atlas_slot == 'Q' - ' ');
     assert(tile(&f, ascii).span == 1);
     assert(blank(lookup(&f, KEY(" ", 1, FONT_TEXT), FONT_ASYNC_OK)));
+    render_cell wide = lookup(&f, (font_key){{NULL, FONT_KEY_MAX_BYTES + 1u}, 2, FONT_EMOJI},
+                              FONT_ASYNC_LIMIT);
+    render_tile_view mark = tile(&f, wide);
+    assert(mark.span == 2);
+    for (size_t y = 0; y < mark.rect.height; ++y)
+        for (size_t x = mark.rect.width / 2u; x < mark.rect.width; ++x)
+            assert(mark.page[y * mark.stride + x] == 0);
     assert(blank(lookup(&f, KEY("é", 1, FONT_TEXT), FONT_ASYNC_OK)));
     assert(!atomic_load(&f.prepares) && !atomic_load(&f.composes));
     close_fixture(&f);
@@ -437,7 +443,9 @@ static void delayed_banks(void)
     fixture f;
     init(&f, 2, true);
     font_request a = {.px = 30}, b = {.px = 16};
-    enter(&f, HOLD_PREPARE);
+    /* Leave A's published result in the mailbox while requests B and A
+     * arrive, and keep its worker lease physically open across both. */
+    enter(&f, HOLD_PUBLISH);
     assert(font_async_request(f.a, 1, &a) == FONT_ASYNC_OK);
     font_async_update update;
     assert(font_async_step(f.a, 1, &update) == FONT_ASYNC_WAIT);
@@ -450,6 +458,7 @@ static void delayed_banks(void)
     pump(&f, DEADLINE, 3, &update);
     assert(update.cell.height == 30 && update.version.generation > f.v.generation);
     font_async_version stale = update.version;
+    assert(f.saw_message);
     work_msg late = f.last_msg;
     assert(font_async_request(f.a, 4, &b) == FONT_ASYNC_OK);
     font_async_activate(f.a, stale);
@@ -460,7 +469,21 @@ static void delayed_banks(void)
     font_async_activate(f.a, update.version);
     assert(!paint(&f));
     f.v = update.version;
-    assert(paint(&f));
+    uint64_t before = paint(&f);
+    assert(before);
+    font_request oversize = {.px = 60}; /* Twice this fixture's 30 px height grant. */
+    drain(&f);
+    assert(font_async_request(f.a, 5, &oversize) == FONT_ASYNC_OK);
+    uint64_t deadline = DEADLINE;
+    for (;;) {
+        drain(&f);
+        font_async_rc rc = font_async_step(f.a, 1, &update);
+        if (rc == FONT_ASYNC_CAPACITY) break;
+        assert(rc == FONT_ASYNC_WAIT || rc == FONT_ASYNC_MORE);
+        if (rc == FONT_ASYNC_WAIT) wait_pool(&f, deadline);
+    }
+    assert(update.request_serial == 5 && update.notice.primary == FONT_CAPACITY);
+    assert(update.version.generation == f.v.generation && paint(&f) == before);
     close_fixture(&f);
 }
 
@@ -611,6 +634,20 @@ static render_rc get_tile(void *ctx, render_image_id id, render_tile_view *out)
     return font_async_tile(s->f->a, s->f->v, id, out) == FONT_ASYNC_OK ? RENDER_OK : RENDER_STALE;
 }
 
+static render_rc submit_frame(render *r, os_waitset *wait, os_wake *wake,
+    const render_offer *offer, const render_source *source, render_frame_id *frame, render_need *need)
+{
+    uint64_t deadline = DEADLINE;
+    for (;;) {
+        os_wake_drain(wake);
+        render_rc rc = render_submit(r, offer, source, frame, need);
+        if (rc != RENDER_WAIT) return rc;
+        os_wait_event ev;
+        size_t count = 0;
+        assert(os_waitset_wait(wait, deadline, &ev, 1, &count) == OS_OK && count == 1);
+    }
+}
+
 static void finish_frame(render *r, os_waitset *wait, os_wake *wake)
 {
     uint64_t deadline = DEADLINE;
@@ -693,7 +730,7 @@ static void r5_and_stale_submit(void)
         assert(i == 1 || blank(ctx.cell));
         ctx.stamp.paint = paint(&f);
         offer.stamp = ctx.stamp;
-        assert(render_submit(f.r, &offer, &source, &frame, NULL) == RENDER_OK);
+        assert(submit_frame(f.r, &wait, &wake, &offer, &source, &frame, NULL) == RENDER_OK);
         finish_frame(f.r, &wait, &wake);
         render_counters count;
         render_stats(f.r, &count);
@@ -709,19 +746,24 @@ static void r5_and_stale_submit(void)
     ctx.cell = lookup(&f, other, FONT_ASYNC_OK);
     ctx.stamp.paint = paint(&f);
     offer.stamp = ctx.stamp; /* Keep the same candidate stamp across the slice. */
+    assert(blank(lookup(&f, space, FONT_ASYNC_OK))); /* Touch EMPTY after preparing the candidate. */
     assert(blank(lookup(&f, KEY("ñ", 1, FONT_TEXT), FONT_ASYNC_OK)));
     assert(paint(&f) == offer.stamp.paint + 1u);
+    render_tile_view stale;
+    assert(font_async_tile(f.a, f.v, image(ctx.cell), &stale) == FONT_ASYNC_STALE);
     render_need need;
-    assert(render_submit(f.r, &offer, &source, &frame, &need) == RENDER_STALE);
+    assert(submit_frame(f.r, &wait, &wake, &offer, &source, &frame, &need) == RENDER_STALE);
     assert(need.field == RENDER_FIELD_STAMP);
     uint64_t deadline = DEADLINE;
     os_wake_drain(&wake);
-    while (render_close(f.r) == RENDER_WAIT) {
+    render_rc rc;
+    while ((rc = render_close(f.r)) == RENDER_WAIT) {
         os_wait_event ev;
         size_t count = 0;
         assert(os_waitset_wait(&wait, deadline, &ev, 1, &count) == OS_OK && count == 1);
         os_wake_drain(&wake);
     }
+    assert(rc == RENDER_OK);
     f.r = NULL;
     os_waitset_close(&wait);
     os_wake_close(&wake);

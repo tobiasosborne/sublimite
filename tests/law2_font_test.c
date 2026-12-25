@@ -3,7 +3,27 @@
 #include <assert.h>
 #include <stdio.h>
 
-typedef struct law2_font { font_async *a; size_t events; } law2_font;
+typedef struct law2_font {
+    font_async *a;
+    const render_cell *visible;
+    size_t events;
+} law2_font;
+
+static size_t live_rows(void *ctx, font_async_version v)
+{
+    (void)v;
+    const law2_font *f = ctx;
+    return f->visible ? 1u : 0u;
+}
+
+static const render_cell *live_row(void *ctx, font_async_version v, size_t row, size_t *n)
+{
+    (void)v;
+    const law2_font *f = ctx;
+    assert(row == 0 && f->visible);
+    *n = 1;
+    return f->visible;
+}
 
 static void receive(const work_msg *m, void *ctx)
 {
@@ -29,7 +49,8 @@ int main(void)
     assert(work_pool_init_foreground(&pool, 1, 0) == 0);
     assert(os_waitset_init(&wait) == OS_OK);
     assert(os_waitset_add(&wait, os_wake_fd(work_pool_wake(&pool)), OS_WAIT_IN, 1) == OS_OK);
-    assert(font_async_open(&arena, &pool, 1, &caps, (font_async_sources){0},
+    font_async_sources sources = {&state, live_rows, live_row, NULL};
+    assert(font_async_open(&arena, &pool, 1, &caps, sources,
                            font_bootstrap(15), &state.a) == FONT_ASYNC_OK);
     font_async_update u;
     assert(font_async_step(state.a, 0, &u) == FONT_ASYNC_OK);
@@ -64,6 +85,15 @@ int main(void)
     assert(state.events == 2);
     assert(font_async_lookup(state.a, v, cold, &cell) == FONT_ASYNC_OK);
     assert(font_async_identity(state.a, v, cell.atlas_slot, &id) && id.version == cell.glyph_index);
+    assert(font_async_tile(state.a, v, id, &tile) == FONT_ASYNC_OK);
+    /* Keep that single slot on screen and traverse the full pressure path
+     * during the same live window. The cold refusal lends the sheet marker. */
+    state.visible = &cell;
+    static const uint8_t second[] = "ñ";
+    render_cell refused;
+    font_key next = {{second, sizeof second - 1}, 1, FONT_TEXT};
+    assert(font_async_lookup(state.a, v, next, &refused) == FONT_ASYNC_PRESSURE);
+    assert(font_async_identity(state.a, v, refused.atlas_slot, &id) && id.version == refused.glyph_index);
     assert(font_async_tile(state.a, v, id, &tile) == FONT_ASYNC_OK);
     size_t other;
     size_t ui = base_malloc_guard_end(&other);
