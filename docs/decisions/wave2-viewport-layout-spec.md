@@ -321,3 +321,14 @@ VP_WAIT the driver calls the step again only when it holds a snapshot of that sa
 knowledge, and answers the pending request from it. Nothing in the cursor refers to the earlier snapshot, and no window
 borrow outlives the step that consumed it.
 
+E11 (LAYOUT_WAIT; layout landing review, 2026-12-25). `layout_result` gains LAYOUT_WAIT. E8 gave VP_WAIT to the driver, but
+layout is the driver and its MORE hid the wait from L5: a SEEK_LINE on an unindexed file returned MORE 107,512 times in
+50 ms while it waited for line counts.
+- MORE means: call again now, there is work to do.
+- WAIT means: nothing can advance until the navigation reader wakes the UI, a RELABEL brings a larger rank serial, or a
+  new begin supersedes the intent. L5 may sleep. Calling again without one of these returns WAIT again and does no work.
+- `layout_close` returns WAIT, not MORE, while only a physical reader retirement is outstanding.
+E12 (placement after an edit; layout landing review, 2026-12-25). An EDIT places by minimum reveal in both modes, as S2 says
+for FOLLOW. "Near" in Q11 names no distance and allows no other rule: the implementation's two-page exception put the
+caret on the top row after a paste of 9 to 13 lines in a 10-row window, and the result depended on whether the previous
+frame had been accepted. v1 re-anchors after a paste of 14 lines or more; v2 does not.
