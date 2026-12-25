@@ -15,6 +15,9 @@ static int fail_reserve = -1;   /* the n-th reservation is refused */
 static int refuse_jobs;         /* that many submissions find the pool full */
 static void (*before_open)(void);  /* runs once, before a source is acquired */
 static void (*before_fetch)(void); /* runs once, before a range is copied */
+static void (*_Atomic during_read)(void); /* runs once on the worker, before a read at during_at */
+static uint64_t during_at;
+static _Atomic uint64_t bytes_read; /* by the journal and the file module */
 
 static char steps[64];          /* W written, S synced, R renamed, D directory synced, T cut */
 static size_t steps_n;
@@ -32,6 +35,18 @@ os_err __wrap_os_file_pwrite(os_file *f, const void *b, size_t n, uint64_t at, s
     return step_fails('W') ? OS_E_NOSPC : __real_os_file_pwrite(f, b, n, at, did);
 }
 
+os_err __real_os_file_pread(const os_file *f, void *b, size_t n, uint64_t at, size_t *did);
+os_err __wrap_os_file_pread(const os_file *f, void *b, size_t n, uint64_t at, size_t *did);
+os_err __wrap_os_file_pread(const os_file *f, void *b, size_t n, uint64_t at, size_t *did)
+{
+    if (at == during_at) {
+        void (*act)(void) = atomic_exchange(&during_read, NULL);
+        if (act) act();
+    }
+    os_err e = __real_os_file_pread(f, b, n, at, did);
+    if (e == OS_OK) atomic_fetch_add(&bytes_read, *did);
+    return e;
+}
 os_err __real_os_file_sync(os_file *f);
 os_err __wrap_os_file_sync(os_file *f);
 os_err __wrap_os_file_sync(os_file *f) { return step_fails('S') ? OS_E_IO : __real_os_file_sync(f); }
@@ -728,6 +743,541 @@ static void t_save(void)
     place_remove(&p);
 }
 
+/* The session that takes over an open save declares something that is not the
+ * saved file. The reader ignores it, and the first declaration still gives the
+ * text (A39). */
+static void t_staged_foreign(void)
+{
+    for (int wrong = 0; wrong < 5; wrong++) {
+        place p = place_new();
+        const char *f = in_place(&p, "text"), *g = in_place(&p, "else");
+        session s;
+        put_file(f, "save", 4);
+        put_file(g, "saved", 5);
+        restart(&s, &p);
+        uint64_t a = rig_owner(&s.r), k = submit_open(&s.r, a, f, 1);
+        submit_insert(&s.r, a, 4, "d");
+        saving v;
+        saving_begin(&s.r, &v, a, k, f, "saved", 5, 2);
+        saving_prepared(&s.r, &v);
+        REQUIRE(rename(v.temp, f) == 0);
+        journal_generation d = generation_of(f, v.info.new_key);
+        if (wrong == 4) d.flags = JOURNAL_GENERATION_VALUE_ONLY;
+        submit_generation(&s.r, &d);
+        submit_insert(&s.r, a, 5, "+");
+        session_drop(&s);
+        journal_cutoff_release(v.cutoff);
+        session_close(&s);
+        restart(&s, &p);
+        REQUIRE(says(&s, a, "saved+") && session_buffer(&s, a)->pending);
+        d = generation_of(f, v.info.new_key);
+        journal_generation other = generation_of(g, v.info.new_key);
+        if (wrong < 4) d.identity.ctime_ns++;
+        if (wrong == 1) d.identity.index_low = other.identity.index_low;
+        if (wrong == 2) d.identity.size = d.prefix_len = 4;
+        if (wrong == 3) d.location = other.location;
+        submit_generation(&s.r, &d);
+        saving_finished(&s.r, &v);
+        session_close(&s);
+        restart(&s, &p);
+        /* wrong 0: an honest one with other times is the one that counts, and
+         * the content of the whole file still vouches for the text. */
+        REQUIRE(s.result.status == JOURNAL_OK && says(&s, a, "saved+") && !session_buffer(&s, a)->pending);
+        REQUIRE(session_buffer(&s, a)->saved_id == 2);
+        REQUIRE(journal_range_allowed(s.r.j, v.info.new_key)); /* wrong 4: the newer one has no flag */
+        const journal_frame *decl = session_control(&s, 0, JOURNAL_REC_GENERATION);
+        journal_generation active;
+        REQUIRE(decl && journal_generation_decode(decl, &active) == JOURNAL_CODEC_OK);
+        REQUIRE((active.identity.ctime_ns == d.identity.ctime_ns) == (wrong == 0 || wrong == 4));
+        session_close(&s);
+        place_remove(&p);
+    }
+}
+
+/* ---- ctime alone moved (v2-5ps) ---- */
+
+/* Bytes over the prefix limit, so that only a save attests the whole. */
+static char *long_text(size_t n)
+{
+    char *t = malloc(n + 1);
+    REQUIRE(t != NULL);
+    for (size_t i = 0; i < n; i++) t[i] = (char)('a' + (i * 7 + (i >> 11)) % 26);
+    t[n] = 0;
+    return t;
+}
+
+/* What a buffer must hold: the file, then what was typed at its end. */
+static void require_text(session *s, uint64_t owner, const char *saved, const char *typed)
+{
+    size_t n = strlen(saved), k = strlen(typed);
+    char *want = malloc(n + k + 1);
+    REQUIRE(want != NULL);
+    memcpy(want, saved, n);
+    memcpy(want + n, typed, k + 1);
+    REQUIRE(text_is(s, owner, want, n + k));
+    free(want);
+}
+
+/* A place whose owner a saved text at f and typed ~ afterwards. */
+static uint64_t saved_and_typed(const place *p, const char *f, const char *text, uint64_t *key)
+{
+    session s;
+    restart(&s, p);
+    uint64_t a = rig_owner(&s.r);
+    size_t n = strlen(text);
+    /* Opened with all but the last byte, whose file the save then replaces: so
+     * the saved file is the only origin of the text. */
+    put_file(f, n ? text : "x", n ? n - 1 : 1);
+    uint64_t k = submit_open(&s.r, a, f, 1);
+    if (n) submit_insert(&s.r, a, n - 1, text + n - 1);
+    else submit_delete(&s.r, a, 0, 1);
+    *key = save_all(&s.r, a, k, f, text, n, 3);
+    submit_insert(&s.r, a, n, "~");
+    session_close(&s);
+    return a;
+}
+
+/* The mode changes after a finished save: the text comes back with what was
+ * typed since, over two restarts, and the file still counts as saved. */
+static void t_mode_saved(void)
+{
+    static const size_t sizes[] = {0, 5, JOURNAL_PREFIX_BYTES, JOURNAL_PREFIX_BYTES + 1, 2 * RECOVERY_WINDOW + 77};
+    for (size_t i = 0; i < sizeof sizes / sizeof *sizes; i++) {
+        place p = place_new();
+        const char *f = in_place(&p, "text");
+        char *text = long_text(sizes[i]);
+        uint64_t k, a = saved_and_typed(&p, f, text, &k);
+        session s;
+        uint64_t before = atomic_load(&bytes_read);
+        restart(&s, &p);
+        uint64_t plain = atomic_load(&bytes_read) - before;
+        REQUIRE(s.result.status == JOURNAL_OK);
+        session_close(&s);
+        change_mode(f);
+        before = atomic_load(&bytes_read);
+        restart(&s, &p);
+        uint64_t checked = atomic_load(&bytes_read) - before;
+        REQUIRE(checked - plain == sizes[i] - (sizes[i] < JOURNAL_PREFIX_BYTES ? sizes[i] : JOURNAL_PREFIX_BYTES));
+        REQUIRE(s.result.status == JOURNAL_OK && session_buffer(&s, a)->saved_id == 3);
+        require_text(&s, a, text, "~");
+        REQUIRE(journal_range_allowed(s.r.j, k)); /* and its ranges may be used */
+        submit_insert(&s.r, a, sizes[i] + 1, "!");
+        if (sizes[i]) submit_restore(&s.r, a, sizes[i] + 2, k, sizes[i] - 1, 1);
+        char typed[4] = {'~', '!', sizes[i] ? text[sizes[i] - 1] : 0, 0};
+        session_close(&s);
+        for (int again = 0; again < 2; again++) {
+            restart(&s, &p);
+            REQUIRE(s.result.status == JOURNAL_OK && session_buffer(&s, a)->saved_id == 3);
+            require_text(&s, a, text, typed);
+            session_close(&s);
+            change_mode(f); /* and once more */
+        }
+        free(text);
+        place_remove(&p);
+    }
+}
+
+/* The start itself declares nothing: the image stays as it was. */
+static void t_mode_no_record(void)
+{
+    place p = place_new();
+    const char *f = in_place(&p, "text");
+    char *text = long_text(10000);
+    uint64_t k, a = saved_and_typed(&p, f, text, &k);
+    change_mode(f);
+    size_t n;
+    uint8_t *bytes = get_file(p.path, &n);
+    session s;
+    restart(&s, &p);
+    require_text(&s, a, text, "~");
+    session_close(&s);
+    REQUIRE(file_is(p.path, bytes, n));
+    free(bytes);
+    free(text);
+    place_remove(&p);
+}
+
+/* Other bytes under the same inode, size and mtime, or the same bytes with
+ * another mtime: never the text. */
+static void t_mode_foreign(void)
+{
+    for (int kind = 0; kind < 4; kind++) {
+        place p = place_new();
+        const char *f = in_place(&p, "text");
+        char *text = long_text(3 * JOURNAL_PREFIX_BYTES);
+        uint64_t k, a = saved_and_typed(&p, f, text, &k);
+        size_t n = strlen(text), whole = 0;
+        switch (kind) {
+        case 0: put_inside(f, JOURNAL_PREFIX_BYTES + 9, "OR", 2); whole = n; break;
+        case 1: put_inside(f, n - 1, "#", 1); whole = n; break;
+        case 2: REQUIRE(utimensat(AT_FDCWD, f, NULL, 0) == 0); break;
+        default: put_foreign(f, text, n); break;
+        }
+        session s;
+        uint64_t before = atomic_load(&bytes_read);
+        struct stat named;
+        REQUIRE(stat(p.path, &named) == 0);
+        for (int again = 0; again < 2; again++) {
+            restart(&s, &p);
+            REQUIRE(s.result.status == JOURNAL_SOURCE);
+            /* A file that differs in more than ctime is not even read. */
+            REQUIRE(again || atomic_load(&bytes_read) - before == (uint64_t)named.st_size + whole);
+            REQUIRE(!session_buffer(&s, a)->tree && !session_buffer(&s, a)->saved_id);
+            REQUIRE(!journal_range_allowed(s.r.j, k));
+            REQUIRE(memmem(s.image, s.image_size, "~", 1) != NULL);
+            session_close(&s);
+        }
+        free(text);
+        place_remove(&p);
+    }
+}
+
+static void racing_mode(void) { change_mode(racing); }
+static void racing_bytes(void) { put_inside(racing, 3, "XY", 2); }
+static void racing_again(void) /* the same bytes under a new inode */
+{
+    size_t n;
+    uint8_t *bytes = get_file(racing, &n);
+    put_foreign(racing, bytes, n);
+    free(bytes);
+}
+static void racing_gone(void) { REQUIRE(unlink(racing) == 0); }
+
+static void (*const racing_acts[])(void) = {racing_mode, racing_bytes, racing_again, racing_gone};
+
+/* The same when a checkpoint holds the text, so nobody opens the file later:
+ * the text is there, but no file is known to hold what was saved. */
+static void t_mode_race_saved(void)
+{
+    for (size_t i = 0; i < 4; i++) {
+        place p = place_new();
+        const char *f = in_place(&p, "text");
+        char *text = long_text(RECOVERY_WINDOW + 77);
+        uint64_t k, a = saved_and_typed(&p, f, text, &k);
+        session s;
+        restart(&s, &p);
+        submit_checkpoint(&s, a, "short", 5, 4, 3, NULL);
+        session_close(&s);
+        change_mode(f);
+        restart(&s, &p);
+        REQUIRE(says(&s, a, "short") && session_buffer(&s, a)->saved_id == 3);
+        session_close(&s);
+        racing = f;
+        during_at = RECOVERY_WINDOW;
+        atomic_store(&during_read, racing_acts[i]);
+        restart(&s, &p);
+        REQUIRE(!atomic_load(&during_read) && s.result.status == JOURNAL_OK && says(&s, a, "short"));
+        REQUIRE(session_buffer(&s, a)->saved_id == 0 && !journal_range_allowed(s.r.j, k));
+        session_close(&s);
+        free(text);
+        place_remove(&p);
+    }
+}
+
+static char folder[256], elsewhere[256];
+static void racing_folder(void) { REQUIRE(rename(folder, elsewhere) == 0); }
+
+/* The folder above the file goes away during the read: the file held open has
+ * not moved in any way, and only its name tells. */
+static void t_mode_race_folder(void)
+{
+    place p = place_new();
+    REQUIRE(snprintf(folder, sizeof folder, "%s/sub", p.dir) < (int)sizeof folder);
+    REQUIRE(snprintf(elsewhere, sizeof elsewhere, "%s/away", p.dir) < (int)sizeof elsewhere);
+    REQUIRE(mkdir(folder, 0700) == 0);
+    const char *f = in_place(&p, "sub/text");
+    char *text = long_text(RECOVERY_WINDOW + 77);
+    uint64_t k, a = saved_and_typed(&p, f, text, &k);
+    session s;
+    restart(&s, &p);
+    submit_checkpoint(&s, a, "short", 5, 4, 3, NULL);
+    session_close(&s);
+    change_mode(f);
+    during_at = RECOVERY_WINDOW;
+    atomic_store(&during_read, racing_folder);
+    restart(&s, &p);
+    REQUIRE(!atomic_load(&during_read) && says(&s, a, "short") && session_buffer(&s, a)->saved_id == 0);
+    session_close(&s);
+    REQUIRE(rename(elsewhere, folder) == 0);
+    restart(&s, &p);
+    REQUIRE(says(&s, a, "short") && session_buffer(&s, a)->saved_id == 3);
+    session_close(&s);
+    REQUIRE(unlink(f) == 0 && rmdir(folder) == 0);
+    free(text);
+    place_remove(&p);
+}
+
+/* The file, or its name, changes while it is read. */
+static void t_mode_race(void)
+{
+    for (size_t i = 0; i < 4; i++) {
+        place p = place_new();
+        const char *f = in_place(&p, "text");
+        char *text = long_text(2 * RECOVERY_WINDOW + 77);
+        uint64_t k, a = saved_and_typed(&p, f, text, &k);
+        change_mode(f);
+        racing = f;
+        during_at = RECOVERY_WINDOW;
+        atomic_store(&during_read, racing_acts[i]);
+        session s;
+        restart(&s, &p);
+        REQUIRE(!atomic_load(&during_read) && s.result.status == JOURNAL_SOURCE && !session_buffer(&s, a)->tree);
+        REQUIRE(!journal_range_allowed(s.r.j, k));
+        session_close(&s);
+        if (i == 0) { /* quiet again, so the next start can */
+            restart(&s, &p);
+            require_text(&s, a, text, "~");
+            session_close(&s);
+            /* It moves once more, after the proof and before the file is opened. */
+            before_open = racing_mode;
+            restart(&s, &p);
+            REQUIRE(!before_open && !session_buffer(&s, a)->tree);
+            session_close(&s);
+        }
+        free(text);
+        place_remove(&p);
+    }
+}
+
+/* A worker held in the middle of a read, for as long as the UI looks around. */
+static _Atomic bool held, let_go;
+static void hold(void)
+{
+    atomic_store(&held, true);
+    while (!atomic_load(&let_go)) os_sleep_ns(20000);
+}
+
+static void hold_at(uint64_t at)
+{
+    atomic_store(&held, false);
+    atomic_store(&let_go, false);
+    during_at = at;
+    atomic_store(&during_read, hold);
+}
+
+static void begin_held(session *s, const place *p)
+{
+    *s = (session){.r = {.pool = pool, .fd = -1}, .reserve = reserve};
+    REQUIRE(journal_recover(&s->r.j, p->path, pool, reserve, &s->recovery) == JOURNAL_OK);
+    journal_checking now = {.size = 99};
+    REQUIRE(!journal_recovery_checking(s->recovery, &now) && now.size == 99 && !now.path);
+    while (!atomic_load(&held)) os_sleep_ns(20000);
+}
+
+/* The window can say which file is being read, and how far that is. */
+static void t_checking(void)
+{
+    place p = place_new();
+    const char *f = in_place(&p, "text");
+    session s;
+    size_t n = RECOVERY_NOTE_BYTES + 5;
+    restart(&s, &p);
+    uint64_t a = rig_owner(&s.r);
+    int fd = open(f, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    REQUIRE(fd >= 0 && ftruncate(fd, 1) == 0 && close(fd) == 0);
+    uint64_t k = submit_open(&s.r, a, f, 1);
+    /* The save's text is a sparse file: no bytes are written for it. */
+    uint8_t *zeros = calloc(1, n);
+    REQUIRE(zeros != NULL);
+    submit_restore(&s.r, a, 1, k, 0, 1);
+    saving v;
+    saving_begin(&s.r, &v, a, k, f, "", 0, 2);
+    fd = open(v.temp, O_RDWR | O_CLOEXEC);
+    REQUIRE(fd >= 0 && ftruncate(fd, (off_t)n) == 0 && close(fd) == 0);
+    v.size = n;
+    v.witness.size = n;
+    v.witness.content_crc32c = journal_crc32c(zeros, n);
+    saving_prepared(&s.r, &v);
+    REQUIRE(rename(v.temp, f) == 0);
+    saving_declared(&s.r, &v);
+    saving_finished(&s.r, &v);
+    journal_cutoff_release(v.cutoff);
+    session_close(&s);
+    change_mode(f);
+    hold_at(RECOVERY_NOTE_BYTES);
+    begin_held(&s, &p);
+    journal_checking now = {0};
+    for (int turn = 0; turn < 100 && now.done != RECOVERY_NOTE_BYTES; turn++) {
+        session_turn(&s);
+        REQUIRE(journal_request_result(s.recovery).status == JOURNAL_WAIT);
+        (void)journal_recovery_checking(s.recovery, &now);
+    }
+    REQUIRE(now.path_len == strlen(f) && !memcmp(now.path, f, now.path_len));
+    REQUIRE(now.done == RECOVERY_NOTE_BYTES && now.size == n);
+    atomic_store(&let_go, true);
+    REQUIRE(session_wait(&s, s.recovery).status == JOURNAL_OK);
+    REQUIRE(!journal_recovery_checking(s.recovery, &now)); /* over */
+    journal_recovery_item item;
+    REQUIRE(journal_recovery_next(s.recovery, &item) && item.kind == JOURNAL_BUFFER && item.value.buffer.tree);
+    REQUIRE(tree_is(item.value.buffer.tree, zeros, n));
+    piece_close(item.value.buffer.tree);
+    session_close(&s);
+    free(zeros);
+    place_remove(&p);
+}
+
+/* The window closes during the read. The image stays byte for byte what it
+ * was, torn tail included, and the next start has the text. */
+static void t_checking_closed(void)
+{
+    for (int torn = 0; torn < 2; torn++) {
+        place p = place_new();
+        const char *f = in_place(&p, "text");
+        char *text = long_text(3 * RECOVERY_WINDOW + 77);
+        uint64_t k, a = saved_and_typed(&p, f, text, &k);
+        session s;
+        size_t n;
+        uint8_t *bytes = get_file(p.path, &n);
+        if (torn) {
+            size_t whole = n;
+            restart(&s, &p);
+            submit_insert(&s.r, a, 0, "lost");
+            session_close(&s);
+            free(bytes);
+            bytes = get_file(p.path, &n);
+            n -= 5;
+            REQUIRE(n > whole);
+            put_file(p.path, bytes, n);
+        }
+        change_mode(f);
+        hold_at(RECOVERY_WINDOW);
+        begin_held(&s, &p);
+        uint64_t before = atomic_load(&bytes_read);
+        steps_n = 0;
+        journal_request_release(s.recovery);
+        s.recovery = NULL;
+        for (int turn = 0; turn < 20; turn++) { /* the worker is still in its read */
+            REQUIRE(journal_close(s.r.j) == JOURNAL_WAIT && !journal_runnable(s.r.j));
+            session_turn(&s);
+        }
+        atomic_store(&let_go, true);
+        /* As L5 does it: asleep until the pool wakes it. */
+        while (journal_close(s.r.j) != JOURNAL_OK) {
+            session_turn(&s);
+            os_sleep_ns(20000);
+        }
+        REQUIRE(atomic_load(&bytes_read) - before <= RECOVERY_WINDOW); /* the read under way, no more */
+        REQUIRE(steps_n == 0 && file_is(p.path, bytes, n));
+        restart(&s, &p);
+        REQUIRE(s.result.status == JOURNAL_OK);
+        require_text(&s, a, text, "~");
+        session_close(&s);
+        free(bytes);
+        free(text);
+        place_remove(&p);
+    }
+}
+
+/* The request goes after any number of turns, at every step of a start on an
+ * image with a torn tail, an open save, a copied range and a command group.
+ * Either no step touched the image, or the repair ran to its end. */
+static void t_abandoned(void)
+{
+    place p = place_new();
+    const char *f = in_place(&p, "text"), *g = in_place(&p, "save");
+    session s;
+    put_file(f, "file", 4);
+    put_file(g, "old", 3);
+    restart(&s, &p);
+    uint64_t a = rig_owner(&s.r), b = rig_owner(&s.r), c = rig_owner(&s.r);
+    uint64_t k = submit_open(&s.r, a, f, 1);
+    submit_insert(&s.r, b, 0, "b");
+    journal_command *group = NULL;
+    REQUIRE(group_begin(&s.r, b, 2, &group) == JOURNAL_OK);
+    REQUIRE(member_insert(group, 0, '1') == JOURNAL_OK && member_insert(group, 1, '2') == JOURNAL_OK);
+    journal_request_release(journal_command_final(group));
+    submit_restore(&s.r, b, 3, k, 0, 4);
+    uint64_t old = submit_open(&s.r, c, g, 2);
+    saving v;
+    saving_begin(&s.r, &v, c, old, g, "old", 3, 2);
+    saving_prepared(&s.r, &v);
+    size_t whole = (size_t)image_end(&s), n;
+    submit_insert(&s.r, a, 0, "lost");
+    session_drop(&s);
+    journal_cutoff_release(v.cutoff);
+    session_close(&s);
+    uint8_t *bytes = get_file(p.path, &n);
+    n -= 3;
+    unsigned kept = 0, repaired = 0;
+    for (int turns = 0; !repaired || turns < 60; turns++) {
+        REQUIRE(turns < 10000);
+        put_file(p.path, bytes, n);
+        s = (session){.r = {.pool = pool, .fd = -1}, .reserve = reserve};
+        REQUIRE(journal_recover(&s.r.j, p.path, pool, reserve, &s.recovery) == JOURNAL_OK);
+        for (int i = 0; i < turns && journal_request_result(s.recovery).status == JOURNAL_WAIT; i++) {
+            session_turn(&s);
+            if (i % 2) os_sleep_ns(100000);
+        }
+        session_close(&s);
+        bool same = file_is(p.path, bytes, n);
+        REQUIRE(same || file_is(p.path, bytes, whole)); /* never an image in between */
+        if (same) kept++;
+        else repaired++;
+    }
+    REQUIRE(kept > 0);
+    restart(&s, &p);
+    REQUIRE(says(&s, a, "file") && says(&s, b, "12bfile") && says(&s, c, "old") && session_buffer(&s, c)->pending);
+    session_close(&s);
+    free(bytes);
+    place_remove(&p);
+}
+
+/* No save attests a long file that was only opened. The draft stays: opening
+ * the file again is another buffer, and later starts still have the first. */
+static void t_mode_opened(void)
+{
+    place p = place_new();
+    const char *f = in_place(&p, "long"), *g = in_place(&p, "short");
+    char *text = long_text(JOURNAL_PREFIX_BYTES + 1);
+    put_file(f, text, strlen(text));
+    put_file(g, "short", 5);
+    session s;
+    restart(&s, &p);
+    uint64_t a = rig_owner(&s.r), b = rig_owner(&s.r);
+    submit_open(&s.r, a, f, 1);
+    submit_insert(&s.r, a, 0, "my draft");
+    submit_open(&s.r, b, g, 2);
+    submit_insert(&s.r, b, 5, "~");
+    session_close(&s);
+    change_mode(f);
+    change_mode(g);
+    struct stat named;
+    REQUIRE(stat(p.path, &named) == 0);
+    uint64_t before = atomic_load(&bytes_read);
+    restart(&s, &p);
+    /* Nothing attests the long one, so it is not read at all. */
+    REQUIRE(atomic_load(&bytes_read) - before < (uint64_t)named.st_size + strlen(text));
+    REQUIRE(s.result.status == JOURNAL_SOURCE && says(&s, b, "short~") && session_buffer(&s, b)->saved_id == 2);
+    found_buffer *lost = session_buffer(&s, a);
+    REQUIRE(lost && !lost->tree && lost->explained && lost->current_id != 1);
+    /* Why: the declaration on offer differs from the file in ctime alone. */
+    journal_base base;
+    journal_generation was = {0}, now = generation_of(f, 0);
+    REQUIRE(journal_base_decode(session_control(&s, a, JOURNAL_REC_BASE), &base) == JOURNAL_CODEC_OK);
+    for (size_t i = 0; i < s.controls && was.key != base.generation_key; i++)
+        if (s.control[i].type == JOURNAL_REC_GENERATION)
+            REQUIRE(journal_generation_decode(&s.control[i], &was) == JOURNAL_CODEC_OK);
+    REQUIRE(was.key == base.generation_key && was.identity.index_low == now.identity.index_low &&
+            was.identity.size == now.identity.size && was.identity.mtime_ns == now.identity.mtime_ns &&
+            was.identity.ctime_ns != now.identity.ctime_ns);
+    uint64_t c = rig_owner(&s.r);
+    REQUIRE(submit_open(&s.r, c, f, 3) != base.generation_key);
+    submit_insert(&s.r, c, 0, "second ");
+    submit_tabs(&s.r, (const uint64_t[]){c, b, a}, 3); /* the draft is kept in the list */
+    save_all(&s.r, c, 0, f, "second", 6, 4);
+    session_close(&s);
+    for (int again = 0; again < 2; again++) {
+        restart(&s, &p);
+        lost = session_buffer(&s, a);
+        REQUIRE(s.result.status == JOURNAL_SOURCE && lost && !lost->tree && lost->explained);
+        REQUIRE(memmem(s.image, s.image_size, "my draft", 8) != NULL);
+        REQUIRE(says(&s, c, "second"));
+        session_close(&s);
+    }
+    free(text);
+    place_remove(&p);
+}
+
 /* A clean buffer after a save comes back clean. */
 static void t_saved_clean(void)
 {
@@ -1298,6 +1848,8 @@ int main(void)
         {"untouched", t_untouched}, {"source_race", t_source_race}, {"displaced_member", t_displaced_member}, {"copied_range", t_copied_range}, {"mapped", t_mapped},
         {"save", t_save}, {"saved_clean", t_saved_clean}, {"save_conflict", t_save_conflict},
         {"nearly_full", t_nearly_full}, {"two_saves", t_two_saves}, {"saved_forgotten", t_saved_forgotten}, {"tabs", t_tabs}, {"release_early", t_release_early},
+        {"staged_foreign", t_staged_foreign}, {"mode_saved", t_mode_saved}, {"mode_no_record", t_mode_no_record}, {"mode_foreign", t_mode_foreign}, {"mode_race", t_mode_race}, {"mode_race_saved", t_mode_race_saved}, {"mode_race_folder", t_mode_race_folder}, {"mode_opened", t_mode_opened},
+        {"checking", t_checking}, {"checking_closed", t_checking_closed}, {"abandoned", t_abandoned},
         {"damage", t_damage}, {"torn", t_torn}, {"reported_later", t_reported_later}, {"order", t_order}, {"faults", t_faults},
     };
     const char *only = getenv("ONLY");

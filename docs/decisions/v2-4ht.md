@@ -63,17 +63,7 @@ has no observable effect and so no test: a bookmark in evicted history, whose po
 
 ## For EDIT-INTEGRATION
 
-- Process kills at every record and marker of undo, redo, replacement and paste, before and after the reply, with peers'
-  keys between; `torn_undo_group` with 262,144 B against 1 B; the image judged by the landed reader and by recovery.
-- A mapped file truncated or rewritten at the same size during preparation, between members and before the closing check.
-  Here only the validator's answer changes.
-- A torn final after the backing has been revoked, reconciled on a real file, and a loss after RAM commit (`FINAL_PENDING`
-  with a lost writeback), which needs rotation (2b-3).
-- A command that is open when a fresh image replaces the lost one: edit has aborted it, recovery must not need it.
-- The save and discarded-redo branch fixture with savectl, including a rejected FINISHED; saves that embargo while an undo of
-  the same file runs in another tab, through the session.
-- Fair service of a one-byte key in B during a large paste or undo in A, counted in records and turns.
-- The host's budgets for `edit_maintain`, and the snapshot that a slow reader keeps.
+Done in v2-0fv.31 (`docs/decisions/v2-0fv.31.md`), which also lists what still waits for rotation and savectl.
 
 ## Figure
 

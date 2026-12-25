@@ -237,7 +237,8 @@ typedef struct journal_wire_identity {
  * same or a later image, only with identical key, identity, prefix_len,
  * prefix_crc32c and location; flags may gain VALUE_ONLY and never lose
  * it. The one exception is a staged declaration (section 7): a newer one
- * replaces it. A conflicting declaration is rejected by recovery when it builds
+ * that differs in mtime and ctime alone replaces it and brings its own
+ * flags. A conflicting declaration is rejected by recovery when it builds
  * the declaration table (cross-record state; the pure codec validates
  * each declaration on its own). Each checkpoint image redeclares every
  * reachable generation before the records that use it (Q1). A reference
@@ -367,6 +368,12 @@ typedef enum journal_presence {
  *   32  u32  flags: JOURNAL_SAVE_CANCEL_HAS_SAVED, other bits 0
  * Total 68 B (P: 32 + 36). Cancellation never marks the buffer saved
  * (Q9). Select only a verified prior saved association.
+ * Exception (A38 c): the user chose to discard, this save's rename is
+ * known not to have happened, and the conflict checkpoint was refused
+ * with SOURCE. CANCELLED then has checkpoint 0, outcome CONFLICT and no
+ * HAS_SAVED. Zero here claims nothing: it neither says that the prior
+ * representation serves nor protects any text. Older origins remain
+ * candidates only if they verify.
  */
 typedef enum journal_save_phase {
     JOURNAL_SAVE_PREPARED = 1,
@@ -486,10 +493,13 @@ typedef enum journal_tabs_membership {
  * key, s, content id and path and the preceding declaration must agree
  * with the path and witness inode and size. Complete FINISHED activates
  * the declaration and the saver's origin, binding and saved id at s in
- * one plan operation. The newest declaration before FINISHED counts: a
- * process that takes over an open PREPARED declares the file as it then
- * finds it, since a changed mode or link count has moved its ctime and the
- * older declaration would never prove again. No operand can have used it.
+ * one plan operation. The newest declaration of that file before FINISHED
+ * counts: a process that takes over an open PREPARED declares the file as it
+ * then finds it, since a changed mode or link count has moved its ctime and
+ * the older declaration would name times that are gone. No operand can have
+ * used it. PREPARED fixes inode, size, content and path, so an honest second
+ * declaration differs in mtime and ctime alone; the reader ignores any other
+ * and the first one stands (A39).
  * A saved association is adopted only together with a
  * verified binding, live and in recovery (advisor, at signature): a
  * complete FINISHED whose installed file is not at the path when it is
@@ -520,7 +530,8 @@ typedef enum journal_tabs_membership {
  * reconciliation. Its nonzero checkpoint sequence must name an earlier
  * complete checkpoint COMMIT of that buffer that secures the preserved
  * state (with its complete suffix and applicable binding). Zero selects
- * a still-usable prior representation. Preserve only a verified prior
+ * a still-usable prior representation, except after a discard (A38 c),
+ * where it claims nothing and older origins must verify. Preserve only a verified prior
  * saved association. Cancellation never installs the requested saved id.
  * A complete terminal is effective for process recovery. A live success
  * or irreversible dependent step needs verification and the matching
@@ -1027,7 +1038,40 @@ typedef struct journal_position {
  * uses a file-created piece_backing whose context owns the file_source for
  * that mapping. Private and unresolved text require no mapped source.
  * Retain EVIDENCE for each unresolved origin.
+ *
+ * If a file differs from its GENERATION in ctime alone, recovery reads it
+ * whole on a worker and compares it with the CRC of the whole content that
+ * the image holds (v2-5ps). It holds one if a FINISHED save in this image
+ * wrote the file, or if the file is no longer than the GENERATION's prefix.
+ * On a match the file counts as the recorded one, at the times it has now.
+ * Nothing is recorded, so each start checks again until the next save.
+ * Otherwise, and if the file or its name changes during the read, its text
+ * is unresolved with evidence SOURCE. The records of an unresolved buffer
+ * stay in the image: opening its file again is another owner and another
+ * key, and the draft is delivered at every later start as long as TABS
+ * names its owner. The user learns why from the GENERATION control of its
+ * BASE or FINISHED: the identity of the file now differs in ctime alone,
+ * so its mode changed or it was rewritten, and nothing here can tell which.
+ *
+ * recovery_checking says what to show while the request is at WAIT:
+ *   true   out is the file being read, in bytes done of size. The path is
+ *          not terminated, and borrows the request through its release.
+ *   false  nothing to name; out is untouched.
+ * It answers from the last message received and may lag one behind.
+ *
+ * Releasing the request at WAIT abandons the start, for example because the
+ * user closes the window during the check. The read stops at its next
+ * window, no later step touches the image, and the journal is as it was. A
+ * repair of the image that has already begun, the last step of a start, is
+ * brought to its end instead. Use the writer for nothing more: go on with
+ * receive and service until close returns OK. The pool's wake reports the
+ * end of the cancelled job.
  */
+typedef struct journal_checking {
+    const uint8_t *path;
+    size_t path_len;
+    uint64_t done, size;
+} journal_checking;
 typedef enum journal_recovery_kind {
     JOURNAL_BUFFER, JOURNAL_CONTROL, JOURNAL_EVIDENCE
 } journal_recovery_kind;
@@ -1046,6 +1090,7 @@ typedef struct journal_recovery_item {
 } journal_recovery_item;
 journal_err journal_recover(journal **out, const char *path, work_pool *pool,
                             piece_reserve *reserve, journal_request **recovery);
+bool journal_recovery_checking(const journal_request *recovery, journal_checking *out);
 bool journal_recovery_next(journal_request *recovery, journal_recovery_item *out);
 /* Close returns WAIT and preserves the writer while any request lives,
  * including a completed request held by its caller or an internally
@@ -1290,6 +1335,7 @@ journal_err journal_sync(journal *j, journal_cutoff *payer,
  * native_error retains the OS diagnostic. The result call
  * copies this observation without driving I/O. Release drops the
  * caller's reference. Physical delivery owns a reference until retirement.
+ * Released at WAIT, a recovery is abandoned (journal_recover).
  */
 typedef enum journal_publication {
     JOURNAL_ABSENT_EFFECT, JOURNAL_POSSIBLE, JOURNAL_VISIBLE, JOURNAL_DURABLE

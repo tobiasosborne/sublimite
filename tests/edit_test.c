@@ -363,13 +363,13 @@ static void t_stream(void)
     uint8_t *bytes = malloc(len);
     ECHECK(bytes);
     for (size_t i = 0; i < len; i++) bytes[i] = (uint8_t)i;
-    for (uint64_t key_id = 0; key_id <= 1; key_id++) {
+    for (uint64_t key_id = 0; key_id <= 7; key_id += 7) {
         edit_fixture f;
         map_owner m;
         size_t overhead = slices * (JOURNAL_HEADER_BYTES + sizeof(uint64_t)) +
                           2 * JOURNAL_MARKER_BYTES + JOURNAL_DELETE_BYTES;
         open_mapped(&f, &m, bytes, len, key_id, ej_create(len + overhead, slices + 3));
-        ej_original(f.j, 1, bytes, len);
+        ej_original(f.j, 7, bytes, len);
         if (key_id) ECHECK(ej_embargo(f.j) == JOURNAL_OK);
         delete_at(f.edit, 0, len);
         edit_boundary prior = boundary(f.edit, EDIT_IDLE);
@@ -836,9 +836,10 @@ static void t_lost(void)
         quiescent(f.j);
         ECHECK(edit_select(f.edit, (edit_selection_state){.active = {1, 1}}) == EDIT_OK);
         ECHECK(edit_replace(f.edit, EDIT_TYPE, (edit_splice){0, 0, key, 1}, 0) == EDIT_SUSPENDED);
-        ej_health(f.j, JOURNAL_HEALTHY); /* a fresh image */
-        if (undo) replay(f.edit, UNDO_REPLAY_UNDO);
-        else retry_compound(&f);
+        if (ej_fresh_image(f.j)) {
+            if (undo) replay(f.edit, UNDO_REPLAY_UNDO);
+            else retry_compound(&f);
+        }
         ef_close(&f);
     }
 }
@@ -852,7 +853,12 @@ static void note(char c)
     if (abort_window && aborted < sizeof abort_trace - 1) abort_trace[aborted++] = c;
 }
 void __real_journal_command_abort(journal_command *c);
-void __wrap_journal_command_abort(journal_command *c) { note('J'); __real_journal_command_abort(c); }
+void __wrap_journal_command_abort(journal_command *c)
+{
+    note('J');
+    ej_aborting(c);
+    __real_journal_command_abort(c);
+}
 void __real_piece_snapshot_release(piece_snapshot *s);
 void __wrap_piece_snapshot_release(piece_snapshot *s)
 {

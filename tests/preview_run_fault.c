@@ -4,6 +4,7 @@
  * while that of PREVIEW_RUN_HOLD_SAVE does, a save waits before its fsync;
  * while that of PREVIEW_RUN_FAIL_SAVE does, that fsync fails;
  * while that of PREVIEW_RUN_FULL_DISK does, no journal takes a byte;
+ * while that of PREVIEW_RUN_HOLD_PRESENT does, no frame counts as presented;
  * while that of PREVIEW_RUN_HOLD_LOOP does, app_step stops before it reads its events. */
 #include <dlfcn.h>
 #include <errno.h>
@@ -13,6 +14,7 @@
 #include <sys/epoll.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+#include <xcb/xcb.h>
 
 /* The flag is up and fd is a journal. */
 static int journal_and(const char *flag, int fd)
@@ -75,4 +77,35 @@ int epoll_wait(int fd, struct epoll_event *events, int most, int timeout)
     /* Only app_step asks without waiting. */
     while (flag && !timeout && syscall(SYS_gettid) == getpid() && access(flag, F_OK) == 0) (void)usleep(1000);
     return (int)syscall(SYS_epoll_pwait, fd, events, most, timeout, NULL, 8);
+}
+
+/* The raster thread alone waits for its frames; it has a connection of its own. */
+static xcb_connection_t *presents;
+
+xcb_void_cookie_t xcb_present_pixmap(xcb_connection_t *c, xcb_window_t window, xcb_pixmap_t pixmap, uint32_t serial,
+    uint32_t valid, uint32_t update, int16_t x, int16_t y, uint32_t crtc, uint32_t wait, uint32_t idle, uint32_t options,
+    uint64_t msc, uint64_t divisor, uint64_t remainder, uint32_t n, const void *notifies)
+{
+    static xcb_void_cookie_t (*real)(xcb_connection_t *, xcb_window_t, xcb_pixmap_t, uint32_t, uint32_t, uint32_t,
+        int16_t, int16_t, uint32_t, uint32_t, uint32_t, uint32_t, uint64_t, uint64_t, uint64_t, uint32_t, const void *);
+    if (!real) {
+        void *f = dlsym(RTLD_NEXT, "xcb_present_pixmap");
+        memcpy(&real, &f, sizeof real);
+    }
+    __atomic_store_n(&presents, c, __ATOMIC_RELEASE);
+    return real(c, window, pixmap, serial, valid, update, x, y, crtc, wait, idle, options, msc, divisor, remainder, n,
+                notifies);
+}
+
+/* Its first poll of a frame waits, as for a slow server. */
+xcb_generic_event_t *xcb_poll_for_event(xcb_connection_t *c)
+{
+    static xcb_generic_event_t *(*real)(xcb_connection_t *);
+    if (!real) {
+        void *f = dlsym(RTLD_NEXT, "xcb_poll_for_event");
+        memcpy(&real, &f, sizeof real);
+    }
+    const char *flag = getenv("PREVIEW_RUN_HOLD_PRESENT");
+    while (flag && c == __atomic_load_n(&presents, __ATOMIC_ACQUIRE) && access(flag, F_OK) == 0) (void)usleep(1000);
+    return real(c);
 }

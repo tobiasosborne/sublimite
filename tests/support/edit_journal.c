@@ -125,6 +125,20 @@ void ej_refuse_member(journal *j, journal_err err) { j->member_error = err; }
 void ej_short(journal *j, journal_record_type type) { j->short_type = type; }
 void ej_health(journal *j, journal_condition state) { j->condition = state; }
 edit_journal_info ej_info(const journal *j) { return j->used; }
+void ej_aborting(journal_command *c) { (void)c; } /* its own abort counts */
+
+bool ej_fresh_image(journal *j)
+{
+    j->condition = JOURNAL_HEALTHY;
+    return true;
+}
+
+const uint8_t *ej_original_of(const journal *j, uint64_t key, size_t *len)
+{
+    ASSERT(key == j->generation);
+    *len = j->original_len;
+    return j->original;
+}
 
 edit_journal_record ej_record(const journal *j, size_t index)
 {
@@ -342,59 +356,4 @@ void journal_request_release(journal_request *request)
     c->j->used.requests--;
     request->owned = false;
     if (c->j->held != c) c->phase = EJ_FREE;
-}
-
-static void apply_frame(const journal *j, const ej_frame *f, uint8_t *text,
-                        size_t *len, size_t cap)
-{
-    const uint8_t *p = j->image + f->at + JOURNAL_HEADER_BYTES;
-    size_t off = (size_t)read_le(p);
-    ASSERT(off <= *len);
-    if (f->type == JOURNAL_REC_DELETE || f->type == JOURNAL_REC_COMMAND_DELETE) {
-        ASSERT(f->len == 2 * sizeof(uint64_t));
-        size_t n = (size_t)read_le(p + 8);
-        ASSERT(n && n <= *len - off);
-        memmove(text + off, text + off + n, *len - off - n);
-        *len -= n;
-        return;
-    }
-    const uint8_t *src = p + 8;
-    ASSERT(f->len > sizeof(uint64_t));
-    size_t n = f->len - sizeof(uint64_t);
-    if (f->type == JOURNAL_REC_RESTORE_BASE_RANGE || f->type == JOURNAL_REC_COMMAND_RESTORE_BASE_RANGE) {
-        ASSERT(f->len == 4 * sizeof(uint64_t) && read_le(p + 8) == j->generation);
-        size_t key_off = (size_t)read_le(p + 16);
-        n = (size_t)read_le(p + 24);
-        ASSERT(key_off <= j->original_len && n <= j->original_len - key_off);
-        src = j->original + key_off;
-    }
-    ASSERT(n && n <= cap - *len);
-    memmove(text + off + n, text + off, *len - off);
-    memcpy(text + off, src, n);
-    *len += n;
-}
-
-size_t ej_read(const journal *j, uint64_t owner, const uint8_t *base, size_t len,
-               uint8_t *out, size_t cap)
-{
-    ASSERT(len <= cap);
-    if (len) memcpy(out, base, len);
-    size_t group = SIZE_MAX;
-    for (size_t i = 0; i < j->used.frames; i++) {
-        const ej_frame *f = &j->frames[i];
-        if (f->owner != owner) continue;
-        if (f->type == JOURNAL_REC_COMMAND_BEGIN) {
-            group = i + 1;
-        } else if (f->type == JOURNAL_REC_COMMAND_COMMIT) {
-            ASSERT(group != SIZE_MAX);
-            for (size_t k = group; k < i; k++) {
-                if (j->frames[k].owner == owner) apply_frame(j, &j->frames[k], out, &len, cap);
-            }
-            group = SIZE_MAX;
-        } else if (f->type == JOURNAL_REC_INSERT || f->type == JOURNAL_REC_DELETE ||
-                   f->type == JOURNAL_REC_RESTORE_BASE_RANGE) {
-            apply_frame(j, f, out, &len, cap);
-        }
-    }
-    return len;
 }

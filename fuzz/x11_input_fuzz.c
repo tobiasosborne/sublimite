@@ -30,6 +30,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     x11_input in;
     ASSERT(x11_input_init(&in, xkb_keymap_ref(map), xkb_compose_table_ref(table)) == 0);
     uint64_t now = 0;
+    bool up[256] = {false}; /* released, and neither pressed nor listed as down since */
     for (size_t i = 0; size - i >= 4; i += 4) {
         plat_event e;
         uint8_t op = data[i];
@@ -38,7 +39,11 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         xcb_key_press_event_t key = {.detail = data[i + 1], .state = state, .time = (uint32_t)(now / 1000000)};
         switch (op % 8) {
         case 0: case 1:
-            if (x11_input_key(&in, &key, op % 2 == 0, now, &e)) check_key(&e);
+            if (x11_input_key(&in, &key, op % 2 == 0, now, &e)) {
+                check_key(&e);
+                ASSERT(!e.u.key.stale || (e.u.key.action == PLAT_PRESS && !up[key.detail]));
+            }
+            up[key.detail] = op % 2 != 0;
             break;
         case 2:
             if (x11_repeat_poll(&in, now, &e)) {
@@ -48,6 +53,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
             break;
         case 3:
             x11_input_focus_reset(&in);
+            x11_input_arrived(&in);
+            memset(up, 0, sizeof up);
             ASSERT(!in.held_buttons && !x11_repeat_deadline(&in));
             break;
         case 4:
@@ -66,6 +73,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         case 7: {
             uint8_t keys[31];
             for (size_t k = 0; k < sizeof keys; k++) keys[k] = data[i + 1 + k % 3];
+            x11_input_listed(&in, keys);
+            for (size_t k = 0; k < sizeof keys * 8; k++) up[k + 8] = up[k + 8] && !((keys[k / 8] >> (k % 8)) & 1);
             x11_input_ungrab(&in, keys);
             /* The fate of every key that is still down is settled. */
             for (size_t k = 0; k < sizeof keys; k++) ASSERT((in.down[k + 1] | in.swallowed[k + 1]) == keys[k]);
