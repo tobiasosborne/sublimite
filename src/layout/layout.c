@@ -83,7 +83,7 @@ typedef struct row_table {
     bool trailing;
 } row_table;
 
-typedef enum { PH_IDLE, PH_MOTION, PH_BAND, PH_PLACE, PH_RANK, PH_EMIT,
+typedef enum { PH_IDLE, PH_MOTION, PH_BAND, PH_PLACE, PH_REVEAL, PH_RANK, PH_EMIT,
                PH_VALIDATE, PH_CANDIDATE } layout_phase;
 typedef enum { BAND_TARGET, BAND_BEFORE, BAND_AFTER, BAND_DONE } band_phase;
 typedef enum { PORT_IDLE, PORT_LOCATE, PORT_BOUNDARY, PORT_PROJECT } port_phase;
@@ -134,10 +134,10 @@ struct layout {
     bool band_follow, exact, share_prefix, relabel_only;
     uint64_t band_point, rank;
 
-    uint32_t cell, unit;
-    uint64_t style_end;
+    uint32_t cell, unit, part, part_end, cursor_cell;
+    uint64_t style_end, paint_origin;
     render_cell style, ink;
-    uint32_t cluster_x, cluster_limit;
+    bool row_started, ink_ready;
 };
 
 static uint64_t minimum(uint64_t a, uint64_t b) { return a < b ? a : b; }
@@ -1177,7 +1177,8 @@ static uint32_t writable_slot(const layout *l, uint32_t i)
 {
     const picture *p = &l->pictures[l->active];
     if (i < p->real)
-        return (p->directory[i].slot + l->limits.rows) % (2 * l->limits.rows);
+        return p->directory[i].slot < l->limits.rows
+            ? p->directory[i].slot + l->limits.rows : p->directory[i].slot - l->limits.rows;
     return (1 - l->active) * l->limits.rows + i;
 }
 
@@ -1200,6 +1201,218 @@ static void seal_picture(layout *l)
     l->phase = PH_CANDIDATE;
 }
 
+static render_cell blank_cell(void)
+{
+    return (render_cell){.atlas_slot = RENDER_NO_SLOT};
+}
+
+static void template_ink(render_cell *cell, const render_cell *sheet, uint8_t ascii)
+{
+    if (sheet) {
+        cell->glyph_index = sheet[ascii - 0x20].glyph_index;
+        cell->atlas_slot = sheet[ascii - 0x20].atlas_slot;
+    }
+}
+
+static void store_cell(layout *l, uint32_t slot, uint32_t x, render_cell cell, layout_hit hit)
+{
+    size_t off = (size_t)slot * l->limits.cols + x;
+    l->cells[off] = cell;
+    l->hits[off] = hit;
+}
+
+static render_cell gutter_cell(const layout *l, viewport_row_cert r, uint32_t x)
+{
+    render_cell cell = blank_cell();
+    if (r.has_exact_line && !r.approximate && !r.continuation &&
+        l->gutter >= 4 && x >= 2 && x < l->gutter - 2) {
+        uint64_t n = r.exact_line + 1;
+        for (uint32_t j = l->gutter - 3; j > x && n; --j)
+            n /= 10;
+        if (n)
+            template_ink(&cell, l->input.paint.ascii, (uint8_t)('0' + n % 10));
+    }
+    return cell;
+}
+
+static void clear_cell(layout *l, uint32_t slot, viewport_row_cert r, uint32_t x)
+{
+    render_cell cell = blank_cell();
+    layout_hit hit;
+    if (x < l->gutter) {
+        cell = gutter_cell(l, r, x);
+        hit = (layout_hit){.lo = r.approximate || r.continuation ? UINT64_MAX : r.line_start,
+                           .kind = LAYOUT_GUTTER};
+    } else if (x >= l->gutter + l->columns) {
+        hit = (layout_hit){.lo = UINT64_MAX, .kind = LAYOUT_GUTTER};
+    } else if (x - l->gutter < r.indent) {
+        hit = (layout_hit){.lo = r.byte, .kind = LAYOUT_INDENT};
+    } else {
+        hit = (layout_hit){.lo = r.end, .kind = LAYOUT_EOL};
+    }
+    if (x == l->cursor_cell)
+        cell.attrs |= RENDER_ATTR_CURSOR;
+    store_cell(l, slot, x, cell, hit);
+}
+
+static uint32_t first_visible(const display_line *d, uint32_t from, uint64_t origin)
+{
+    uint32_t hi = d->count;
+    while (from < hi) {
+        uint32_t mid = from + (hi - from) / 2;
+        if (d->units[mid + 1].col <= origin)
+            from = mid + 1;
+        else
+            hi = mid;
+    }
+    return from;
+}
+
+static void start_paint(layout *l, const display_line *d, viewport_row_cert r)
+{
+    l->cell = 0;
+    l->ink_ready = false;
+    l->paint_origin = l->wrap ? r.col : l->answer.top.hscroll_cols;
+    l->unit = first_visible(d, at_byte(d, r.byte), l->paint_origin);
+    l->cursor_cell = UINT32_MAX;
+    uint64_t caret = l->answer.selection.caret;
+    if (owns(r, caret, l->answer.top.visual_end) &&
+        !(caret == r.byte && l->answer.top.visual_end && l->top + l->fill > l->first &&
+          l->band[l->top + l->fill - 1].cert.end == caret)) {
+        uint64_t t = minimum(r.end, caret);
+        if (t <= d->byte + d->units[d->count].byte) {
+            uint64_t col = d->units[at_byte(d, t)].col;
+            uint32_t width = l->wrap ? l->wrap : l->columns;
+            if (col >= l->paint_origin) {
+                uint64_t x = col - l->paint_origin + r.indent;
+                if (l->wrap || x < width)
+                    l->cursor_cell = l->gutter + (uint32_t)minimum(x, width - 1);
+            }
+        }
+    }
+    l->row_started = true;
+}
+
+static void cluster_ink(layout *l, const uint8_t *bytes, size_t n, uint64_t byte,
+                        uint64_t limit, uint32_t width, bool clipped)
+{
+    layout_paint p = l->input.paint;
+    if (byte >= l->style_end) {
+        l->style = blank_cell();
+        l->style_end = limit;
+        if (p.style_run) {
+            uint64_t next = p.style_run(p.ctx, byte, limit, &l->style);
+            l->style_end = next > byte && next <= limit ? next : byte + 1;
+        }
+    }
+    l->ink = blank_cell();
+    l->ink.fg = l->style.fg & RENDER_RGB_MASK;
+    l->ink.bg = l->style.bg & RENDER_RGB_MASK;
+    l->ink.attrs = (uint16_t)(l->style.attrs & (RENDER_ATTR_BOLD | RENDER_ATTR_ITALIC |
+                                              RENDER_ATTR_UNDERLINE | RENDER_ATTR_INVERSE));
+    uint64_t a = l->answer.selection.caret, b = l->answer.selection.mark;
+    if (a != b && byte < (a < b ? b : a) && (a < b ? a : b) < byte + n)
+        l->ink.attrs |= RENDER_ATTR_SELECTION;
+    uint8_t first = bytes[0];
+    if (first == '	')
+        return;
+    if (n == 1 && first >= 0x20 && first < 0x7f)
+        template_ink(&l->ink, p.ascii, first);
+    else if (clipped || !utf8_decode(bytes, n).valid || first < 0x20 || first == 0x7f)
+        template_ink(&l->ink, p.ascii, '?');
+    else if (p.glyph) {
+        render_cell glyph = blank_cell();
+        p.glyph(p.ctx, bytes, n, width, &glyph);
+        l->ink.glyph_index = glyph.glyph_index;
+        l->ink.atlas_slot = glyph.atlas_slot;
+    }
+}
+
+static bool paint_row(layout *l, const display_line *d, row_plan r, uint32_t slot, size_t *credit)
+{
+    if (!l->row_started)
+        start_paint(l, d, r.cert);
+    while (*credit && l->cell < l->input.geometry.cols) {
+        --*credit;
+        clear_cell(l, slot, r.cert, l->cell++);
+    }
+    if (l->cell < l->input.geometry.cols)
+        return false;
+    uint64_t origin = l->paint_origin;
+    uint32_t limit = l->wrap ? l->wrap : l->columns;
+    uint64_t edge = origin + minimum(limit - r.cert.indent, UINT64_MAX - origin);
+    const cluster *u = &d->units[l->unit];
+
+    while (l->unit < d->count && d->byte + u->byte < r.draw && u->col < edge) {
+        if (!*credit)
+            return false;
+        --*credit;
+        if (!l->ink_ready) {
+            if (u[1].col == u->col || u[1].col <= origin) {
+                ++l->unit;
+                ++u;
+                continue;
+            }
+            l->part = u->col < origin ? (uint32_t)(origin - u->col) : 0;
+            l->part_end = (uint32_t)(minimum(u[1].col, edge) - u->col);
+            uint32_t width = (uint32_t)(u[1].col - u->col);
+            cluster_ink(l, d->bytes + u->byte, u[1].byte - u->byte, d->byte + u->byte,
+                        d->end, width, l->part != 0 || l->part_end != width);
+            l->ink_ready = true;
+            continue;
+        }
+        uint32_t width = (uint32_t)(u[1].col - u->col);
+        uint32_t x = l->gutter + (uint32_t)(u->col + l->part - origin + r.cert.indent);
+        render_cell cell = l->ink;
+        bool wide = width == 2 && l->part_end == 2 && l->part < 2 && d->bytes[u->byte] != '	' &&
+                    u->col >= origin;
+        if (x == l->cursor_cell ||
+            (wide && l->part == 1 && x - 1 == l->cursor_cell) ||
+            (wide && l->part == 0 && x + 1 == l->cursor_cell))
+            cell.attrs |= RENDER_ATTR_CURSOR;
+        if (wide) {
+            cell.attrs |= l->part ? RENDER_ATTR_WIDE_RIGHT : RENDER_ATTR_WIDE_LEFT;
+            if (l->part) {
+                cell.atlas_slot = RENDER_NO_SLOT;
+                cell.glyph_index = 0;
+            }
+        }
+        layout_hit hit = {d->byte + u->byte - r.cert.byte, d->byte + u[1].byte - r.cert.byte,
+                          l->part, width, LAYOUT_TEXT};
+        store_cell(l, slot, x, cell, hit);
+        if (++l->part == l->part_end) {
+            ++l->unit;
+            ++u;
+            l->ink_ready = false;
+        }
+    }
+    return true;
+}
+
+static bool reveal_horizontal(layout *l, size_t *credit)
+{
+    if (l->wrap) {
+        l->answer.top.hscroll_cols = 0;
+        return true;
+    }
+    if (!l->band_follow)
+        return true;
+    row_plan r = l->band[l->middle];
+    display_line *d = load_line(l, r.cert.line_start, true, r.cert.approximate, credit);
+    if (!d)
+        return false;
+    uint64_t t = minimum(r.cert.end, l->answer.selection.caret);
+    if (!summaries(d, l->input.geometry.tab_cols, 0, minimum(t + 1, d->end), credit))
+        return false;
+    uint64_t col = d->units[at_byte(d, t)].col;
+    uint64_t *origin = &l->answer.top.hscroll_cols;
+    if (*origin > col)
+        *origin = col;
+    else if (col - *origin >= l->columns)
+        *origin = col - l->columns + 1;
+    return true;
+}
+
 static bool emit_row(layout *l, picture *p, size_t *credit)
 {
     const picture *old = &l->pictures[l->active];
@@ -1213,26 +1426,46 @@ static bool emit_row(layout *l, picture *p, size_t *credit)
                           prior->cert.next == r.cert.next;
     }
     bool share = l->share_prefix || l->relabel_only;
-    if (!share && !l->wrap) {
-        display_line *d = load_line(l, r.cert.line_start, true, r.cert.approximate, credit);
-        uint64_t origin = l->answer.top.hscroll_cols;
-        uint64_t edge = origin + minimum(l->columns, UINT64_MAX - origin);
-        if (!d || !summaries(d, l->input.geometry.tab_cols, edge, 0, credit))
-            return false;
-        r.cert.end_column = d->full && d->units[d->count].col <= edge
-            ? d->units[d->count].col : UINT64_MAX;
-    }
-    if (!*credit)
-        return false;
-    --*credit;
     if (share)
         r.cert = prior->cert;
     r.cert.ordinal = i;
     r.cert.exact_line = l->rank;
     r.cert.has_exact_line = l->exact;
+    uint32_t slot = writable_slot(l, i);
+    if (share && l->gutter &&
+        (prior->cert.has_exact_line != l->exact || prior->cert.exact_line != l->rank)) {
+        size_t off = (size_t)prior->slot * l->limits.cols;
+        while (*credit && l->cell < l->input.geometry.cols) {
+            --*credit;
+            uint32_t x = l->cell++;
+            render_cell cell = x < l->gutter ? gutter_cell(l, r.cert, x) : l->cells[off + x];
+            store_cell(l, slot, x, cell, l->hits[off + x]);
+        }
+        if (l->cell < l->input.geometry.cols)
+            return false;
+    } else if (share) {
+        slot = prior->slot;
+    } else {
+        display_line *d = load_line(l, r.cert.line_start, true, r.cert.approximate, credit);
+        uint64_t origin = l->answer.top.hscroll_cols;
+        uint64_t edge = origin + minimum(l->columns, UINT64_MAX - origin);
+        if (!d || !summaries(d, l->input.geometry.tab_cols, l->wrap ? UINT64_MAX : edge, 0, credit))
+            return false;
+        if (!l->wrap) {
+            uint32_t n = d->count;
+            bool reached = d->full && (!n || d->units[n - 1].col < edge || d->units[n].col <= edge);
+            r.cert.end_column = reached ? d->units[n].col : UINT64_MAX;
+        }
+        if (!paint_row(l, d, r, slot, credit))
+            return false;
+    }
+    if (!*credit)
+        return false;
+    --*credit;
     l->rank += r.cert.newline;
-    p->directory[i] = share ? *prior : (row_slot){r.cert, r.lo, r.hi, writable_slot(l, i)};
-    p->directory[i].cert = r.cert;
+    p->directory[i] = (row_slot){r.cert, share ? prior->lo : r.lo, share ? prior->hi : r.hi, slot};
+    l->row_started = false;
+    l->cell = 0;
     ++l->fill;
     return true;
 }
@@ -1271,6 +1504,9 @@ layout_result layout_step(layout *l, size_t credit, viewport_answer *answer, lay
             l->band_phase = BAND_TARGET;
             l->group_active = false;
             l->fill = 0;
+            l->cell = 0;
+            l->row_started = false;
+            l->style_end = 0;
             p->real = 0;
             l->share_prefix = false;
             const picture *old = &l->pictures[l->active];
@@ -1297,6 +1533,11 @@ layout_result layout_step(layout *l, size_t credit, viewport_answer *answer, lay
                                &l->frame))
                 return LAYOUT_CAPACITY;
             p->real = (uint32_t)minimum(l->frame.layout_rows, l->last - l->top);
+            l->phase = PH_REVEAL;
+            break;
+        case PH_REVEAL: {
+            if (!reveal_horizontal(l, &credit))
+                goto yield;
             const picture *prior = &l->pictures[l->active];
             l->share_prefix = consecutive_edit(l, prior) && same_paint(l, prior) &&
                 l->input.intent.key.geometry == prior->view.key.geometry &&
@@ -1305,6 +1546,7 @@ layout_result layout_step(layout *l, size_t credit, viewport_answer *answer, lay
                 frame_equal(l->frame, prior->view.frame);
             l->phase = PH_RANK;
             break;
+        }
         case PH_RANK: {
             viewport_evidence evidence;
             if (!logical(l, READ_RANK, l->answer.top.byte, &credit, &evidence))
@@ -1318,6 +1560,16 @@ layout_result layout_step(layout *l, size_t credit, viewport_answer *answer, lay
             if (l->fill < p->real) {
                 if (!emit_row(l, p, &credit))
                     goto yield;
+            } else if (l->fill < l->frame.layout_rows) {
+                uint32_t slot = writable_slot(l, l->fill);
+                while (credit && l->cell < l->input.geometry.cols) {
+                    --credit;
+                    store_cell(l, slot, l->cell++, blank_cell(), (layout_hit){.kind = LAYOUT_EOL});
+                }
+                if (l->cell == l->input.geometry.cols) {
+                    ++l->fill;
+                    l->cell = 0;
+                }
             } else {
                 l->phase = PH_VALIDATE;
             }
@@ -1368,6 +1620,44 @@ bool layout_row_at(const layout_view *v, uint32_t row, layout_row *out)
     row_slot s = p->directory[row];
     size_t off = (size_t)s.slot * l->limits.cols;
     *out = (layout_row){s.cert, l->cells + off, l->hits + off};
+    return true;
+}
+
+bool layout_hit_at(const layout_view *v, viewport_key current, int64_t x_q8, int64_t y_q8,
+                   uint64_t *byte, bool *trailing)
+{
+    if (!v || !v->owner || !byte || !trailing || !key_equal(v->key, current))
+        return false;
+    const layout *l = v->owner;
+    const picture *p = &l->pictures[l->active];
+    uint32_t y, within;
+    if (!view_equal(p, v) || x_q8 < 0 || x_q8 >= (int64_t)v->frame.width_px * RENDER_Q8_ONE ||
+        !viewport_pixel_row(&p->view.frame, y_q8, &y, &within) || y >= p->real)
+        return false;
+    uint64_t cell_q8 = (uint64_t)p->geometry.cell_px * RENDER_Q8_ONE;
+    uint64_t x = (uint64_t)x_q8 / cell_q8;
+    if (x >= v->cols)
+        return false;
+    const row_slot *r = &p->directory[y];
+    layout_hit h = l->hits[(size_t)r->slot * l->limits.cols + x];
+    uint64_t point = h.lo;
+    switch (h.kind) {
+    case LAYOUT_TEXT: {
+        uint32_t mid = h.width / 2;
+        bool after = h.part > mid || (h.part == mid &&
+            (!(h.width % 2) || (uint64_t)x_q8 % cell_q8 >= cell_q8 / 2));
+        point = r->cert.byte + (after ? h.hi : h.lo);
+        break;
+    }
+    case LAYOUT_GUTTER:
+        if (point == UINT64_MAX)
+            return false;
+        break;
+    case LAYOUT_INDENT: case LAYOUT_EOL:
+        break;
+    }
+    *byte = point;
+    *trailing = point == r->cert.end && point == r->cert.next;
     return true;
 }
 

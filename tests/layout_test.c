@@ -308,6 +308,76 @@ static void repair_cases(layout *l, piece_reserve *reserve)
     piece_close(tree);
 }
 
+typedef struct paint_fixture {
+    unsigned styles, glyphs;
+} paint_fixture;
+
+static uint64_t test_style(void *ctx, uint64_t byte, uint64_t limit, render_cell *cell)
+{
+    paint_fixture *f = ctx;
+    ++f->styles;
+    assert(byte < limit);
+    cell->fg = 0xff;
+    return limit;
+}
+
+static void test_glyph(void *ctx, const uint8_t *bytes, size_t n, uint32_t width,
+                       render_cell *cell)
+{
+    paint_fixture *f = ctx;
+    ++f->glyphs;
+    assert((bytes[0] == 'A' && n == 3 && width == 1) ||
+           (bytes[0] == 0xe7 && n == 3 && width == 2));
+    cell->glyph_index = 23;
+    cell->atlas_slot = 24;
+}
+
+static void paint_cases(layout *l, piece_reserve *reserve)
+{
+    static const uint8_t bytes[] = "A\xcc\x81\t\xe7\x95\x8c" "a\xff\n";
+    render_cell ascii[0x7f - 0x20] = {0};
+    ascii['a' - 0x20] = (render_cell){.glyph_index = 3, .atlas_slot = 4};
+    ascii['?' - 0x20] = (render_cell){.glyph_index = 5, .atlas_slot = 6};
+    piece_tree *tree;
+    piece_snapshot *snapshot;
+    assert(piece_open_copy(reserve, bytes, sizeof bytes - 1, &tree) == PIECE_OK);
+    assert(piece_snapshot_take(tree, &snapshot) == PIECE_OK);
+    piece_close(tree);
+    paint_fixture paint = {0};
+    layout_input in = input_for(snapshot, 0, 0);
+    in.intent.key.buffer = 4;
+    in.geometry.height_px = 2;
+    in.paint = (layout_paint){&paint, 1, ascii, test_style, test_glyph};
+    viewport_answer answer;
+    layout_view view;
+    assert(layout_begin(l, &in) == LAYOUT_READY);
+    finish(l, 1, &answer, &view);
+    layout_row row;
+    assert(layout_row_at(&view, 0, &row) && row.cert.end == 9);
+    assert(row.cells[0].glyph_index == 23 && row.cells[0].fg == 0xff);
+    assert(row.cells[4].attrs & RENDER_ATTR_WIDE_LEFT);
+    assert(row.cells[5].attrs & RENDER_ATTR_WIDE_RIGHT);
+    assert(row.cells[6].glyph_index == 3 && row.cells[7].glyph_index == 5);
+    assert(row.hits[1].lo == 3 && row.hits[3].hi == 4 &&
+           row.hits[1].width == 3 && row.hits[3].part == 2);
+    assert(paint.glyphs == 2 && paint.styles == 1);
+
+    uint64_t byte = UINT64_MAX;
+    bool trailing = true;
+    assert(!layout_hit_at(&view, in.intent.key, 0, 0, &byte, &trailing));
+    assert(layout_present(l, &view));
+    assert(layout_hit_at(&view, in.intent.key, 1 * 256, 0, &byte, &trailing));
+    assert(byte == 3 && !trailing);
+    assert(layout_hit_at(&view, in.intent.key, 3 * 256, 0, &byte, &trailing));
+    assert(byte == 4 && !trailing);
+    assert(layout_hit_at(&view, in.intent.key, 5 * 256, 0, &byte, &trailing));
+    assert(byte == 7 && !trailing);
+    viewport_key stale = in.intent.key;
+    ++stale.text;
+    assert(!layout_hit_at(&view, stale, 0, 0, &byte, &trailing) && byte == 7);
+    piece_snapshot_release(snapshot);
+}
+
 int main(void)
 {
     base_arena arena;
@@ -341,6 +411,7 @@ int main(void)
     free(text);
     motion_cases(l, reserve);
     repair_cases(l, reserve);
+    paint_cases(l, reserve);
     publication_cases(l, reserve, &reader);
     assert(layout_close(l) == LAYOUT_READY);
     piece_reserve_destroy(reserve);
