@@ -128,7 +128,7 @@ struct journal_recovery {
     char path[OS_PATH_MAX];
     aside *asides;                  /* damaged images nobody was told of, oldest first */
     size_t aside_count;
-    os_dir dir;
+    os_dir dir, home;               /* the same directory; home becomes the writer's */
     os_file file;
     image_verdict verdict;
     base_arena image_memory, plan_memory, index_memory, aside_memory;
@@ -142,6 +142,7 @@ struct journal_recovery {
     size_t proof_count;
     uint64_t *controls;
     size_t control_count;
+    size_t tabs;                    /* offset of the TABS that counts; 0: none */
     uint64_t highest_token, highest_id;
     journal_known known;
     /* recover.c */
@@ -170,7 +171,10 @@ _Static_assert(sizeof(checking_note) <= WORK_MSG_DATA, "a note is one message");
 
 /* Worker calls. Each leaves r->status, and w stops a long read. */
 void journal_recovery_load(journal_recovery *r);
+/* The first size bytes of file, and their plan; load is this for a name. */
+void journal_recovery_read(journal_recovery *r, uint64_t size);
 void journal_recovery_settle(journal_recovery *r);
+const char *journal_recovery_leaf(const journal_recovery *r);
 /* UI, at release: the reports were taken. */
 void journal_recovery_reported(journal_recovery *r);
 /* Opens a regular file by the bytes of its canonical path. */
@@ -180,6 +184,12 @@ journal_err journal_recovery_index(journal_recovery *r);
 void journal_recovery_choose(journal_recovery *r, lost_buffer *b, work_ctx *w);
 /* Reads n bytes at offset of p's file into window, or refuses the proof. */
 void journal_recovery_fetch(journal_recovery *r, proof *p, uint64_t offset, size_t n);
+/* Whether o, a buffer's origin (NULL: the empty text), and every command after
+ * it can be had now. *over: the file its tree is opened over, or NULL. */
+bool journal_recovery_serves(journal_recovery *r, const lost_buffer *b, const journal_origin *o, work_ctx *w,
+                             proof **over);
+/* The proof made of that GENERATION; NULL: none. */
+proof *journal_recovery_proof(const journal_recovery *r, uint64_t frame);
 /* The first command after covered. */
 const journal_operation *journal_recovery_suffix(const lost_buffer *b, uint64_t covered);
 

@@ -200,6 +200,118 @@ static void run_save(editor *e, const place *p, uint64_t seed)
     }
 }
 
+static void install(const place *p)
+{
+    os_dir dir;
+    REQUIRE(os_dir_open(&dir, p->dir) == OS_OK);
+    REQUIRE(os_rename_at(&dir, "text.tmp", &dir, "text", OS_RENAME_REPLACE) == OS_OK);
+    REQUIRE(os_dir_sync(&dir) == OS_OK);
+    os_dir_close(&dir);
+}
+
+static void mend(editor *e)
+{
+    for (journal_err got; (got = journal_reconcile(e->s.r.j)) != JOURNAL_OK;) {
+        REQUIRE(got == JOURNAL_WAIT);
+        session_turn(&e->s);
+        /* The user types on. What is accepted must be there after any kill. */
+        journal_command *c = NULL;
+        if (journal_command_begin(e->s.r.j, out->owner[3], (journal_member_claim){0}, JOURNAL_REC_INSERT, 9, &c) ==
+            JOURNAL_OK) {
+            fill_insert(c, 0, "e", 1);
+            line_insert(&e->text[3], 0, 'e');
+            accept_final(e, 3, c);
+        }
+        if (!journal_runnable(e->s.r.j)) os_sleep_ns(20000);
+    }
+}
+
+/* A writeback is lost while a save, a group and a torn key are open. All three
+ * go on in the fresh image. */
+static void run_lost(editor *e, const place *p, uint64_t seed)
+{
+    (void)seed;
+    char f[256];
+    REQUIRE(snprintf(f, sizeof f, "%s/text", p->dir) < (int)sizeof f);
+    rig *r = &e->s.r;
+    press(e, 0, 0, 'a');
+    press(e, 1, 0, 'b');
+    saving v;
+    saving_begin(r, &v, out->owner[0], 0, f, e->text[0].at, e->text[0].n, 50);
+    saving_prepared(r, &v);
+    journal_command *c = NULL;
+    REQUIRE(group_begin(r, out->owner[1], 2, &c) == JOURNAL_OK && member_insert(c, 0, 'M') == JOURNAL_OK);
+    line_insert(&e->text[2], 0, 'k');
+    telling(e, 2);
+    journal_request *k = key(r, out->owner[2], 0, 'k'), *y = NULL;
+    told(e, 2);
+    REQUIRE(journal_sync(r->j, NULL, journal_request_result(k).position, &y) == JOURNAL_OK);
+    journal_request_release(k);
+    barrier_lost = true;
+    session_turn(&e->s); /* seals and submits */
+    line_insert(&e->text[2], 0, 't');
+    telling(e, 2);
+    tear_record = true;
+    k = key(r, out->owner[2], 0, 't');
+    REQUIRE(journal_request_result(k).status == JOURNAL_WAIT);
+    REQUIRE(session_finish(&e->s, y).status == JOURNAL_IO);
+    REQUIRE(journal_state(r->j) == JOURNAL_WRITEBACK_LOST);
+    mend(e);
+    REQUIRE(journal_request_result(k).publication == JOURNAL_DURABLE);
+    told(e, 2);
+    journal_request_release(k);
+    press(e, 3, 0, 'n');
+    REQUIRE(member_insert(c, 1, 'N') == JOURNAL_OK);
+    line_insert(&e->text[1], 0, 'M');
+    line_insert(&e->text[1], 1, 'N');
+    accept_final(e, 1, c);
+    install(p);
+    saving_declared(r, &v);
+    saving_finished(r, &v);
+    journal_cutoff_release(v.cutoff);
+    press(e, 0, 0, 'w');
+    sync_all(e);
+}
+
+/* One rotation; the user types while the worker writes, or not. */
+static void rotate(editor *e, bool typing, journal_err expected)
+{
+    journal_request *q = NULL;
+    REQUIRE(journal_rotate(e->s.r.j, &q) == JOURNAL_OK);
+    if (typing) press(e, 1, 0, 't');
+    REQUIRE(session_finish(&e->s, q).status == expected);
+}
+
+/* A saved file with edits, a checkpoint and plain commands go through two
+ * rotations and one that a key overtakes, with a save between them. */
+static void run_rotate(editor *e, const place *p, uint64_t seed)
+{
+    (void)seed;
+    char f[256];
+    REQUIRE(snprintf(f, sizeof f, "%s/text", p->dir) < (int)sizeof f);
+    press(e, 0, 0, 'a');
+    press(e, 1, 0, 'b');
+    press(e, 2, 0, 'c');
+    REQUIRE(session_finish(&e->s, checkpoint(e, 1, 6)).status == JOURNAL_OK);
+    uint64_t displaced = 0;
+    for (int again = 0; again < 2; again++) {
+        saving v;
+        saving_begin(&e->s.r, &v, out->owner[0], displaced, f, e->text[0].at, e->text[0].n, 50 + (uint64_t)again);
+        saving_prepared(&e->s.r, &v);
+        install(p);
+        saving_declared(&e->s.r, &v);
+        saving_finished(&e->s.r, &v);
+        journal_cutoff_release(v.cutoff);
+        displaced = v.info.new_key;
+        press(e, 0, 0, 'w');
+        if (!again) rotate(e, true, JOURNAL_SUPERSEDED);
+        rotate(e, false, JOURNAL_OK);
+        press(e, 0, 1, 'x');
+        press(e, 2, 0, 'y');
+    }
+    sync_all(e);
+}
+
 /* Dies restarting: the image is torn or damaged when it begins. */
 static void run_restart(editor *e, const place *p, uint64_t seed)
 {
@@ -331,6 +443,18 @@ int main(void)
     if (RUN("groups")) every_step("groups", run_groups, 0, SOUND);
     if (RUN("save")) every_step("save", run_save, 0, SOUND);
     if (RUN("restart")) every_step("restart", run_restart, 0, SOUND);
+    if (RUN("lost")) every_step("lost", run_lost, 0, SOUND);
+    if (RUN("lost_machine")) {
+        names_late = true;
+        every_step("lost_machine", run_lost, 0, SOUND);
+        names_late = false;
+    }
+    if (RUN("rotate")) every_step("rotate", run_rotate, 0, SOUND);
+    if (RUN("rotate_machine")) {
+        names_late = true;
+        every_step("rotate_machine", run_rotate, 0, SOUND);
+        names_late = false;
+    }
     if (RUN("restart_torn")) every_step("restart_torn", run_restart, 0, TORN);
     if (RUN("restart_flipped")) every_step("restart_flipped", run_restart, 0, FLIPPED);
     if (RUN("script")) {

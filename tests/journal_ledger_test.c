@@ -133,6 +133,7 @@ static bool returned[KEYS], allowed[KEYS];
 static uint64_t source_of[8];       /* key by inode */
 static uint64_t last_key;
 static uint64_t limit, slots, durable;
+static uint64_t refused;            /* bytes of the last claim that found no room */
 static bool lost, high;
 
 /* ---- the image, as the writes make it ------------------------------------ */
@@ -145,7 +146,7 @@ typedef enum reached {
     REACHED_TWO_SAVES, REACHED_CAPTURE_WAITS, REACHED_CAPTURE_IN_GAP, REACHED_FINISHED,
     REACHED_CANCELLED, REACHED_FREE_BARRIER, REACHED_CREDIT, REACHED_LAST_CREDIT, REACHED_CREDIT_BACK,
     REACHED_NO_SAVE_REFUSED, REACHED_FULL_TABLE, REACHED_CLOSE_REFUSED, REACHED_CLOSE_IN_GAP,
-    REACHED_LOST, REACHED_JUDGED, REACHED_COUNT
+    REACHED_LOST, REACHED_JUDGED, REACHED_RAISE, REACHED_COUNT
 } reached;
 static uint64_t hits[REACHED_COUNT];
 static uint64_t whole_end, end, sequence, total_bytes, epoch;
@@ -384,12 +385,35 @@ static bool fits(uint64_t bytes, uint64_t sequences, uint64_t requests)
            requests <= slots - live_objects - reserved;
 }
 
+/* A claim got LIMIT. Only a want of bytes can be met by a higher limit. */
+static void refuse(uint64_t bytes, uint64_t sequences, uint64_t requests)
+{
+    if (fits(0, sequences, requests)) refused = bytes;
+}
+
+/* While a save or a command is open rotation cannot help, so reconcile makes
+ * room for that claim and not a byte more (A40). */
+static void reconciled(void)
+{
+    uint64_t requests;
+    bool open = prober.cost.bytes != 0;
+    for (size_t i = 0; i < SAVES; i++) open |= saves[i].on;
+    for (size_t i = 0; i < BUFFERS; i++) open |= buffers[i].command != NULL;
+    if (!refused || !open) return;
+    uint64_t least = end + promised(&requests).bytes + refused;
+    hits[REACHED_RAISE] += least > limit;
+    if (limit < least) limit = least;
+    refused = 0;
+}
+
 /* The answer to a call that needs a new record. */
 static journal_err admitted(uint64_t bytes, uint64_t sequences, uint64_t requests)
 {
     if (lost) return JOURNAL_IO;
     if (held_bytes) return JOURNAL_WAIT;
-    return fits(bytes, sequences, requests) ? JOURNAL_OK : JOURNAL_LIMIT;
+    if (fits(bytes, sequences, requests)) return JOURNAL_OK;
+    refuse(bytes, sequences, requests);
+    return JOURNAL_LIMIT;
 }
 
 static bool usable(void) { return !lost && !held_bytes; }
@@ -507,6 +531,7 @@ static void probe(void)
         journal_member_claim over = {.count = 1, .framed_bytes = room - 64 + 1, .largest_frame = 40};
         CHECK(journal_command_begin(r.j, prober.id, over, JOURNAL_REC_COMMAND_COMMIT, 0, &c) ==
               JOURNAL_LIMIT);
+        refuse(room + 1, 3, 1);
         if (below(16) == 0) { /* writes its BEGIN */
             journal_member_claim all = {.count = 1, .framed_bytes = room - 64, .largest_frame = 40};
             prober.cost = (promise){room, 3};
@@ -907,7 +932,10 @@ static void checkpoint(buffer *b, uint64_t saved_id, int number)
     settle(); /* the old instance may have returned its claim before the new one was asked for */
     if (was_lost) CHECK(e == JOURNAL_IO);
     else if (e == JOURNAL_WAIT) CHECK(held_bytes);
-    else if (e == JOURNAL_LIMIT) CHECK(!held_bytes && !fits(cost.bytes, cost.sequences, 1));
+    else if (e == JOURNAL_LIMIT) {
+        CHECK(!held_bytes && !fits(cost.bytes, cost.sequences, 1));
+        refuse(cost.bytes, cost.sequences, 1);
+    }
     else CHECK(e == JOURNAL_OK && (room || (old_paid && objects[was].done)));
 }
 
@@ -930,6 +958,7 @@ static void sync_to(saving *payer, journal_position through)
     journal_request *q = NULL;
     CHECK(journal_sync(r.j, payer ? payer->cut : NULL, through, &q) == want);
     CHECK((want == JOURNAL_OK) == (q != NULL));
+    if (want == JOURNAL_LIMIT && !safe && !seal_free && !seal_credit) refused = SEAL;
     hits[REACHED_NO_SAVE_REFUSED] += !payer && want == JOURNAL_LIMIT;
     if (want != JOURNAL_OK) return;
     hits[REACHED_FULL_TABLE] += slot_credit;
@@ -1000,6 +1029,7 @@ static void capture(void)
         near |= low <= key && key <= most; /* WAIT is allowed, not required */
     }
     promise close = {DECLARATION_BYTES + FINISHED_BYTES + (embargo ? DECLARATION_BYTES : 0), 2 + embargo};
+    uint64_t before = refused;
     journal_err want = admitted(close.bytes + 3 * (uint64_t)SEAL, close.sequences, 5);
     if (usable() && refers) want = JOURNAL_WAIT;
     journal_capture_info info, untouched;
@@ -1011,6 +1041,7 @@ static void capture(void)
     journal_err e = journal_capture(r.j, b->id, key, PATH_BYTES, &info, &cut);
     paying = NULL;
     CHECK(e == want || (e == JOURNAL_WAIT && near && usable()));
+    if (e == JOURNAL_WAIT) refused = before; /* nothing was claimed */
     hits[REACHED_CAPTURE_WAITS] += usable() && e == JOURNAL_WAIT;
     hits[REACHED_CAPTURE_IN_GAP] += held_bytes && key && !allowed[key];
     if (e != JOURNAL_OK) {
@@ -1102,6 +1133,7 @@ static void mend(void)
     if (held_bytes && below(3) == 0) next_tear = (tear)(1 + below(3));
     journal_err e = journal_reconcile(r.j);
     CHECK(e == (held_bytes ? JOURNAL_WAIT : lost ? JOURNAL_IO : JOURNAL_OK));
+    if (e == JOURNAL_OK) reconciled();
 }
 
 static void let_go(void)
@@ -1233,7 +1265,7 @@ static void run(void)
     memset(content, 0, sizeof content);
     memset(buffers, 0, sizeof buffers);
     barrier_count = object_count = live_objects = kept_count = held_bytes = 0;
-    durable = last_key = epoch = 0;
+    durable = last_key = epoch = refused = 0;
     held_request = -1;
     lost = false;
     next_tear = TEAR_NONE;
@@ -1266,7 +1298,7 @@ static void run(void)
     /* Everything ends, and every promise comes back. */
     next_tear = TEAR_NONE;
     refuse_submits = 0;
-    if (held_bytes) (void)journal_reconcile(r.j);
+    if (held_bytes && journal_reconcile(r.j) == JOURNAL_OK) reconciled();
     settle();
     CHECK(!held_bytes);
     for (size_t i = 0; i < BUFFERS; i++) abandon(&buffers[i]);

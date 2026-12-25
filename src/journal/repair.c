@@ -34,6 +34,8 @@ static const char *leaf_of(const char *path)
     return slash ? slash + 1 : path;
 }
 
+const char *journal_recovery_leaf(const journal_recovery *r) { return leaf_of(r->path); }
+
 os_err journal_recovery_open(const uint8_t *path, size_t len, os_file *out, os_stat *st)
 {
     char name[OS_PATH_MAX], parent[OS_PATH_MAX];
@@ -92,23 +94,19 @@ static bool tail_is_torn(const uint8_t *p, size_t n, uint64_t stream, uint64_t s
     return true;
 }
 
-static os_err read_image(journal_recovery *r)
+static os_err read_image(journal_recovery *r, uint64_t size)
 {
-    os_stat st;
-    os_err e = os_file_stat(&r->file, &st);
-    if (e != OS_OK) return e;
-    if (st.kind != OS_KIND_FILE) return OS_E_INVAL;
-    if (!st.size) return OS_OK;
-    if (st.size > SIZE_MAX || base_arena_init(&r->image_memory, (size_t)st.size)) return OS_E_NOMEM;
-    uint8_t *to = base_arena_alloc(&r->image_memory, (size_t)st.size, 1);
+    if (!size) return OS_OK;
+    if (size > SIZE_MAX || base_arena_init(&r->image_memory, (size_t)size)) return OS_E_NOMEM;
+    uint8_t *to = base_arena_alloc(&r->image_memory, (size_t)size, 1);
     size_t at = 0;
-    for (size_t got = 1; got && at < st.size; at += got) {
-        e = os_file_pread(&r->file, to + at, (size_t)st.size - at, at, &got);
+    for (size_t got = 1; got && at < size; at += got) {
+        os_err e = os_file_pread(&r->file, to + at, (size_t)size - at, at, &got);
         if (e != OS_OK) return e;
     }
     r->image = to;
     r->size = at;
-    return at == st.size ? OS_OK : OS_E_IO; /* it shrank: somebody else writes it */
+    return at == size ? OS_OK : OS_E_IO; /* it shrank: somebody else writes it */
 }
 
 static void fail(journal_recovery *r, os_err e)
@@ -117,16 +115,9 @@ static void fail(journal_recovery *r, os_err e)
     r->native_error = e;
 }
 
-void journal_recovery_load(journal_recovery *r)
+void journal_recovery_read(journal_recovery *r, uint64_t size)
 {
-    char parent[OS_PATH_MAX];
-    (void)parent_of(r->path, parent);
-    os_err e = os_dir_open(&r->dir, parent);
-    if (e == OS_OK)
-        e = os_file_open_at(&r->file, &r->dir, leaf_of(r->path),
-                            OS_OPEN_RDWR | OS_OPEN_NOFOLLOW | OS_OPEN_NONBLOCK);
-    if (e == OS_E_NOENT && os_dir_is_open(&r->dir)) return; /* IMAGE_ABSENT */
-    if (e == OS_OK) e = read_image(r);
+    os_err e = read_image(r, size);
     if (e != OS_OK) {
         fail(r, e);
         return;
@@ -154,6 +145,22 @@ void journal_recovery_load(journal_recovery *r)
     case JOURNAL_CODEC_SEQUENCE: r->verdict = IMAGE_DAMAGED; return;
     case JOURNAL_CODEC_NO_SPACE: r->status = JOURNAL_NOMEM; return;
     }
+}
+
+void journal_recovery_load(journal_recovery *r)
+{
+    char parent[OS_PATH_MAX];
+    (void)parent_of(r->path, parent);
+    os_err e = os_dir_open(&r->dir, parent);
+    if (e == OS_OK)
+        e = os_file_open_at(&r->file, &r->dir, leaf_of(r->path),
+                            OS_OPEN_RDWR | OS_OPEN_NOFOLLOW | OS_OPEN_NONBLOCK);
+    if (e == OS_E_NOENT && os_dir_is_open(&r->dir)) return; /* IMAGE_ABSENT */
+    os_stat st;
+    if (e == OS_OK) e = os_file_stat(&r->file, &st);
+    if (e == OS_OK && st.kind != OS_KIND_FILE) e = OS_E_INVAL;
+    if (e != OS_OK) fail(r, e);
+    else journal_recovery_read(r, st.size);
 }
 
 /* text at to; returns its end. Admission bounded the path and the leaf, so
@@ -291,9 +298,13 @@ static os_err new_image(journal_recovery *r, const char *working)
 
 void journal_recovery_settle(journal_recovery *r)
 {
-    char working[OS_NAME_MAX];
+    char working[OS_NAME_MAX], parent[OS_PATH_MAX];
     (void)put(put(working, leaf_of(r->path)), ".new");
-    os_err e = find_copies(r);
+    /* What a switch of images left that never got the name. */
+    (void)os_unlink_at(&r->dir, working);
+    (void)parent_of(r->path, parent);
+    os_err e = os_dir_open(&r->home, parent);
+    if (e == OS_OK) e = find_copies(r);
     switch (r->verdict) {
     case IMAGE_DAMAGED:
         if (e == OS_OK) e = set_aside(r, working);

@@ -112,6 +112,7 @@ static void rig_recover(rig_t *r, const char *path, found *f)
     CHECK(journal_close(r->log) == JOURNAL_OK && close(r->real.fd) == 0);
     *f = (found){0};
     CHECK(journal_recover(&r->log, path, r->pool, r->reserve, &f->recovery) == JOURNAL_OK);
+    r->fds++; /* this writer has a name, and holds its directory */
     file_target t = {0};
     buf none = {.r = r, .owner = 1, .id = 1};
     savectl *early = NULL;

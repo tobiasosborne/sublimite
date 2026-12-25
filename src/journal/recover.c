@@ -300,6 +300,7 @@ static void adopt(journal_recovery *r)
     r->step = STEP_FINISH;
     if (r->verdict == IMAGE_TORN) r->native_error = os_file_set_size(&r->file, r->plan.prefix.valid_bytes);
     r->status = r->native_error == OS_OK ? journal_writer_adopt(r->j, &r->file) : JOURNAL_IO;
+    if (r->status == JOURNAL_OK) journal_writer_name(r->j, &r->home, journal_recovery_leaf(r));
 }
 
 /* Everything the cursor has not handed out. */
@@ -451,6 +452,7 @@ void journal_recovery_free(journal_recovery *r)
     if (r->cursor != CURSOR_DAMAGE) journal_recovery_reported(r);
     os_file_close(&r->file);
     os_dir_close(&r->dir);
+    os_dir_close(&r->home);
     base_arena_free(&r->aside_memory);
     base_arena_free(&r->index_memory);
     base_arena_free(&r->plan_memory);
@@ -476,7 +478,7 @@ journal_err journal_recover_within(journal **out, const char *path, work_pool *p
     r->pool = pool;
     r->reserve = reserve;
     r->byte_limit = byte_limit;
-    r->dir = (os_dir)OS_DIR_INIT;
+    r->dir = r->home = (os_dir)OS_DIR_INIT;
     r->file = (os_file)OS_FILE_INIT;
     memcpy(r->path, path, len + 1);
     r->window = base_arena_alloc(&memory, RECOVERY_WINDOW, align);

@@ -1,11 +1,11 @@
 /* libFuzzer target for journal recovery (v2-0fv.29). The first byte says what
- * the crash did to the image's end; the rest is the script of the flat model
+ * the crash did to the image's end, or that a rotation follows; the rest is the script of the flat model
  * (tests/support/journal_model.h): records of every type by hand, interleaved
  * groups, saves over real files, foreign replacements. Recovery must return
  * the model's texts, or say unresolved exactly when nothing can restore them,
  * and the session must go on from there. Barriers are no-ops: a run leaves
  * nothing for the disk to keep. */
-#include "../tests/support/journal_model.h"
+#include "../tests/support/journal_rotate_model.h"
 
 #undef REQUIRE
 #define REQUIRE(c) do { if (!(c)) __builtin_trap(); } while (0)
@@ -35,7 +35,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     m.left = size - 1;
     model_begin(&m);
     for (unsigned i = 0; i < STEPS && !model_ended(&m); i++) model_step(&m);
-    model_run(&m, pool, reserve, data[0] % 4);
+    if (data[0] % 8 == 7) (void)model_rotate(&m, pool, reserve);
+    else model_run(&m, pool, reserve, data[0] % 4);
     model_end(&m);
     return 0;
 }

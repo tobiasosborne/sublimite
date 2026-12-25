@@ -31,6 +31,8 @@ static moment kill_when;
 static bool dying;
 /* Runs beside every step, before it and once it has its effect. */
 static void (*kill_hook)(step_kind kind, bool done, os_file *f);
+static bool tear_record;            /* the next record write stops half way, and nobody dies */
+static bool barrier_lost;           /* the next barrier of the image fails */
 
 static uint32_t step_begins(step_kind kind, os_file *f)
 {
@@ -52,7 +54,8 @@ os_err __wrap_os_file_pwrite_once(os_file *f, const void *b, size_t n, uint64_t 
 os_err __wrap_os_file_pwrite_once(os_file *f, const void *b, size_t n, uint64_t at, size_t *did)
 {
     uint32_t me = step_begins(STEP_WRITE, f);
-    os_err e = __real_os_file_pwrite_once(f, b, dies_inside(me) ? n / 2 : n, at, did);
+    os_err e = __real_os_file_pwrite_once(f, b, dies_inside(me) || tear_record ? n / 2 : n, at, did);
+    tear_record = false;
     step_ends(me, STEP_WRITE, f);
     return e;
 }
@@ -116,6 +119,9 @@ os_err __wrap_os_file_sync(os_file *f) { STEP(STEP_FILE_SYNC, f, OS_OK); }
 os_err __wrap_os_dir_sync(os_dir *d);
 os_err __wrap_os_dir_sync(os_dir *d) { STEP(STEP_DIR_SYNC, NULL, names_settle(d)); }
 os_err __wrap_os_file_sync_data(os_file *f);
-os_err __wrap_os_file_sync_data(os_file *f) { STEP(STEP_BARRIER, f, OS_OK); }
+os_err __wrap_os_file_sync_data(os_file *f)
+{
+    STEP(STEP_BARRIER, f, __atomic_exchange_n(&barrier_lost, false, __ATOMIC_SEQ_CST) ? OS_E_IO : OS_OK);
+}
 
 #endif

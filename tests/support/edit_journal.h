@@ -41,7 +41,9 @@ void ej_refuse_begin(journal *j, edit_journal_claim claim, journal_err err);
 void ej_refuse_member(journal *j, journal_err err);
 void ej_short(journal *j, journal_record_type type);
 void ej_health(journal *j, journal_condition state);
-/* A new image after a lost writeback; false where nothing can make one. */
+/* A barrier that will fail is under way; WRITEBACK_LOST then is its end. */
+void ej_doomed(journal *j);
+/* A new image after a lost writeback; a torn record is whole in it. */
 bool ej_fresh_image(journal *j);
 /* The suite wraps journal_command_abort for itself and passes it on. */
 void ej_aborting(journal_command *c);
