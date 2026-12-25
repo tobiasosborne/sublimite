@@ -1,9 +1,11 @@
-#include "layout/layout.h"
+#include "layout/layout_test.h"
 #include "utf8/utf8.h"
 #include "piece_harness.h"
 
 #include <assert.h>
 #include <stdio.h>
+#include <sched.h>
+#include <semaphore.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -221,6 +223,13 @@ static void motion_cases(layout *l, piece_reserve *reserve)
     piece_snapshot_release(snapshot);
 }
 
+static void unexpected_mail(const work_msg *message, void *ctx)
+{
+    (void)message;
+    (void)ctx;
+    assert(false);
+}
+
 static bool validate(void *ctx, const piece_backing *backing)
 {
     return ctx == backing->ctx;
@@ -262,7 +271,7 @@ static void publication_cases(layout *l, piece_reserve *reserve, work_pool *read
     layout_cancel(l);
     assert(!layout_row_at(&wrong, 0, &row) && layout_row_at(&view, 0, &row));
     while (layout_close(l) == LAYOUT_MORE)
-        work_mailbox_drain(reader, NULL, NULL);
+        work_mailbox_drain(reader, unexpected_mail, NULL);
     assert(atomic_load(&map.owners) == 1);
     ph_map_unref(&map);
 }
@@ -291,6 +300,7 @@ static void repair_cases(layout *l, piece_reserve *reserve)
         ++in.intent.key.text;
         in.update = LAYOUT_EDIT;
         in.change = (edit_change){8, 1, 1, rev};
+        in.intent.selection.caret = in.intent.selection.mark = 8 + rev;
         layout_view newer;
         layout_row prefix, touched, a, b;
         assert(layout_row_at(&view, 0, &prefix));
@@ -378,6 +388,314 @@ static void paint_cases(layout *l, piece_reserve *reserve)
     piece_snapshot_release(snapshot);
 }
 
+static void sparse_fixture(ph_mapping *map, size_t n)
+{
+    memset(map, 0, sizeof *map);
+    int fd = memfd_create("layout_sparse", MFD_CLOEXEC);
+    assert(fd >= 0);
+    assert(ftruncate(fd, (off_t)n) == 0);
+    assert(pwrite(fd, "TAIL", 4, (off_t)n - 4) == 4);
+    map->f.fd = fd;
+    assert(os_map_file(&map->map, &map->f, 0, n) == OS_OK);
+    assert(os_fault_register(&map->map, &map->id) == OS_OK);
+    atomic_init(&map->owners, 1);
+    atomic_init(&map->acquires, 0);
+    atomic_init(&map->releases, 0);
+    map->b = (piece_backing){map->map.addr, n, map->id, map, ph_map_acquire, ph_map_release};
+}
+
+static void bounded_follow(layout *l, piece_reserve *reserve)
+{
+    /* S4's sparse 10 GiB one-line gate, no deep prefix initialization. */
+    const uint64_t n = UINT64_C(10) << 30;
+    ph_mapping map;
+    sparse_fixture(&map, (size_t)n);
+    piece_tree *tree;
+    piece_snapshot *snapshot;
+    assert(piece_open_mapped(reserve, &map.b, &tree) == PIECE_OK);
+    assert(piece_snapshot_take(tree, &snapshot) == PIECE_OK);
+    piece_close(tree);
+    for (uint32_t wrap = 0; wrap <= 1; ++wrap) {
+        layout_input in = input_for(snapshot, wrap, 0);
+        in.intent.key.buffer = 5;
+        in.intent.action = wrap ? VIEWPORT_SELECT_ALL : VIEWPORT_DOC_END;
+        in.source = (layout_source){snapshot, validate, &map, 1};
+        viewport_answer answer;
+        layout_view view;
+        assert(layout_begin(l, &in) == LAYOUT_READY);
+        finish(l, 31, &answer, &view);
+        uint64_t rows = view.rows, d = VIEWPORT_DISPLAY_MAX;
+        layout_meter count = layout_test_meter(l);
+        assert(rows == 3 && answer.selection.caret == n);
+        assert(count.intervals <= 2 * rows - 1 && count.rows <= rows);
+        assert(count.line_stages <= 2 * (2 * rows - 1));
+        assert(count.staged_bytes <= 2 * (2 * rows - 1) * d);
+        assert(count.decoder_steps <= 2 * (2 * rows - 1) * d);
+        assert(count.probes <= count.staged_bytes + count.line_stages);
+        assert(count.raw_bytes <= 3 * (2 * rows + 1) * d);
+        assert(count.copied_bytes <= 3 * (2 * rows + 1) * d);
+        assert(count.rank_queries == 1);
+        layout_row last;
+        assert(layout_row_at(&view, 2, &last) && last.cert.end == n && last.cert.approximate);
+        assert(layout_present(l, &view));
+        if (wrap)
+            assert(answer.top.byte == n - 3);
+        else
+            assert(answer.top.byte == n - 3 * VIEWPORT_GRID_BYTES);
+    }
+    piece_tree *blank;
+    piece_snapshot *empty;
+    assert(piece_open_copy(reserve, NULL, 0, &blank) == PIECE_OK);
+    assert(piece_snapshot_take(blank, &empty) == PIECE_OK);
+    layout_input in = input_for(empty, 0, 0);
+    viewport_answer answer;
+    layout_view view;
+    assert(layout_begin(l, &in) == LAYOUT_READY);
+    finish(l, 64, &answer, &view);
+    assert(layout_present(l, &view));
+    piece_snapshot_release(empty);
+    piece_close(blank);
+    piece_snapshot_release(snapshot);
+    ph_map_unref(&map);
+}
+
+static void late_rank(layout *l, piece_reserve *reserve)
+{
+    static const uint8_t bytes[] = "one\ntwo\nthree\nfour";
+    ph_mapping map;
+    piece_tree *tree;
+    piece_snapshot *old, *newer;
+    assert(ph_map_open(&map, bytes, sizeof bytes - 1));
+    assert(piece_open_mapped(reserve, &map.b, &tree) == PIECE_OK);
+    assert(piece_snapshot_take(tree, &old) == PIECE_OK);
+    layout_input in = input_for(old, 0, 0);
+    in.source = (layout_source){old, validate, &map, 1};
+    in.intent.key.buffer = 6;
+    in.intent.action = VIEWPORT_SEEK_LINE;
+    in.intent.target = 1;
+    in.geometry.height_px = 2;
+    viewport_answer answer = {0};
+    layout_view view = {0};
+    assert(layout_begin(l, &in) == LAYOUT_READY);
+    while (!layout_test_meter(l).rank_wait)
+        assert(layout_step(l, 4, &answer, &view) == LAYOUT_MORE);
+    assert(layout_test_meter(l).rank_queries == 1 && !view.owner && !answer.intent_serial);
+
+    in.update = LAYOUT_RELABEL;
+    assert(layout_begin(l, &in) == LAYOUT_STALE);
+    ++in.source.rank_serial;
+    ++in.intent.serial;
+    assert(layout_begin(l, &in) == LAYOUT_STALE);
+    --in.intent.serial;
+    uint32_t count;
+    assert(piece_lines_count(&map.b, 0, &count, 1) && count == 3);
+    assert(piece_lines_adopt(tree, map.id, 0, &count, 1));
+    bool more;
+    assert(piece_lines_resolve(tree, PIECE_MAX_HEIGHT + 1, &more) == PIECE_OK && !more);
+    assert(piece_snapshot_take(tree, &newer) == PIECE_OK);
+    in.source.snapshot = newer;
+    assert(layout_begin(l, &in) == LAYOUT_READY);
+    finish(l, 4, &answer, &view);
+    layout_row row;
+    assert(answer.top.byte == 4 && layout_row_at(&view, 0, &row) &&
+           row.cert.has_exact_line && row.cert.exact_line == 1);
+    assert(layout_test_meter(l).rank_queries == 3); /* failed select, exact select, visible label */
+    layout_cancel(l);
+    piece_snapshot_release(newer);
+    piece_snapshot_release(old);
+    piece_close(tree);
+    ph_map_unref(&map);
+}
+
+typedef struct delayed_read {
+    sem_t entered, resume;
+    const ph_mapping *map;
+    atomic_bool done;
+} delayed_read;
+
+static bool delay_validation(void *ctx, const piece_backing *backing)
+{
+    delayed_read *d = ctx;
+    if (!atomic_exchange(&d->done, true)) {
+        assert(sem_post(&d->entered) == 0);
+        assert(sem_wait(&d->resume) == 0);
+    }
+    return backing->ctx == d->map;
+}
+
+static void hold_bulk(work_ctx *worker)
+{
+    delayed_read *d = worker->arg;
+    assert(sem_post(&d->entered) == 0);
+    assert(sem_wait(&d->resume) == 0);
+}
+
+static void cancel_reader(layout *l, piece_reserve *reserve, work_pool *reader)
+{
+    static const uint8_t bytes[] = "old\n";
+    ph_mapping map;
+    delayed_read delayed = {.map = &map};
+    delayed_read occupied = {0};
+    assert(sem_init(&delayed.entered, 0, 0) == 0 && sem_init(&delayed.resume, 0, 0) == 0);
+    assert(sem_init(&occupied.entered, 0, 0) == 0 && sem_init(&occupied.resume, 0, 0) == 0);
+    work_pool ordinary;
+    assert(work_pool_init(&ordinary, 1, 0) == 0);
+    assert(work_submit(&ordinary, (work_job){.fn = hold_bulk, .arg = &occupied, .cls = WORK_BULK}).epoch);
+    assert(sem_wait(&occupied.entered) == 0);
+    assert(ph_map_open(&map, bytes, sizeof bytes - 1));
+    piece_tree *tree;
+    piece_snapshot *snapshot;
+    assert(piece_open_mapped(reserve, &map.b, &tree) == PIECE_OK);
+    assert(piece_snapshot_take(tree, &snapshot) == PIECE_OK);
+    piece_close(tree);
+    layout_input in = input_for(snapshot, 0, 0);
+    in.source = (layout_source){snapshot, delay_validation, &delayed, 1};
+    in.intent.key.buffer = 7;
+    viewport_answer answer;
+    layout_view view = {0};
+    assert(layout_begin(l, &in) == LAYOUT_READY);
+    assert(layout_step(l, 8, &answer, &view) == LAYOUT_MORE);
+    assert(sem_wait(&delayed.entered) == 0); /* Dedicated reader ran while ordinary bulk is held. */
+    layout_cancel(l);
+    piece_snapshot_release(snapshot);
+    assert(atomic_load(&map.owners) == 2);
+
+    assert(piece_open_copy(reserve, (const uint8_t *)"new", 3, &tree) == PIECE_OK);
+    assert(piece_snapshot_take(tree, &snapshot) == PIECE_OK);
+    piece_close(tree);
+    in = input_for(snapshot, 0, 0);
+    in.intent.key.buffer = 8;
+    assert(layout_begin(l, &in) == LAYOUT_READY);
+    finish(l, 2, &answer, &view);
+    assert(view.key.buffer == 8);
+    assert(layout_present(l, &view));
+    piece_snapshot_release(snapshot);
+    assert(sem_post(&delayed.resume) == 0);
+    while (atomic_load(&map.owners) != 1) {
+        work_mailbox_drain(reader, unexpected_mail, NULL);
+        /* Beginning and retiring compatible private work drains a stale
+         * lease while keeping the accepted directory. */
+        layout_cancel(l);
+        sched_yield();
+    }
+    layout_row row;
+    assert(layout_row_at(&view, 0, &row) && row.cert.end == 3);
+    ph_map_unref(&map);
+    assert(sem_post(&occupied.resume) == 0);
+    work_pool_shutdown(&ordinary);
+    assert(sem_destroy(&occupied.entered) == 0 && sem_destroy(&occupied.resume) == 0);
+    assert(sem_destroy(&delayed.entered) == 0 && sem_destroy(&delayed.resume) == 0);
+}
+
+static void partial_eof(layout *l, piece_reserve *reserve)
+{
+    static const uint8_t bytes[] = "a\nb\nc\nd\n";
+    piece_tree *tree;
+    piece_snapshot *snapshot;
+    assert(piece_open_copy(reserve, bytes, sizeof bytes - 1, &tree) == PIECE_OK);
+    assert(piece_snapshot_take(tree, &snapshot) == PIECE_OK);
+    piece_close(tree);
+    layout_input in = input_for(snapshot, 0, 0);
+    in.intent.key.buffer = 9;
+    in.intent.action = VIEWPORT_RESTORE;
+    in.intent.origin.top.byte = 6;
+    in.intent.origin.top.subrow_q8 = RENDER_Q8_ONE / 2;
+    viewport_answer answer;
+    layout_view view;
+    assert(layout_begin(l, &in) == LAYOUT_READY);
+    finish(l, 1, &answer, &view);
+    layout_row row;
+    assert(answer.top.byte == 4 && answer.top.subrow_q8 == 0);
+    assert(view.rows == 3 && layout_row_at(&view, 2, &row) && row.cert.byte == 8);
+    layout_cancel(l);
+    piece_snapshot_release(snapshot);
+}
+
+static void dense_eof(layout *l, piece_reserve *reserve)
+{
+    /* Repeat an indexed ORIGINAL chunk by descriptor, without writing ten
+     * GiB to disk or allocating ten GiB of process memory. */
+    const uint64_t n = UINT64_C(10) << 30;
+    size_t repeats = (size_t)(n / PIECE_CHUNK - 1);
+    uint8_t *bytes = malloc(PIECE_CHUNK);
+    piece_span *spans = malloc(repeats * sizeof *spans);
+    piece_span_nl *lines = malloc(repeats * sizeof *lines);
+    assert(bytes && spans && lines);
+    memset(bytes, '\n', PIECE_CHUNK);
+    piece_tree *tree;
+    piece_snapshot *snapshot;
+    assert(piece_open_copy(reserve, bytes, PIECE_CHUNK, &tree) == PIECE_OK);
+    free(bytes);
+    piece_iter iter;
+    piece_iter_init(&iter, piece_tree_view(tree), 0);
+    assert(piece_iter_next_span(&iter, PIECE_CHUNK, &spans[0], &lines[0]));
+    for (size_t i = 1; i < repeats; ++i) {
+        spans[i] = spans[0];
+        lines[i] = lines[0];
+    }
+    assert(piece_replace_spans(tree, PIECE_CHUNK, 0, spans, lines, repeats) == PIECE_OK);
+    free(lines);
+    free(spans);
+    assert(piece_snapshot_take(tree, &snapshot) == PIECE_OK);
+    piece_close(tree);
+    layout_input in = input_for(snapshot, 1, 0);
+    in.intent.key.buffer = 10;
+    in.intent.action = VIEWPORT_DOC_END;
+    viewport_answer answer;
+    layout_view view;
+    assert(layout_begin(l, &in) == LAYOUT_READY);
+    finish(l, 1, &answer, &view);
+    layout_row row;
+    assert(answer.top.byte == n - 2 && answer.selection.caret == n);
+    assert(layout_row_at(&view, 2, &row) && row.cert.byte == n && row.cert.end == n &&
+           row.cert.next == UINT64_MAX && row.cert.has_exact_line && row.cert.exact_line == n);
+    layout_meter m = layout_test_meter(l);
+    assert(m.intervals == 3 && m.rows == 3 && m.staged_bytes == 0 && m.rank_queries == 1);
+    layout_cancel(l);
+    piece_snapshot_release(snapshot);
+}
+
+static void return_at_bottom(layout *l, piece_reserve *reserve, bool wrapped)
+{
+    static const uint8_t hard[] = "a\nb\nc\nd\ne\n";
+    static const uint8_t soft[] = "abcdefghij\nk\n";
+    const uint8_t *bytes = wrapped ? soft : hard;
+    size_t n = wrapped ? sizeof soft - 1 : sizeof hard - 1;
+    uint64_t caret = wrapped ? 6 : 5;
+    piece_tree *tree;
+    piece_snapshot *snapshot;
+    assert(piece_open_copy(reserve, bytes, n, &tree) == PIECE_OK);
+    assert(piece_snapshot_take(tree, &snapshot) == PIECE_OK);
+    layout_input in = input_for(snapshot, wrapped ? 2 : 0, 0);
+    in.intent.key.buffer = wrapped ? 11 : 12;
+    in.intent.selection.caret = in.intent.selection.mark = 5;
+    viewport_answer answer;
+    layout_view view;
+    assert(layout_begin(l, &in) == LAYOUT_READY);
+    finish(l, 1, &answer, &view);
+    assert(answer.top.byte == 0 && layout_present(l, &view));
+    piece_snapshot_release(snapshot);
+
+    assert(piece_replace(tree, caret, 0, (const uint8_t *)"\n", 1) == PIECE_OK);
+    assert(piece_snapshot_take(tree, &snapshot) == PIECE_OK);
+    in.source.snapshot = snapshot;
+    in.intent.action = VIEWPORT_FOLLOW;
+    in.intent.selection.caret = in.intent.selection.mark = caret + 1;
+    ++in.intent.serial;
+    ++in.intent.key.text;
+    in.update = LAYOUT_EDIT;
+    in.change = (edit_change){caret, 0, 1, 1};
+    assert(layout_begin(l, &in) == LAYOUT_READY);
+    finish(l, 1, &answer, &view);
+    layout_row row;
+    assert(answer.top.byte == 2);
+    assert(layout_row_at(&view, 2, &row) && row.cert.byte == caret + 1 &&
+           (row.cells[0].attrs & RENDER_ATTR_CURSOR));
+    assert(layout_present(l, &view));
+    piece_snapshot_release(snapshot);
+    piece_close(tree);
+}
+
 int main(void)
 {
     base_arena arena;
@@ -412,6 +730,13 @@ int main(void)
     motion_cases(l, reserve);
     repair_cases(l, reserve);
     paint_cases(l, reserve);
+    return_at_bottom(l, reserve, false);
+    return_at_bottom(l, reserve, true);
+    partial_eof(l, reserve);
+    late_rank(l, reserve);
+    cancel_reader(l, reserve, &reader);
+    dense_eof(l, reserve);
+    bounded_follow(l, reserve);
     publication_cases(l, reserve, &reader);
     assert(layout_close(l) == LAYOUT_READY);
     piece_reserve_destroy(reserve);
