@@ -40,8 +40,8 @@ again until the next save, because nothing is recorded.
    every step before the image is changed. Once the last step has begun (cut a torn tail, set a damaged image aside), it
    is brought to its end, and the next start finds that.
 4. An unresolved buffer (tree NULL, EVIDENCE with reason SOURCE): keep its owner id in TABS (as CLOSED_KEPT if it has no
-   tab). **A buffer that TABS leaves out is not delivered again.** Its records are still in the image, but no call hands
-   them out.
+   tab). **A buffer that TABS leaves out is not handed out by any later start**, unless it has a later record of its own
+   or an open save. Its records are still in the image, but no call returns them.
 5. Tell the user why. Take the buffer's newest BASE or FINISHED control and the GENERATION control of its key, and
    compare that identity with the file now:
 
@@ -49,7 +49,11 @@ again until the next save, because nothing is recorded.
 |---|---|
 | gone | the file is missing |
 | inode, size or mtime differs | another program changed or replaced the file |
-| ctime alone differs | the file's attributes changed, and whether its content did cannot be checked |
+| ctime alone differs, whole content known (the first two rows of section 1) | the file's content is not the saved one: recovery read all of it. It says the same if the read failed or the file changed during it, so try the next start before the user gives the draft up |
+| ctime alone differs, whole content not known (the last two rows) | the file's attributes changed, and whether its content did cannot be checked |
+
+   Known means: the control is a FINISHED whose SAVE(PREPARED) is still in the image, or the GENERATION's `prefix_len`
+   equals its `identity.size`.
 
 6. Opening the file again is a new owner and a new key. It neither deletes nor overwrites the draft, which later starts
    deliver again as in 4.

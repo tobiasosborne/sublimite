@@ -55,11 +55,12 @@ libs_of   = $(foreach l,$(2),$(B)/$(1)/$($(l)_LIB))
 # scratch whenever its member list changes, not only when a member is newer:
 # a removed module source must leave the archive (else its stale object links
 # into every binary). <archive>.members holds the list and is replaced only
-# when the list differs (tests/lanes/run.py archive-members fixture).
+# when the list differs (tests/lanes/run.py archive-members fixture). Each run
+# writes a file of its own: lanes may run side by side in one checkout.
 define LAYER_ARCHIVE
 $(B)/$(1)/$($(2)_LIB).members: FORCE
-	@mkdir -p $$(@D); printf '%s\n' $($(2)_OBJ_$(1)) > $$@.next; \
-	cmp -s $$@.next $$@ || mv -f $$@.next $$@
+	@mkdir -p $$(@D); printf '%s\n' $($(2)_OBJ_$(1)) | cmp -s - $$@ || \
+	{ n=$$$$(mktemp $$@.XXXXXX) && printf '%s\n' $($(2)_OBJ_$(1)) > $$$$n && mv -f $$$$n $$@; }
 $(B)/$(1)/$($(2)_LIB): $($(2)_OBJ_$(1)) $(B)/$(1)/$($(2)_LIB).members
 	@mkdir -p $$(@D)
 	rm -f $$@; $$(AR) rcs $$@ $$(filter %.o,$$^)
