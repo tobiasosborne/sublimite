@@ -43,9 +43,12 @@ typedef struct candidate {
 /* (P) A whole record always fits. */
 #define CANDIDATE_WINDOW ((size_t)JOURNAL_MAX_RECORD_BYTES)
 
-/* "<leaf>.new", the name a recovery's repair also uses: at most one of the two
- * is at work, and what a kill leaves there the next one writes over. */
-void journal_candidate_name(const char *leaf, char out[OS_NAME_MAX]);
+/* The working name. COMPACT has "<leaf>.new", as a start's repair: what is
+ * written there the journal's name holds too until the rename, so what a kill
+ * leaves may go. COPY has "<leaf>.copy": it can be the only file that holds
+ * what a broken disk refused or memory alone had, so it is never written over,
+ * and a leftover is looked at before it goes (journal_copy_settle). */
+void journal_candidate_name(const char *leaf, candidate_kind kind, char out[OS_NAME_MAX]);
 /* Copies the image record for record. Every byte position of an image is only
  * ever written with one value, so a record that decodes in its place is the one
  * that was written there; an image that does not read back is refused. */
@@ -57,10 +60,19 @@ void journal_candidate_compact(candidate *c, work_ctx *w);
 os_err journal_candidate_create(candidate *c);
 os_err journal_candidate_put(candidate *c, const uint8_t *bytes, size_t n);
 os_err journal_candidate_finish(candidate *c);
-/* Closes a candidate that will not serve, and removes its file: on a full
- * disk it would keep the last free bytes. Nothing to do without a file. */
+/* Closes a candidate that will not serve, and removes its file if the working
+ * name is still that file's: on a full disk it would keep the last free bytes.
+ * Nothing to do without a file. */
 void journal_candidate_discard(candidate *c);
-/* UI, in repair.c: the candidate gets the name leaf in one step with the file
+/* Worker, in repair.c: frees the working name of a copy from what an earlier
+ * session left there. An empty file goes, and one that proves by its records
+ * that it was never finished: whole ones from the first on, and then no seal or
+ * a torn one. Everything else is kept as "<leaf>.unreported-N", of which the
+ * next start on the disk tells. */
+os_err journal_copy_settle(const os_dir *dir, const char *leaf);
+/* Is this the file under the name? */
+bool journal_has_name(const os_dir *dir, const char *name, const os_identity *id);
+/* UI, in repair.c: the candidate, a copy, gets the name leaf in one step with the file
  * that has it, and that one a name of its own, left in kept: "<leaf>.damaged-N",
  * or "<leaf>.unreported-N", of which the next start tells again. Nothing is
  * replaced and the name is never free. On an error everything is as it was,

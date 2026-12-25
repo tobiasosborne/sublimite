@@ -1,6 +1,6 @@
 # v2-0fv.30 (L2-2b-3): image switches
 
-One mechanism puts another image under the journal's name: a worker builds and syncs `<leaf>.new`, the UI compares,
+One mechanism puts another image under the journal's name: a worker builds and syncs `<leaf>.new` (a copy: `<leaf>.copy`), the UI compares,
 renames and routes (`switch_state` in `writer.c`), a worker syncs the directory. Between the rename and that sync
 nothing new is admitted, so neither of the two images a lost machine may show ever holds a record the other lacks.
 
@@ -30,7 +30,8 @@ them. `journal_reconcile` then builds a copy, record for record, from what the i
 What the caller does: call `journal_reconcile` whenever `journal_state` is not HEALTHY, including `WRITEBACK_LOST`,
 `NAME_UNCERTAIN` and `PARENT_PENDING`, and after `IO` from it wait for something to change before the next call.
 
-What a kill can leave: `<leaf>.new`, which the next start unlinks and the next switch truncates.
+What a kill can leave: `<leaf>.copy`. After a lost writeback it can hold more than the named image, so the next start or copy
+removes it only if it proves to be unfinished, and otherwise keeps it and tells ([v2-a9c](v2-a9c.md) section 3).
 
 Not covered: on file systems where pages that failed to be written read back as good (dirty pages marked clean, still
 cached), the copy is right. Where they read back as the older disk content, the CRC refuses the copy and the journal

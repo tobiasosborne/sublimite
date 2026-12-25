@@ -686,8 +686,15 @@ edit (replaces the by-value sentence of A37):
   - A23 rules 2 and 4 are suspended only while the image is in memory. A save over a file that another text rests on is then
     refused, closed-but-kept drafts included; the message names the text and what the user can do.
   - The editor also starts this way when it cannot use the image. The way back never overwrites an image whose contents this
-    session did not take over completely: an unreadable one is first renamed aside, replacing nothing, and the user is told
-    its path. If that rename fails, there is no way back in this session.
+    session did not take over completely: such a one exchanges names with the new image in one step and is kept as
+    `.damaged-N`, replacing nothing, and the user is told its path. (Corrected 2026-12-25: "first renamed aside" left no
+    journal at a kill between the two renames, and the next start began empty.) If that fails, there is no way back in this
+    session. Past an image of this session a plain rename is enough.
+  - The directory is synced before the image in memory is let go and before the row says that recovery is on again. If that
+    fails, the session stays in memory. The lock covers the journal's name throughout.
+  - No start and no later copy deletes or overwrites a file beside the journal because it looks like our unfinished one. It
+    goes only if its records prove that; otherwise it gets its `.damaged-N` name and the user is told ([v2-a9c](v2-a9c.md)
+    section 3).
   - How long typing waits during the copy is measured before it lands; no limit is set in advance.
 - **A full image with a save or command open** (v2-0fv.30): the limit is raised in place by exactly the room the refused claim
   needs. The terminal credits stay untouched, the wire does not change, and an ordinary rotation is due once both are closed.

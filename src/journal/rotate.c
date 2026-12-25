@@ -3,13 +3,13 @@
 
 #include <string.h>
 
-void journal_candidate_name(const char *leaf, char out[OS_NAME_MAX])
+void journal_candidate_name(const char *leaf, candidate_kind kind, char out[OS_NAME_MAX])
 {
-    static const char suffix[] = ".new";
-    size_t n = strlen(leaf);
-    ASSERT(n + sizeof suffix <= OS_NAME_MAX); /* recovery admitted the leaf */
+    const char *suffix = kind == CANDIDATE_COPY ? ".copy" : ".new";
+    size_t n = strlen(leaf), more = strlen(suffix) + 1;
+    ASSERT(n + more <= OS_NAME_MAX); /* recovery admitted the leaf */
     memcpy(out, leaf, n);
-    memcpy(out + n, suffix, sizeof suffix);
+    memcpy(out + n, suffix, more);
 }
 
 os_err journal_candidate_put(candidate *c, const uint8_t *bytes, size_t n)
@@ -83,7 +83,7 @@ static os_err seal(candidate *c)
 }
 
 /* Right after create, which gave back what a kill had left of another
- * candidate. A disk that cannot say is tried. */
+ * rotation or of an unfinished copy. A disk that cannot say is tried. */
 static os_err look_for_room(candidate *c)
 {
     uint64_t space;
@@ -100,9 +100,11 @@ os_err journal_candidate_create(candidate *c)
     case IMAGE_IN_MEMORY: return os_file_memory(&c->file);
     case IMAGE_ON_DISK: break;
     }
-    journal_candidate_name(c->leaf, name);
-    os_err e = os_file_open_at(&c->file, c->dir, name,
-                               OS_OPEN_RDWR | OS_OPEN_CREATE | OS_OPEN_TRUNC | OS_OPEN_NOFOLLOW);
+    unsigned fresh = c->kind == CANDIDATE_COPY ? OS_OPEN_EXCL : OS_OPEN_TRUNC;
+    journal_candidate_name(c->leaf, c->kind, name);
+    os_err e = c->kind == CANDIDATE_COPY ? journal_copy_settle(c->dir, c->leaf) : OS_OK;
+    if (e != OS_OK) return e;
+    e = os_file_open_at(&c->file, c->dir, name, OS_OPEN_RDWR | OS_OPEN_CREATE | OS_OPEN_NOFOLLOW | fresh);
     return e == OS_OK ? look_for_room(c) : e;
 }
 
@@ -119,11 +121,14 @@ os_err journal_candidate_finish(candidate *c)
 void journal_candidate_discard(candidate *c)
 {
     char name[OS_NAME_MAX];
+    os_stat st = {0};
     if (!os_file_is_open(&c->file)) return;
+    bool known = os_file_stat(&c->file, &st) == OS_OK;
     os_file_close(&c->file);
     if (c->to == IMAGE_IN_MEMORY) return;
-    journal_candidate_name(c->leaf, name);
-    (void)os_unlink_at(c->dir, name); /* if not, the next candidate or start does it */
+    journal_candidate_name(c->leaf, c->kind, name);
+    /* If not now, the next candidate or start sees to it. */
+    if (known && journal_has_name(c->dir, name, &st.id)) (void)os_unlink_at(c->dir, name);
 }
 
 void journal_candidate_copy(candidate *c)

@@ -25,6 +25,10 @@ static int memory_fd = -1;          /* the newest memory file, for reading */
 static unsigned disk_steps;         /* writes, syncs and renames that a switch makes on the disk */
 static int fail_step = -1;          /* the n-th of them fails and does nothing */
 static bool rename_lies, rename_blinds; /* it is done and reports an error; and the name cannot be seen then */
+static int stop_step = -1, stopped = -1;  /* a child ends its days in front of the n-th, and says so here */
+static bool plain_names;            /* a filesystem that only knows the plain rename */
+static const place *copy_taken;     /* the next sync fails, and a stranger's file has the working name then */
+static bool aside_first;            /* planted fault: the order A40 had, two renames instead of an exchange */
 static uint64_t disk_space = UINT64_MAX; /* what the disk says is free */
 static uint64_t written;
 
@@ -69,6 +73,10 @@ static bool disk_step(void)
 {
     take_shot();
     disk_steps++;
+    if (stop_step >= 0 && stop_step-- == 0) {
+        REQUIRE(write(stopped, &(uint64_t){0}, sizeof(uint64_t)) == sizeof(uint64_t));
+        for (;;) pause();
+    }
     return fail_step < 0 || fail_step-- != 0;
 }
 
@@ -130,6 +138,15 @@ os_err __wrap_os_file_sync(os_file *f);
 os_err __wrap_os_file_sync(os_file *f)
 {
     if (on_disk(f) && !disk_step()) return OS_E_IO;
+    if (copy_taken && on_disk(f)) {
+        char from[256], to[256];
+        REQUIRE(snprintf(from, sizeof from, "%s/other", copy_taken->dir) < (int)sizeof from);
+        REQUIRE(snprintf(to, sizeof to, "%s.copy", copy_taken->path) < (int)sizeof to);
+        put_file(from, "stranger", 8);
+        REQUIRE(rename(from, to) == 0);
+        copy_taken = NULL;
+        return OS_E_IO;
+    }
     return __real_os_file_sync(f);
 }
 os_err __real_os_file_sync_data(os_file *f);
@@ -151,6 +168,12 @@ os_err __wrap_os_rename_at(const os_dir *a, const char *from, const os_dir *b, c
 os_err __wrap_os_rename_at(const os_dir *a, const char *from, const os_dir *b, const char *to, os_rename_mode m)
 {
     if (!disk_step()) return OS_E_IO;
+    if (aside_first && m == OS_RENAME_NOREPLACE && !strcmp(from, "journal.copy")) from = "journal";
+    if (aside_first && m == OS_RENAME_EXCHANGE) {
+        from = "journal.copy";
+        m = OS_RENAME_REPLACE;
+    }
+    if (plain_names && m != OS_RENAME_REPLACE) return OS_E_NOTSUP;
     os_err e = __real_os_rename_at(a, from, b, to, m);
     if (rename_blinds) rename_unseen = true;
     return rename_unseen || rename_lies ? OS_E_IO : e;
@@ -214,6 +237,13 @@ static void judge_memory(const place *p, void (*look)(session *s))
     free(bytes);
 }
 
+static bool name_taken(const place *p, const char *suffix)
+{
+    char name[256];
+    REQUIRE(snprintf(name, sizeof name, "%s%s", p->path, suffix) < (int)sizeof name);
+    return access(name, F_OK) == 0;
+}
+
 /* Calls again until the move has an end, as the session does. */
 static journal_err move_in(session *s)
 {
@@ -240,8 +270,7 @@ static void back_on_disk(session *s, const place *p, void (*look)(session *s))
 {
     REQUIRE(!journal_in_memory(s->r.j) && journal_state(s->r.j) == JOURNAL_HEALTHY);
     judge_named(p, look);
-    char name[256];
-    REQUIRE(snprintf(name, sizeof name, "%s.new", p->path) < (int)sizeof name && access(name, F_OK) != 0);
+    REQUIRE(!name_taken(p, ".new") && !name_taken(p, ".copy"));
 }
 /* The repair on the disk, to its first failure. */
 static journal_err mend(session *s)
@@ -279,9 +308,7 @@ static void named_untouched(const place *p)
     uint8_t *now = get_file(p->path, &n);
     REQUIRE(n == left_n && !memcmp(now, left, n));
     free(now);
-    char name[256];
-    REQUIRE(snprintf(name, sizeof name, "%s.new", p->path) < (int)sizeof name);
-    REQUIRE(access(name, F_OK) != 0);
+    REQUIRE(!name_taken(p, ".new") && !name_taken(p, ".copy"));
 }
 
 /* ---- a full disk at every record of a session ---- */
@@ -900,6 +927,18 @@ static void t_start_refused(void)
     place_remove(&p);
 }
 
+static bool file_is(const place *p, const char *suffix, const void *want, size_t n)
+{
+    char name[256];
+    size_t got;
+    REQUIRE(snprintf(name, sizeof name, "%s%s", p->path, suffix) < (int)sizeof name);
+    if (access(name, F_OK) != 0) return false;
+    uint8_t *bytes = get_file(name, &got);
+    bool same = got == n && !memcmp(bytes, want, n);
+    free(bytes);
+    return same;
+}
+
 /* ---- the way back ---- */
 
 /* The way back fails at every step in turn. What serves goes on, and typing
@@ -939,17 +978,14 @@ static void t_back_fails(void)
             break;
         }
         REQUIRE(e == JOURNAL_IO);
-        if (journal_in_memory(j)) {
+        REQUIRE(journal_in_memory(j) && journal_state(j) == JOURNAL_HEALTHY);
+        if (file_is(&l.p, "", left, left_n)) {
             in_memory++;
-        } else { /* only the directory: the name may be either image's */
+        } else { /* only the directory: the name may be either image's, and the next attempt replaces either */
             unsynced++;
-            REQUIRE(journal_state(j) == JOURNAL_PARENT_PENDING && try_key(&l.s, l.a) == JOURNAL_WAIT);
-            REQUIRE(journal_request_result(l.held).publication == JOURNAL_VISIBLE);
             judge_named(&l.p, look_abcd);
             keep_named(&l.p);
-            REQUIRE(move_in(&l.s) == JOURNAL_OK);
         }
-        REQUIRE(journal_state(j) == JOURNAL_HEALTHY);
         named_untouched(&l.p);
         submit_delete(&l.s.r, l.a, 0, 1);
         judge_memory(&l.p, look_undone);
@@ -992,26 +1028,35 @@ static void t_back_rename(void)
     }
 }
 
-static bool file_is(const place *p, const char *suffix, const void *want, size_t n)
+/* Does a file here hold exactly these bytes? The journal itself may have gone
+ * on after them. */
+static bool survives(const place *p, const uint8_t *bytes, size_t n)
 {
-    char name[256];
+    bool found = false;
+    DIR *d = opendir(p->dir);
+    REQUIRE(d != NULL);
+    for (struct dirent *e; (e = readdir(d));) {
+        if (strncmp(e->d_name, "journal", 7) != 0) continue;
+        char name[512];
+        size_t got;
+        REQUIRE(snprintf(name, sizeof name, "%s/%s", p->dir, e->d_name) < (int)sizeof name);
+        uint8_t *there = get_file(name, &got);
+        if ((got == n || (got > n && !e->d_name[7])) && !memcmp(there, bytes, n)) found = true;
+        free(there);
+    }
+    closedir(d);
+    return found;
+}
+static bool survives_as_journal(const place *p, const uint8_t *bytes, size_t n)
+{
     size_t got;
-    REQUIRE(snprintf(name, sizeof name, "%s%s", p->path, suffix) < (int)sizeof name);
-    if (access(name, F_OK) != 0) return false;
-    uint8_t *bytes = get_file(name, &got);
-    bool same = got == n && !memcmp(bytes, want, n);
-    free(bytes);
+    if (!name_taken(p, "")) return false;
+    uint8_t *there = get_file(p->path, &got);
+    bool same = got >= n && !memcmp(there, bytes, n);
+    free(there);
     return same;
 }
-/* Is what the damaged journal held still in some file here? */
-static bool still_there(const place *p)
-{
-    static const char *const names[] = {"", ".unreported-1", ".unreported-2", ".unreported-3", ".damaged-1",
-                                        ".damaged-2", ".damaged-3", ".damaged-4"};
-    for (size_t i = 0; i < sizeof names / sizeof *names; i++)
-        if (file_is(p, names[i], left, left_n)) return true;
-    return false;
-}
+static bool still_there(const place *p) { return survives(p, left, left_n); }
 
 /* A journal that this session could not read, or never saw, has the name. */
 enum { WAS_FLIPPED, WAS_CLOSED, CAME_LATER, ASIDES };
@@ -1042,14 +1087,14 @@ static void aside_begin(session *s, place *p, int how)
 static void t_back_aside(void)
 {
     for (int how = 0; how < ASIDES; how++) {
-        enum { NOWHERE = -1, UNDER_ITS_NAME, SWAPPED, NAMED_LAST, WAYS };
+        enum { NOWHERE = -1, UNDER_ITS_NAME, SWAPPED, NAMED_LAST, SYNCED, WAYS };
         for (int at = NOWHERE; at < WAYS; at++) {
             session s;
             place p;
             aside_begin(&s, &p, how);
             /* Two writes and the sync are the worker's. Then come the renames;
              * the first name of each kind is taken. */
-            static const int steps[WAYS] = {[UNDER_ITS_NAME] = 4, [SWAPPED] = 5, [NAMED_LAST] = 7};
+            static const int steps[WAYS] = {[UNDER_ITS_NAME] = 4, [SWAPPED] = 5, [NAMED_LAST] = 7, [SYNCED] = 8};
             fail_step = at == NOWHERE ? -1 : steps[at];
             journal_err e = move_out(&s, 0);
             REQUIRE(fail_step == -1 && still_there(&p));
@@ -1060,15 +1105,20 @@ static void t_back_aside(void)
                 REQUIRE(journal_in_memory(s.r.j) && journal_state(s.r.j) == JOURNAL_HEALTHY);
                 REQUIRE(journal_kept_aside(s.r.j) == NULL && !file_is(&p, ".unreported-2", left, left_n));
                 named_untouched(&p);
-                char name[256];
-                REQUIRE(snprintf(name, sizeof name, "%s.unreported-2", p.path) < (int)sizeof name);
-                REQUIRE(access(name, F_OK) != 0 && try_key(&s, a_id) == JOURNAL_OK);
+                REQUIRE(!name_taken(&p, ".unreported-2") && try_key(&s, a_id) == JOURNAL_OK);
                 session_close(&s);
                 named_untouched(&p);
                 place_remove(&p);
                 continue;
             }
-            const char *suffix = at == NOWHERE ? ".damaged-2" : ".unreported-2", *kept = journal_kept_aside(s.r.j);
+            if (at == SYNCED) { /* the row still says off; now the name is our own image's */
+                REQUIRE(e == JOURNAL_IO && journal_in_memory(s.r.j) && journal_state(s.r.j) == JOURNAL_HEALTHY);
+                submit_delete(&s.r, a_id, 0, 1);
+                submit_insert(&s.r, a_id, 0, "x");
+                e = move_out(&s, 0);
+                REQUIRE(!name_taken(&p, ".damaged-3"));
+            }
+            const char *suffix = at == NAMED_LAST ? ".unreported-2" : ".damaged-2", *kept = journal_kept_aside(s.r.j);
             REQUIRE(e == JOURNAL_OK && kept != NULL && !strncmp(kept, "journal", 7) && !strcmp(kept + 7, suffix));
             REQUIRE(file_is(&p, suffix, left, left_n));
             back_on_disk(&s, &p, look_abcd);
@@ -1076,7 +1126,7 @@ static void t_back_aside(void)
             session_close(&s);
             /* The next start tells of the copies nobody was told of. */
             session_start(&s, pool, reserve, p.path, 0);
-            REQUIRE(s.result.status == JOURNAL_DAMAGED && s.damages == (at == NOWHERE ? 1u : 2u));
+            REQUIRE(s.result.status == JOURNAL_DAMAGED && s.damages == (at == NAMED_LAST ? 2u : 1u));
             look_undone(&s);
             session_close(&s);
             REQUIRE(still_there(&p));
@@ -1092,12 +1142,38 @@ static bool holds(session *s, const char *want)
     return false;
 }
 
-/* A kill in front of every step of both kinds of way back: the next start has
- * the image from before or the one from memory, never none, and a journal that
- * was not ours is still there. */
+/* Two starts on what a kill left, then the image goes into memory and back
+ * once more. Every start has a text, the first one tells of a whole image that
+ * did not get the name, and neither image loses a byte. fresh is the one that
+ * was on its way. */
+static bool outlives(const place *p, bool aside, const uint8_t *fresh, size_t fresh_n)
+{
+    bool whole = survives(p, fresh, fresh_n), told = whole && !survives_as_journal(p, fresh, fresh_n);
+    if (aside && !still_there(p)) return false;
+    for (int start = 0; start < 3; start++) {
+        session s;
+        session_start(&s, pool, reserve, p->path, 0);
+        journal_err status = s.result.status;
+        bool text = (status == JOURNAL_OK || status == JOURNAL_DAMAGED) && (holds(&s, "xabcd") || holds(&s, "abc"));
+        if (start == 0 && told) text = text && status == JOURNAL_DAMAGED;
+        if (text && start == 2) {
+            REQUIRE(status == JOURNAL_OK && move_in(&s) == JOURNAL_OK);
+            submit_insert(&s.r, rig_owner(&s.r), 0, "later");
+            REQUIRE(move_out(&s, 0) == JOURNAL_OK && journal_kept_aside(s.r.j) == NULL);
+        }
+        session_close(&s);
+        if (!text || (aside && !still_there(p)) || (whole && !survives(p, fresh, fresh_n))) return false;
+    }
+    return true;
+}
+
+/* A kill in front of every step of both kinds of way back. The last round has
+ * the fault planted that A40 had: it must be found. */
 static void t_back_killed(void)
 {
-    for (int aside = 0; aside < 2; aside++) {
+    enum { OURS, FOREIGN, FAULT, ROUNDS };
+    for (int round = 0; round < ROUNDS; round++) {
+        bool aside = round != OURS;
         session s;
         place p;
         if (aside) {
@@ -1113,23 +1189,162 @@ static void t_back_killed(void)
         }
         shots = 0;
         shot_of = &p;
+        aside_first = round == FAULT;
         REQUIRE(move_out(&s, 0) == JOURNAL_OK);
+        aside_first = false;
         take_shot();
         shot_of = NULL;
+        size_t n;
+        uint8_t *fresh = get_file(p.path, &n);
         session_close(&s);
-        bool new_one = false;
+        unsigned lost = 0;
         for (unsigned i = 0; i < shots; i++) {
-            bool kept = still_there(&shot[i]);
-            session_start(&s, pool, reserve, shot[i].path, 0);
-            REQUIRE(s.result.status == (aside ? JOURNAL_DAMAGED : JOURNAL_OK));
-            bool now = holds(&s, "xabcd");
-            REQUIRE(now || (!new_one && holds(&s, "abc")));
-            new_one = now;
-            session_close(&s);
-            if (aside) REQUIRE(kept && still_there(&shot[i]));
+            if (!outlives(&shot[i], aside, fresh, n)) lost++;
             place_remove(&shot[i]);
         }
-        REQUIRE(new_one && shots == (aside ? 10u : 6u)); /* two writes, sync, renames, directory, the end */
+        REQUIRE(shots == (aside ? 10u : 6u)); /* two writes, sync, renames, directory, the end */
+        REQUIRE((lost != 0) == (round == FAULT));
+        free(fresh);
+        place_remove(&p);
+    }
+}
+
+/* What an earlier session left under the working name of a way back. A copy
+ * that shows it was never finished goes. Anything else, a whole image above
+ * all, may be the only place of a text: it is kept and told of, by a start on
+ * the disk and by the next way back of a session that began in memory. */
+static uint8_t *sealed_image(size_t *n)
+{
+    session s;
+    place p = place_new();
+    session_start(&s, pool, reserve, p.path, 0);
+    a_id = rig_owner(&s.r);
+    submit_insert(&s.r, a_id, 0, "xabcd");
+    REQUIRE(move_in(&s) == JOURNAL_OK && move_out(&s, 0) == JOURNAL_OK);
+    uint8_t *bytes = get_file(p.path, n);
+    session_close(&s);
+    place_remove(&p);
+    return bytes;
+}
+static void t_leftover(void)
+{
+    enum { EMPTY, CUT_IN_A_RECORD, UNSEALED, REMOVED, WHOLE = REMOVED, FLIPPED, NOT_OURS, UNREADABLE, HOWS };
+    size_t n;
+    uint8_t *whole = sealed_image(&n);
+    REQUIRE(n > JOURNAL_PREAMBLE_BYTES + 100 && n % JOURNAL_PAGE_BYTES == 0);
+    size_t text_end = JOURNAL_PREAMBLE_BYTES + 45; /* (P) the insert alone: 32 + 8 + 5 bytes; then comes the seal */
+    for (int how = 0; how < HOWS; how++) {
+        for (int in_memory = 0; in_memory < 2; in_memory++) {
+            session s;
+            place p;
+            saving v;
+            leave_image(&p, &v);
+            plain_names = how == WHOLE;
+            uint8_t *bytes = malloc(n);
+            REQUIRE(bytes != NULL);
+            memcpy(bytes, whole, n);
+            size_t size = how == EMPTY ? 0 : how == CUT_IN_A_RECORD ? text_end - 7 : how == UNSEALED ? text_end : n;
+            if (how == FLIPPED) bytes[text_end - 7] ^= 1;
+            if (how == NOT_OURS) memset(bytes, 'q', n);
+            char name[256];
+            REQUIRE(snprintf(name, sizeof name, "%s.copy", p.path) < (int)sizeof name);
+            put_file(name, bytes, size);
+            if (how == UNREADABLE) REQUIRE(geteuid() != 0 && chmod(name, 0) == 0);
+            if (in_memory) {
+                start_in_memory(&s, &p);
+                REQUIRE(name_taken(&p, ".copy"));
+                REQUIRE(move_out(&s, 0) == JOURNAL_OK && journal_kept_aside(s.r.j) == NULL);
+                session_close(&s);
+            }
+            if (how == UNREADABLE && in_memory) {
+                REQUIRE(snprintf(name, sizeof name, "%s.unreported-1", p.path) < (int)sizeof name);
+                REQUIRE(chmod(name, 0600) == 0);
+            }
+            session_start(&s, pool, reserve, p.path, 0);
+            REQUIRE(s.result.status == (how < REMOVED ? JOURNAL_OK : JOURNAL_DAMAGED));
+            REQUIRE(s.damages == (how < REMOVED ? 0u : 1u) && holds(&s, "abcd"));
+            session_close(&s);
+            REQUIRE(!name_taken(&p, ".copy") && !name_taken(&p, ".unreported-1"));
+            REQUIRE(name_taken(&p, ".damaged-1") == (how >= REMOVED));
+            if (how >= REMOVED) {
+                REQUIRE(snprintf(name, sizeof name, "%s.damaged-1", p.path) < (int)sizeof name);
+                REQUIRE(chmod(name, 0600) == 0 && file_is(&p, ".damaged-1", bytes, size));
+            }
+            free(bytes);
+            plain_names = false;
+            place_remove(&p);
+        }
+    }
+    free(whole);
+}
+
+/* A report that was taken gives its file a last name. If that name was taken
+ * meanwhile, neither file goes. */
+static void t_report_name(void)
+{
+    for (int plain = 0; plain < 2; plain++) {
+        session s;
+        place p;
+        saving v;
+        char name[256];
+        leave_image(&p, &v);
+        plain_names = plain;
+        REQUIRE(snprintf(name, sizeof name, "%s.unreported-1", p.path) < (int)sizeof name);
+        put_file(name, "first", 5);
+        session_start(&s, pool, reserve, p.path, 0);
+        REQUIRE(s.damages == 1);
+        REQUIRE(snprintf(name, sizeof name, "%s.damaged-1", p.path) < (int)sizeof name);
+        put_file(name, "second", 6);
+        session_close(&s);
+        REQUIRE(file_is(&p, ".damaged-1", "second", 6) && file_is(&p, ".unreported-1", "first", 5));
+        plain_names = false;
+        place_remove(&p);
+    }
+}
+
+/* A failed attempt takes its own file away, not one that has its name. */
+static void t_copy_taken(void)
+{
+    session s;
+    place p = place_new();
+    session_start(&s, pool, reserve, p.path, 0);
+    a_id = rig_owner(&s.r);
+    submit_insert(&s.r, a_id, 0, "xabcd");
+    REQUIRE(move_in(&s) == JOURNAL_OK);
+    copy_taken = &p;
+    REQUIRE(move_out(&s, 0) == JOURNAL_IO && copy_taken == NULL && file_is(&p, ".copy", "stranger", 8));
+    REQUIRE(move_out(&s, 0) == JOURNAL_OK && file_is(&p, ".unreported-1", "stranger", 8));
+    back_on_disk(&s, &p, look_abcd);
+    session_close(&s);
+    place_remove(&p);
+}
+
+/* From the rename until the directory is synced the image in memory is the one
+ * that serves: nothing is typed, and nobody hears that recovery is on again.
+ * The session may also end there. */
+static void t_back_unsynced(void)
+{
+    for (int ends = 0; ends < 2; ends++) {
+        session s;
+        place p = place_new();
+        session_start(&s, pool, reserve, p.path, 0);
+        a_id = rig_owner(&s.r);
+        submit_insert(&s.r, a_id, 0, "xabcd");
+        REQUIRE(move_in(&s) == JOURNAL_OK);
+        while (journal_state(s.r.j) != JOURNAL_PARENT_PENDING) {
+            REQUIRE(journal_to_disk(s.r.j, 0) == JOURNAL_WAIT && journal_in_memory(s.r.j));
+            session_turn(&s);
+        }
+        judge_named(&p, look_abcd);
+        judge_memory(&p, look_abcd);
+        REQUIRE(journal_in_memory(s.r.j) && try_key(&s, a_id) == JOURNAL_WAIT);
+        REQUIRE(journal_to_memory(s.r.j) == JOURNAL_WAIT && journal_in_memory(s.r.j));
+        if (!ends) {
+            REQUIRE(move_out(&s, 0) == JOURNAL_OK);
+            back_on_disk(&s, &p, look_abcd);
+        }
+        session_close(&s);
+        judge_named(&p, look_abcd);
         place_remove(&p);
     }
 }
@@ -1205,7 +1420,11 @@ static void t_rotation(void)
 
 /* ---- two processes: the lock beside the image, and a kill ---- */
 
-typedef enum child_kind { CHILD_SMALL, CHILD_IN_MEMORY, CHILD_BACK } child_kind;
+/* The last three stop in the middle of a way back past a foreign journal: in
+ * front of the exchange, of the foreign image's own name, and of the sync. */
+typedef enum child_kind {
+    CHILD_SMALL, CHILD_IN_MEMORY, CHILD_BACK, CHILD_BESIDE, CHILD_EXCHANGED, CHILD_UNSYNCED, CHILDREN
+} child_kind;
 static void in_child(const place *p, int ready, child_kind kind)
 {
     work_pool *own = fixture_pool();
@@ -1234,7 +1453,16 @@ static void in_child(const place *p, int ready, child_kind kind)
     submit_insert(&s.r, a, 0, "in memory ");
     disk_full = false;
     REQUIRE(journal_request_result(q).status == JOURNAL_OK);
-    if (kind == CHILD_BACK) REQUIRE(move_out(&s, 0) == JOURNAL_OK);
+    REQUIRE(write(ready, &a, sizeof a) == sizeof a);
+    if (kind >= CHILD_BESIDE) {
+        char other[256];
+        REQUIRE(snprintf(other, sizeof other, "%s/other", p->dir) < (int)sizeof other);
+        put_file(other, "foreign", 7);
+        REQUIRE(rename(other, p->path) == 0);
+        stopped = ready;
+        stop_step = 4 + (int)(kind - CHILD_BESIDE); /* two writes, the sync and the first rename */
+    }
+    if (kind != CHILD_IN_MEMORY) REQUIRE(move_out(&s, 0) == JOURNAL_OK && kind == CHILD_BACK);
     REQUIRE(write(ready, &a, sizeof a) == sizeof a);
     for (;;) pause();
 }
@@ -1254,13 +1482,18 @@ static pid_t child(const place *p, int out[2], child_kind kind)
 static void look_back(session *t) { REQUIRE(says(t, a_id, "in memory abcd")); }
 static void t_two_processes(void)
 {
-    place p[2] = {place_new(), place_new()};
-    int from[2][2], status = 0;
-    pid_t pid[2];
-    for (int i = 0; i < 2; i++) pid[i] = child(&p[i], from[i], i ? CHILD_BACK : CHILD_IN_MEMORY);
+    place p[CHILDREN];
+    int from[CHILDREN][2], status = 0;
+    pid_t pid[CHILDREN];
+    for (child_kind i = CHILD_IN_MEMORY; i < CHILDREN; i++) {
+        p[i] = place_new();
+        pid[i] = child(&p[i], from[i], i);
+    }
     pool = fixture_pool(); /* only now: a process with threads cannot fork under TSan */
-    for (int i = 0; i < 2; i++) {
-        REQUIRE(read(from[i][0], &a_id, sizeof a_id) == sizeof a_id); /* it is in memory now, or back */
+    for (child_kind i = CHILD_IN_MEMORY; i < CHILDREN; i++) {
+        uint64_t there;
+        REQUIRE(read(from[i][0], &a_id, sizeof a_id) == sizeof a_id && read(from[i][0], &there, sizeof there) == sizeof there);
+        /* It is where it should be. A second editor gets no further than this. */
         os_dir dir;
         os_file lock;
         REQUIRE(os_dir_open(&dir, p[i].dir) == OS_OK);
@@ -1268,7 +1501,19 @@ static void t_two_processes(void)
         REQUIRE(os_file_try_lock(&lock, OS_LOCK_EXCLUSIVE) == OS_E_BUSY);
         REQUIRE(kill(pid[i], SIGKILL) == 0 && waitpid(pid[i], &status, 0) == pid[i] && WIFSIGNALED(status));
         REQUIRE(os_file_try_lock(&lock, OS_LOCK_EXCLUSIVE) == OS_OK);
-        judge_named(&p[i], i ? look_back : look_abc);
+        if (i == CHILD_BESIDE) {
+            size_t n;
+            char name[256];
+            REQUIRE(file_is(&p[i], "", "foreign", 7));
+            REQUIRE(snprintf(name, sizeof name, "%s.unreported-1", p[i].path) < (int)sizeof name);
+            uint8_t *bytes = get_file(name, &n);
+            judge_bytes(&p[i], bytes, n, look_back);
+            free(bytes);
+        } else {
+            judge_named(&p[i], i == CHILD_IN_MEMORY ? look_abc : look_back);
+            REQUIRE(file_is(&p[i], ".unreported-1", "foreign", 7) == (i == CHILD_EXCHANGED));
+            REQUIRE(file_is(&p[i], ".damaged-1", "foreign", 7) == (i == CHILD_UNSYNCED));
+        }
         os_file_close(&lock);
         os_dir_close(&dir);
         close(from[i][0]);
@@ -1294,7 +1539,7 @@ int main(void)
         {"start", t_start}, {"start_damaged", t_start_damaged}, {"start_absent", t_start_absent},
         {"start_copies", t_start_copies}, {"start_refused", t_start_refused},
         {"back_fails", t_back_fails}, {"back_rename", t_back_rename}, {"back_aside", t_back_aside},
-        {"back_killed", t_back_killed}, {"rotation", t_rotation},
+        {"back_killed", t_back_killed}, {"leftover", t_leftover}, {"report_name", t_report_name}, {"back_unsynced", t_back_unsynced}, {"copy_taken", t_copy_taken}, {"rotation", t_rotation},
     };
     const char *only = getenv("ONLY");
     REQUIRE(piece_reserve_create(&reserve) == PIECE_OK);

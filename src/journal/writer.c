@@ -166,14 +166,16 @@ typedef enum writeback_state { WRITEBACK_INTACT, WRITEBACK_LOST } writeback_stat
 /* The one image switch there is: a worker builds journal.candidate, the UI
  * renames it over the named image and routes to it, a worker syncs the
  * directory. From BUILT on this order is fixed; before it all can be dropped.
- * A candidate in memory has no name: it serves from BUILT on, and that is all. */
+ * A candidate in memory has no name: it serves from BUILT on, and that is all.
+ * One out of memory serves last, once its directory is synced: until then the
+ * image in memory is the only one that surely holds everything. */
 typedef enum switch_state {
     SWITCH_IDLE,
     SWITCH_BUILDING,        /* a worker holds the candidate */
     SWITCH_BUILT,           /* ready to be renamed */
     SWITCH_FAILED,          /* no candidate came of it; to be reported */
     SWITCH_NAME_UNKNOWN,    /* the rename failed, and the name cannot be seen */
-    SWITCH_PARENT,          /* the new image serves, its directory is not synced */
+    SWITCH_PARENT,          /* the new image has the name, its directory is not synced */
     SWITCH_PARENT_RUNNING,  /* a worker syncs it */
     SWITCH_PARENT_FAILED    /* the same, and the last attempt failed; to be reported */
 } switch_state;
@@ -201,7 +203,7 @@ struct journal {
     char leaf[OS_NAME_MAX];
     switch_state switching;
     image_place place;              /* of image */
-    candidate *candidate;           /* BUILDING to NAME_UNKNOWN */
+    candidate *candidate;           /* BUILDING to NAME_UNKNOWN; out of memory to the end */
     /* While the image is in memory: the files under its name that this session
      * took over whole. The second is one whose rename could not be seen. */
     os_identity ours[2];
@@ -789,8 +791,8 @@ static void switch_settled(journal *j)
 static void switch_route(journal *j)
 {
     candidate *c = j->candidate;
-    if (c->to == IMAGE_ON_DISK) j->ours[1] = (os_identity){0};
-    else if (j->place == IMAGE_ON_DISK) j->ours[0] = j->inode;
+    bool settled = c->to == IMAGE_IN_MEMORY || j->place == IMAGE_IN_MEMORY; /* no name, or one that is synced */
+    if (c->to == IMAGE_IN_MEMORY && j->place == IMAGE_ON_DISK) j->ours[0] = j->inode;
     os_file_close(&j->image);
     j->image = c->file;
     c->file = (os_file)OS_FILE_INIT;
@@ -802,7 +804,6 @@ static void switch_route(journal *j)
     j->end.image_epoch++;
     j->end.file_end = c->file_end;
     j->durable.image_epoch = j->end.image_epoch;
-    if (j->place == IMAGE_IN_MEMORY) j->durable = (journal_position){.image_epoch = j->end.image_epoch}; /* of the disk */
     for (size_t i = 0; i < j->owners; i++) {
         owner *who = (owner *)(void *)j->owner_table.base + i;
         who->boundary = carried(j, who->boundary);
@@ -821,10 +822,8 @@ static void switch_route(journal *j)
     j->barrier_state = BARRIER_IDLE;
     j->place = c->to;
     candidate_drop(j);
-    switch (j->place) {
-    case IMAGE_ON_DISK: j->switching = SWITCH_PARENT; return;
-    case IMAGE_IN_MEMORY: switch_settled(j); return;
-    }
+    if (settled) switch_settled(j);
+    else j->switching = SWITCH_PARENT;
 }
 
 /* The rotation is over without a new image; the old one never stopped. */
@@ -865,9 +864,9 @@ static void switch_look(journal *j)
     if (j->switching == SWITCH_FAILED) j->candidate->verdict = JOURNAL_IO;
 }
 
-/* The same for an image out of memory. Whatever comes of it, the one in memory
- * can go on: under the name is then a true earlier state, or a file that was
- * never this session's. */
+/* An image out of memory gets its name, and the one in memory serves until the
+ * directory is synced. Whatever comes of it, that one can go on: under the name
+ * is then a true earlier state, or a file that was never this session's. */
 static void switch_return(journal *j)
 {
     char name[OS_NAME_MAX];
@@ -879,14 +878,16 @@ static void switch_return(journal *j)
         if (c->err != OS_OK) j->way_back = WAY_CLOSED;
     } else if (c->err == OS_OK || c->err == OS_E_NOENT) {
         j->ours[0] = st.id;
-        journal_candidate_name(j->leaf, name);
+        journal_candidate_name(j->leaf, c->kind, name);
         c->err = os_rename_at(&j->dir, name, &j->dir, j->leaf, OS_RENAME_REPLACE);
         os_err seen = c->err == OS_OK ? OS_OK : os_stat_at(&j->dir, j->leaf, OS_STAT_NOFOLLOW, &st);
         if (seen != OS_OK) j->ours[1] = c->inode;
         else if (os_identity_equal(&st.id, &c->inode)) c->err = OS_OK;
     }
-    if (c->err == OS_OK) switch_route(j);
-    else j->switching = SWITCH_FAILED;
+    j->switching = c->err == OS_OK ? SWITCH_PARENT : SWITCH_FAILED;
+    if (c->err != OS_OK) return;
+    j->ours[0] = c->inode;
+    j->ours[1] = (os_identity){0};
 }
 
 static void switch_rename(journal *j)
@@ -900,7 +901,7 @@ static void switch_rename(journal *j)
         switch_return(j);
         return;
     }
-    journal_candidate_name(j->leaf, name);
+    journal_candidate_name(j->leaf, j->candidate->kind, name);
     j->candidate->err = os_rename_at(&j->dir, name, &j->dir, j->leaf, OS_RENAME_REPLACE);
     if (j->candidate->err == OS_OK) switch_route(j);
     else switch_look(j);
@@ -1018,7 +1019,10 @@ journal_err journal_to_memory(journal *j)
         j->writeback = WRITEBACK_LOST;
         break;
     case SWITCH_PARENT:
-    case SWITCH_PARENT_FAILED: j->fallback = SWITCH_PARENT; break;
+    case SWITCH_PARENT_FAILED:
+        if (j->place == IMAGE_IN_MEMORY) return JOURNAL_WAIT; /* the way back, up to its end */
+        j->fallback = SWITCH_PARENT;
+        break;
     case SWITCH_BUILDING:
     case SWITCH_BUILT:
     case SWITCH_PARENT_RUNNING: return JOURNAL_WAIT;
@@ -1768,15 +1772,22 @@ static void serve_syncs(journal *j, os_err err)
     }
 }
 
-/* The directory is synced: the image has its name for good. */
+/* The directory is synced: the image has its name for good. Only now one in
+ * memory is let go. If not, it serves on as after any failed way back. */
 static void parent_received(journal *j)
 {
     ASSERT(j->switching == SWITCH_PARENT_RUNNING);
-    if (j->parent.err != OS_OK) {
-        j->switching = SWITCH_PARENT_FAILED;
+    switch (j->place) {
+    case IMAGE_ON_DISK:
+        if (j->parent.err == OS_OK) switch_settled(j);
+        else j->switching = SWITCH_PARENT_FAILED;
+        return;
+    case IMAGE_IN_MEMORY:
+        j->candidate->err = j->parent.err;
+        if (j->parent.err == OS_OK) switch_route(j);
+        else j->switching = SWITCH_FAILED;
         return;
     }
-    switch_settled(j);
 }
 
 static void barrier_received(journal *j)

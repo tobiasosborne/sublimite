@@ -21,6 +21,7 @@ typedef struct outside {
     uint32_t taken, let_go; /* the damage report: L5 has it, and has released it */
 } outside;
 static outside *out;
+static unsigned copies_kept;
 
 /* ---- the editor's half: text in memory, told after the record ---- */
 typedef struct editor {
@@ -355,6 +356,12 @@ static bool line_is(session *s, unsigned b, const line *l)
     return found ? found->tree && tree_is(found->tree, l->at, l->n) : l->n == 0;
 }
 
+static void lines_are_told(session *s)
+{
+    for (unsigned b = 0; b < BUFFERS; b++)
+        REQUIRE(line_is(s, b, &out->told[b]) || (out->under_way[b] && line_is(s, b, &out->next[b])));
+}
+
 /* One life and what it left. False once the kill step lies past the end. */
 static bool one_kill(trace *run, uint64_t seed, harm how, uint32_t at, moment when)
 {
@@ -404,15 +411,28 @@ static bool one_kill(trace *run, uint64_t seed, harm how, uint32_t at, moment wh
     work_pool *pool = fixture_pool();
     session s;
     session_start(&s, pool, reserve, p.path, 0);
-    /* Damage is reported, once, by every start until a session has had it. */
+    /* Damage is reported, once, by every start until a session has had it. So
+     * is a finished copy of an image whose writeback was lost, if the kill came
+     * before its rename: it may hold more than that image (v2-a9c). It must be
+     * whole then, with all that was told. */
     const bool damaged = s.result.status == JOURNAL_DAMAGED;
     REQUIRE((damaged || s.result.status == JOURNAL_OK) && s.damages == damaged);
-    if (damaged) REQUIRE(how == FLIPPED && !out->let_go && s.image_size == size && !memcmp(s.image, original, size));
+    const bool copy = damaged && how == SOUND;
+    if (copy) REQUIRE(run == run_lost);
+    else if (damaged) REQUIRE(how == FLIPPED && !out->let_go && s.image_size == size && !memcmp(s.image, original, size));
     else REQUIRE(how != FLIPPED || out->taken);
-    for (unsigned b = 0; b < BUFFERS; b++)
-        REQUIRE(line_is(&s, b, &out->told[b]) || (out->under_way[b] && line_is(&s, b, &out->next[b])));
+    lines_are_told(&s);
     session_close(&s);
     if (damaged) REQUIRE(access(s.name, F_OK) == 0);
+    if (copy) {
+        char kept[256];
+        REQUIRE(snprintf(kept, sizeof kept, "%s", s.name) < (int)sizeof kept);
+        session_start(&s, pool, reserve, kept, 0);
+        REQUIRE(s.result.status == JOURNAL_OK);
+        lines_are_told(&s);
+        session_close(&s);
+        copies_kept++;
+    }
     free(original);
     work_pool_shutdown(pool);
     free(pool);
@@ -448,6 +468,7 @@ int main(void)
         names_late = true;
         every_step("lost_machine", run_lost, 0, SOUND);
         names_late = false;
+        REQUIRE(copies_kept > 0); /* the kill did come there */
     }
     if (RUN("rotate")) every_step("rotate", run_rotate, 0, SOUND);
     if (RUN("rotate_machine")) {

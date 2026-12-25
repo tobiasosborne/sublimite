@@ -1437,17 +1437,18 @@ journal_err journal_to_memory(journal *j);
 bool journal_in_memory(const journal *j);
 
 /* The way back: a worker copies the image out of memory beside the journal,
- * the UI gives it the journal's name, and a worker syncs the directory. What
- * was typed meanwhile is in it, and everything goes on as after the way in.
+ * the UI gives it the journal's name, and a worker syncs the directory. Only
+ * then the image in memory is let go. What was typed meanwhile is in the new
+ * one, and everything goes on as after the way in.
  * Call it again until it does not say WAIT; typing waits as long.
  *
  * OK: the image is on the disk, and DURABLE means that again. Whatever else
  * it says it says once, and the next call tries again. LIMIT: the disk has no
  * room for the image and spare bytes more, and nothing was written. NOMEM: no
- * memory for the attempt. IO: is journal_in_memory still true, then nothing has
- * changed, but the whole image may have been written for it, so leave time
- * before the next call. Is it false, then only the directory does not sync:
- * typing waits until a call says OK or journal_to_memory has moved the image.
+ * memory for the attempt. IO: the image in memory serves on, but the whole of
+ * it may have been written for nothing, so leave time before the next call. The
+ * file under the name may already be the new one, if only the directory did not
+ * sync: a true earlier state like the one before it.
  *
  * The file under the name is replaced only if this session has taken over all
  * it holds. Any other one gets a name of its own beside the journal, in the
@@ -1457,7 +1458,8 @@ bool journal_in_memory(const journal *j);
  */
 journal_err journal_to_disk(journal *j, uint64_t spare);
 /* The name, in the journal's directory, that a file under the journal's name
- * got on the way back, for the user to be told. NULL: none had to. */
+ * got on the way back, for the user to be told, also after an IO. NULL: none
+ * had to. */
 const char *journal_kept_aside(const journal *j);
 
 /* The shared dispatcher routes immutable messages here, including stale

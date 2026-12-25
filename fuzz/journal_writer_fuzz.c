@@ -70,13 +70,13 @@ os_err __wrap_os_file_memory(os_file *out)
 os_err __wrap_os_file_open_at(os_file *out, const os_dir *dir, const char *name, unsigned flags)
 {
     (void)dir;
-    REQUIRE((flags & OS_OPEN_CREATE) && !strcmp(name, "journal.new"));
+    REQUIRE((flags & OS_OPEN_CREATE) && !strcmp(name, flags & OS_OPEN_EXCL ? "journal.copy" : "journal.new"));
     return __wrap_os_file_memory(out);
 }
 os_err __wrap_os_rename_at(const os_dir *a, const char *from, const os_dir *b, const char *to, os_rename_mode m)
 {
     (void)a, (void)b;
-    REQUIRE(m == OS_RENAME_REPLACE && !strcmp(from, "journal.new") && !strcmp(to, "journal"));
+    REQUIRE(m == OS_RENAME_REPLACE && (!strcmp(from, "journal.new") || !strcmp(from, "journal.copy")) && !strcmp(to, "journal"));
     return OS_OK;
 }
 os_err __wrap_os_stat_at(const os_dir *dir, const char *name, unsigned flags, os_stat *st)

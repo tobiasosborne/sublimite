@@ -271,6 +271,80 @@ static os_err find_copies(journal_recovery *r)
     return OS_OK;
 }
 
+/* from gets the name to, which must be free. The session's lock covers all the
+ * journal's names, so where the filesystem cannot check it in the same step, a
+ * look before it is enough. */
+static os_err move_free(const os_dir *dir, const char *from, const char *to)
+{
+    os_stat st;
+    os_err e = os_rename_at(dir, from, dir, to, OS_RENAME_NOREPLACE);
+    if (e != OS_E_NOTSUP) return e;
+    e = os_stat_at(dir, to, OS_STAT_NOFOLLOW, &st);
+    if (e == OS_E_NOENT) return os_rename_at(dir, from, dir, to, OS_RENAME_REPLACE);
+    return e == OS_OK ? OS_E_EXIST : e;
+}
+
+/* from gets the first free name "<leaf><suffix>N", left in to. */
+static os_err take_number(const os_dir *dir, const char *from, const char *leaf, const char *suffix,
+                          char to[OS_NAME_MAX])
+{
+    os_err e = OS_E_EXIST;
+    for (uint32_t n = 1; n && e == OS_E_EXIST; n++) {
+        put_number(put(put(to, leaf), suffix), n);
+        e = move_free(dir, from, to);
+    }
+    return e;
+}
+
+/* Do these bytes prove that the copy was never finished? A finished one is
+ * whole records and ends sealed. */
+static bool copy_is_unfinished(const uint8_t *p, size_t n)
+{
+    journal_preamble head;
+    uint64_t sequence = 0;
+    if (!n) return true;
+    if (journal_preamble_decode(p, n, &head) != JOURNAL_CODEC_OK) return false;
+    size_t at = JOURNAL_PREAMBLE_BYTES;
+    for (journal_frame f; at < n; at += f.total_len) {
+        uint64_t stream = at - JOURNAL_PREAMBLE_BYTES;
+        if (journal_record_decode(p + at, n - at, stream, sequence + 1, &f) != JOURNAL_CODEC_OK)
+            return tail_is_torn(p + at, n - at, stream, sequence + 1);
+        if (f.type != JOURNAL_REC_PAD) sequence = f.sequence;
+    }
+    return journal_pad_length(at - JOURNAL_PREAMBLE_BYTES) != 0;
+}
+
+/* What cannot be read proves nothing. */
+static bool file_is_unfinished(const os_dir *dir, const char *name)
+{
+    os_file f = OS_FILE_INIT;
+    os_stat st;
+    base_arena memory = {0};
+    if (os_file_open_at(&f, dir, name, OS_OPEN_READ | OS_OPEN_NOFOLLOW | OS_OPEN_NONBLOCK) != OS_OK) return false;
+    bool regular = os_file_stat(&f, &st) == OS_OK && st.kind == OS_KIND_FILE, yes = regular && !st.size;
+    if (regular && st.size && st.size <= SIZE_MAX && !base_arena_init(&memory, (size_t)st.size)) {
+        size_t n = (size_t)st.size, at = 0;
+        uint8_t *bytes = base_arena_alloc(&memory, n, 1);
+        for (size_t got = 1; got && at < n; at += got)
+            if (os_file_pread(&f, bytes + at, n - at, at, &got) != OS_OK) got = 0;
+        yes = at == n && copy_is_unfinished(bytes, n);
+        base_arena_free(&memory);
+    }
+    os_file_close(&f);
+    return yes;
+}
+
+os_err journal_copy_settle(const os_dir *dir, const char *leaf)
+{
+    char name[OS_NAME_MAX], kept[OS_NAME_MAX];
+    os_stat st;
+    journal_candidate_name(leaf, CANDIDATE_COPY, name);
+    os_err e = os_stat_at(dir, name, OS_STAT_NOFOLLOW, &st);
+    if (e != OS_OK) return e == OS_E_NOENT ? OS_OK : e;
+    if (file_is_unfinished(dir, name)) return os_unlink_at(dir, name);
+    return take_number(dir, name, leaf, ".unreported-", kept);
+}
+
 /* Keeps the whole image as an unreported copy, unless a start that died after
  * the copy has kept it already. */
 static os_err set_aside(journal_recovery *r, const char *working)
@@ -282,7 +356,7 @@ static os_err set_aside(journal_recovery *r, const char *working)
         os_err e = write_whole(&r->dir, working, r->image, r->size, &copy);
         os_file_close(&copy);
         if (e == OS_OK)
-            e = os_rename_at(&r->dir, working, &r->dir, unreported(r, (uint32_t)n + 1, leaf), OS_RENAME_REPLACE);
+            e = move_free(&r->dir, working, unreported(r, (uint32_t)n + 1, leaf));
         if (e != OS_OK) return e;
         r->asides[n].image = r->image;
         r->asides[n].size = r->size;
@@ -292,32 +366,20 @@ static os_err set_aside(journal_recovery *r, const char *working)
 }
 
 /* Last one first, so that a stop part way leaves no gap in front of a copy
- * still to report. What fails here is reported again. */
+ * still to report. What fails here is reported again, also where a way back
+ * has taken the promised name for another file meanwhile. */
 void journal_recovery_reported(journal_recovery *r)
 {
     char leaf[OS_NAME_MAX];
     if (r->to == IMAGE_IN_MEMORY) return; /* the image was reported under its own name */
     for (size_t i = r->aside_count; i-- > 0;)
-        if (os_rename_at(&r->dir, unreported(r, (uint32_t)i + 1, leaf), &r->dir, leaf_of(r->asides[i].name),
-                         OS_RENAME_REPLACE) != OS_OK) return;
+        if (move_free(&r->dir, unreported(r, (uint32_t)i + 1, leaf), leaf_of(r->asides[i].name)) != OS_OK) return;
 }
 
-static bool has_name(const os_dir *dir, const char *name, const os_identity *id)
+bool journal_has_name(const os_dir *dir, const char *name, const os_identity *id)
 {
     os_stat st;
     return os_stat_at(dir, name, OS_STAT_NOFOLLOW, &st) == OS_OK && os_identity_equal(&st.id, id);
-}
-
-/* from gets the first free name "<leaf><suffix>N", left in to. */
-static os_err take_number(const os_dir *dir, const char *from, const char *leaf, const char *suffix,
-                          char to[OS_NAME_MAX])
-{
-    os_err e = OS_E_EXIST;
-    for (uint32_t n = 1; n && e == OS_E_EXIST; n++) {
-        put_number(put(put(to, leaf), suffix), n);
-        e = os_rename_at(dir, from, dir, to, OS_RENAME_NOREPLACE);
-    }
-    return e;
 }
 
 /* At a kill in front of the exchange the candidate is one more unreported
@@ -326,11 +388,11 @@ os_err journal_candidate_exchange(const os_dir *dir, const char *leaf, const os_
                                   char kept[OS_NAME_MAX])
 {
     char name[OS_NAME_MAX];
-    journal_candidate_name(leaf, name);
+    journal_candidate_name(leaf, CANDIDATE_COPY, name);
     os_err e = take_number(dir, name, leaf, ".unreported-", kept);
     if (e == OS_OK) e = os_rename_at(dir, kept, dir, leaf, OS_RENAME_EXCHANGE);
-    if (e != OS_OK && !has_name(dir, leaf, image)) {
-        if (has_name(dir, kept, image)) (void)os_unlink_at(dir, kept);
+    if (e != OS_OK && !journal_has_name(dir, leaf, image)) {
+        if (journal_has_name(dir, kept, image)) (void)os_unlink_at(dir, kept);
         kept[0] = 0;
         return e;
     }
@@ -389,10 +451,12 @@ void journal_recovery_settle(journal_recovery *r)
         return;
     }
     (void)put(put(working, leaf_of(r->path)), ".new");
-    /* What a switch of images left that never got the name. */
+    /* What a rotation or a start left that never got the name: the name holds
+     * all of it (rotate.h). */
     (void)os_unlink_at(&r->dir, working);
     (void)parent_of(r->path, parent);
     os_err e = os_dir_open(&r->home, parent);
+    if (e == OS_OK) e = journal_copy_settle(&r->dir, leaf_of(r->path));
     if (e == OS_OK) e = find_copies(r);
     switch (r->verdict) {
     case IMAGE_DAMAGED:

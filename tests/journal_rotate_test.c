@@ -221,7 +221,9 @@ static bool no_leftover(const place *p)
 {
     char name[256];
     REQUIRE(snprintf(name, sizeof name, "%s.new", p->path) < (int)sizeof name);
-    return access(name, F_OK) != 0;
+    bool none = access(name, F_OK) != 0;
+    REQUIRE(snprintf(name, sizeof name, "%s.copy", p->path) < (int)sizeof name);
+    return none && access(name, F_OK) != 0;
 }
 
 static uint64_t judged_a, judged_b;
