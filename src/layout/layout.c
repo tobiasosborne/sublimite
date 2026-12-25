@@ -85,12 +85,12 @@ typedef struct row_table {
 typedef enum { PH_IDLE, PH_MOTION, PH_BAND, PH_PLACE, PH_RANK, PH_EMIT,
                PH_VALIDATE, PH_CANDIDATE } layout_phase;
 typedef enum { BAND_TARGET, BAND_BEFORE, BAND_AFTER, BAND_DONE } band_phase;
-typedef enum { PORT_IDLE, PORT_ROW, PORT_JUMP, PORT_COLUMN } port_phase;
+typedef enum { PORT_IDLE, PORT_LOCATE, PORT_BOUNDARY, PORT_PROJECT } port_phase;
 typedef struct port_cursor {
     viewport_request request;
     port_phase phase;
     uint64_t byte, distance;
-    bool trailing, backward;
+    bool trailing, backward, known, synthetic;
     row_plan plan;
 } port_cursor;
 
@@ -290,7 +290,7 @@ static bool read_async(layout *l, read_kind kind, uint64_t point, size_t length)
             l->error = l->job.result;
             return false;
         }
-        if (l->job.kind == kind && l->job.point == point &&
+        if (l->job.kind == kind && l->job.point == point && l->job.length == length &&
             (kind == READ_BYTES || l->job.source.rank_serial == l->input.source.rank_serial))
             return true;
         l->io = IO_IDLE;
@@ -740,6 +740,173 @@ static display_line *owning_line(layout *l, uint64_t point, bool trailing, size_
     return d;
 }
 
+static bool owns(viewport_row_cert r, uint64_t t, bool trailing)
+{
+    return t >= r.byte && (t < r.next || (trailing && t == r.next && r.end == r.next));
+}
+
+/* Return the cluster containing byte, or the boundary at drawable end. */
+static uint32_t at_byte(const display_line *d, uint64_t byte)
+{
+    uint32_t lo = 0, hi = d->count;
+    while (lo < hi) {
+        uint32_t mid = lo + (hi - lo + 1) / 2;
+        if (d->byte + d->units[mid].byte <= byte)
+            lo = mid;
+        else
+            hi = mid - 1;
+    }
+    return lo;
+}
+
+static uint64_t at_column(const display_line *d, viewport_row_cert r, uint64_t x)
+{
+    if (x < r.indent)
+        return r.byte;
+    uint64_t col = x - r.indent;
+    col = col > UINT64_MAX - r.col ? UINT64_MAX : col + r.col;
+    uint32_t lo = at_byte(d, r.byte), hi = at_byte(d, r.end);
+    while (lo < hi) {
+        uint32_t mid = lo + (hi - lo) / 2;
+        if (d->units[mid].col < col)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    if (d->units[lo].col > col && d->byte + d->units[lo].byte > r.byte)
+        --lo;
+    return d->byte + d->units[lo].byte;
+}
+
+/* A neighbor stays on the same display-line plan until its displacement
+ * crosses a display-line boundary. Crossing a line skips its row count. */
+static viewport_progress row_query(layout *l, const viewport_request *q, size_t *credit,
+                                   viewport_evidence *e)
+{
+    port_cursor *p = &l->port;
+    if (p->phase == PORT_IDLE) {
+        *p = (port_cursor){.request = *q, .phase = PORT_LOCATE};
+        switch (q->kind) {
+        case VP_ROW:
+            p->byte = q->as.row.byte;
+            p->trailing = q->as.row.trailing;
+            break;
+        case VP_NEIGHBOR: {
+            int64_t delta = q->as.neighbor.displacement;
+            p->byte = q->as.neighbor.byte;
+            p->trailing = q->as.neighbor.trailing;
+            p->backward = delta < 0;
+            p->distance = delta < 0 ? (uint64_t)(-(delta + 1)) + 1 : (uint64_t)delta;
+            break;
+        }
+        case VP_COLUMN:
+            p->byte = q->as.column.row_byte;
+            break;
+        case VP_WINDOW: case VP_LOGICAL_RANK: case VP_LOGICAL_START:
+            ASSERT(false);
+            break;
+        }
+    }
+    while (*credit) {
+        switch (p->phase) {
+        case PORT_LOCATE: case PORT_BOUNDARY: {
+            bool boundary = p->phase == PORT_BOUNDARY;
+            display_line *d = boundary
+                ? load_line(l, p->byte, p->known, p->synthetic, credit)
+                : owning_line(l, p->byte, p->trailing, credit);
+            if (!d)
+                return VP_MORE;
+            uint32_t rows = 1, depth = 1, i = 0;
+            if (l->wrap) {
+                uint64_t target = boundary && p->backward ? d->end : p->byte;
+                if (!summaries(d, l->input.geometry.tab_cols, UINT64_MAX, 0, credit) ||
+                    !table(l, d, target, p->trailing, credit))
+                    return VP_MORE;
+                rows = l->entries[0].depth;
+                depth = boundary ? (p->backward ? 1 : rows) : l->entries[0].target;
+                ASSERT(depth <= rows);
+            }
+            uint32_t available = p->backward ? rows - depth : depth - 1;
+            if (p->distance > available && (p->backward ? d->byte != 0 : d->next != UINT64_MAX)) {
+                if (!*credit)
+                    return VP_MORE;
+                --*credit;
+                p->distance -= (uint64_t)available + 1;
+                p->byte = p->backward ? d->byte - 1 : d->next;
+                p->known = !p->backward;
+                p->synthetic = d->next_synthetic;
+                p->phase = PORT_BOUNDARY;
+                break;
+            }
+            uint32_t delta = (uint32_t)minimum(p->distance, available);
+            depth = p->backward ? depth + delta : depth - delta;
+            if (l->wrap && depth != rows && !jump(l, depth, &i, credit))
+                return VP_MORE;
+            if (!*credit)
+                return VP_MORE;
+            --*credit;
+            p->plan = plan_at(l, d, i);
+            p->phase = PORT_PROJECT;
+            break;
+        }
+        case PORT_PROJECT: {
+            viewport_row_cert r = p->plan.cert;
+            display_line *d = load_line(l, r.line_start, true, r.approximate, credit);
+            if (!d)
+                return VP_MORE;
+            if (q->kind == VP_ROW) {
+                uint64_t t = minimum(r.end, q->as.row.byte);
+                if (!summaries(d, l->input.geometry.tab_cols, 0, minimum(t + 1, d->end), credit))
+                    return VP_MORE;
+                uint64_t col = d->units[at_byte(d, t)].col;
+                e->screen_column = col - r.col + r.indent;
+            } else if (q->kind == VP_COLUMN) {
+                uint64_t x = q->as.column.screen_column;
+                if (!summaries(d, l->input.geometry.tab_cols, x, 0, credit))
+                    return VP_MORE;
+                e->point = at_column(d, r, x);
+            }
+            if (!*credit)
+                return VP_MORE;
+            --*credit;
+            e->row = r;
+            p->phase = PORT_IDLE;
+            return VP_DONE;
+        }
+        case PORT_IDLE:
+            break;
+        }
+    }
+    return VP_MORE;
+}
+
+static viewport_progress provider(void *ctx, const viewport_request *q, size_t *credit,
+                                  viewport_evidence *e)
+{
+    layout *l = ctx;
+    switch (q->kind) {
+    case VP_ROW: case VP_NEIGHBOR: case VP_COLUMN:
+        return row_query(l, q, credit, e);
+    case VP_WINDOW: {
+        const uint8_t *bytes;
+        uint64_t point = q->as.window.byte;
+        size_t n = window(l, point, credit, &bytes);
+        n = (size_t)minimum(n, *credit);
+        if (!n)
+            return VP_MORE;
+        *credit -= n;
+        *e = (viewport_evidence){.bytes = bytes, .off = point, .len = n};
+        return VP_DONE;
+    }
+    case VP_LOGICAL_RANK: case VP_LOGICAL_START: {
+        bool rank = q->kind == VP_LOGICAL_RANK;
+        uint64_t point = rank ? q->as.logical_rank.byte : q->as.logical_start.line;
+        return logical(l, rank ? READ_RANK : READ_START, point, credit, e) ? VP_DONE : VP_MORE;
+    }
+    }
+    return VP_MORE;
+}
+
 /* Retain a contiguous band. The first jump lands on the retained suffix,
  * and only its actual row intervals are enumerated. */
 static bool band_group(layout *l, display_line *d, uint32_t depth, uint32_t at,
@@ -880,7 +1047,7 @@ static void place(layout *l)
         uint32_t last = l->middle - (uint32_t)minimum(l->middle - l->first, margin + partial);
         uint64_t origin = l->answer.top.byte;
         uint32_t original = find_band(l, origin);
-        if (origin < l->band[l->first].cert.byte) {
+        if (!owns(l->band[l->first].cert, origin, false) && origin < l->band[l->first].cert.byte) {
             /* A nearby typing burst keeps its rebased origin. A farther
              * edit lands on its target, as in the pinned follow. */
             top = l->input.update == LAYOUT_EDIT ? last : first;
@@ -937,6 +1104,18 @@ layout_result layout_begin(layout *l, const layout_input *in)
     if (!l || !in || l->closed || !in->source.snapshot || l->attempt == UINT64_MAX ||
         l->serial == UINT64_MAX)
         return LAYOUT_STALE;
+    if (in->update == LAYOUT_RELABEL && l->rank_wait) {
+        if (!key_equal(l->input.intent.key, in->intent.key) ||
+            l->input.intent.serial != in->intent.serial ||
+            in->source.rank_serial <= l->input.source.rank_serial ||
+            piece_length(piece_snapshot_view(in->source.snapshot)) != l->length)
+            return LAYOUT_STALE;
+        piece_snapshot_retain(in->source.snapshot);
+        piece_snapshot_release(l->input.source.snapshot);
+        l->input.source = in->source;
+        l->rank_wait = false;
+        return LAYOUT_READY;
+    }
     layout_result result = configure(l, in);
     if (result != LAYOUT_READY)
         return result;
@@ -1010,9 +1189,19 @@ layout_result layout_step(layout *l, size_t credit, viewport_answer *answer, lay
         case PH_IDLE:
             return LAYOUT_STALE;
         case PH_MOTION: {
-            viewport_progress progress = viewport_motion_step(l->motion, NULL, &credit, &l->answer);
-            if (progress != VP_DONE)
+            if (l->rank_wait)
                 return LAYOUT_MORE;
+            viewport_port port = {.ctx = l, .query = provider};
+            viewport_progress progress = viewport_motion_step(l->motion, &port, &credit, &l->answer);
+            if (progress != VP_DONE) {
+                l->rank_wait = progress == VP_WAIT;
+                goto yield;
+            }
+            if (!viewport_plan(l->answer.top, l->frame.width_px, l->frame.height_px, l->frame.row_px,
+                               &l->frame) || l->frame.layout_rows > l->limits.rows) {
+                l->error = LAYOUT_CAPACITY;
+                goto yield;
+            }
             l->band_follow = follow_action(l->input.intent.action);
             l->band_point = l->band_follow ? l->answer.selection.caret : l->answer.top.byte;
             l->middle = l->frame.layout_rows ? l->frame.layout_rows - 1 : 0;

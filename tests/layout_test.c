@@ -173,6 +173,53 @@ static void compare_flat(layout *l, piece_reserve *reserve, const uint8_t *bytes
     piece_snapshot_release(snapshot);
 }
 
+static void motion_cases(layout *l, piece_reserve *reserve)
+{
+    const uint8_t bytes[] = "ab cd ef\r\n\tX\n\xc2\xa2Z\n";
+    piece_tree *tree;
+    piece_snapshot *snapshot;
+    assert(piece_open_copy(reserve, bytes, sizeof bytes - 1, &tree) == PIECE_OK);
+    assert(piece_snapshot_take(tree, &snapshot) == PIECE_OK);
+    piece_close(tree);
+    layout_input in = input_for(snapshot, 4, 0);
+    viewport_answer answer;
+    layout_view view;
+    in.intent.action = VIEWPORT_SEEK_LINE;
+    in.intent.target = 1;
+    assert(layout_begin(l, &in) == LAYOUT_READY);
+    finish(l, 1, &answer, &view);
+    assert(answer.top.byte == 10);
+    assert(layout_present(l, &view));
+
+    in.intent.action = VIEWPORT_DOWN;
+    in.intent.selection = (viewport_selection){2, 1, UINT64_MAX};
+    in.intent.extend = true;
+    ++in.intent.serial;
+    assert(layout_begin(l, &in) == LAYOUT_READY);
+    finish(l, 1, &answer, &view);
+    assert(answer.selection.caret == 5 && answer.selection.mark == 1 &&
+           answer.selection.preferred_col == 2);
+    assert(layout_present(l, &view));
+
+    in.intent.action = VIEWPORT_END;
+    in.intent.selection.caret = 1;
+    ++in.intent.serial;
+    assert(layout_begin(l, &in) == LAYOUT_READY);
+    finish(l, 1, &answer, &view);
+    assert(answer.selection.caret == 3 && answer.top.visual_end);
+    assert(layout_present(l, &view));
+
+    in.intent.action = VIEWPORT_RIGHT;
+    in.intent.selection.caret = 14; /* Inside the cent sign. */
+    in.intent.selection.mark = 14;
+    ++in.intent.serial;
+    assert(layout_begin(l, &in) == LAYOUT_READY);
+    finish(l, 1, &answer, &view);
+    assert(answer.selection.caret == 16 && answer.selection.mark == 14);
+    assert(layout_present(l, &view));
+    piece_snapshot_release(snapshot);
+}
+
 int main(void)
 {
     base_arena arena;
@@ -204,6 +251,7 @@ int main(void)
     compare_flat(l, reserve, text, n, 0, g + 1, 17);
     compare_flat(l, reserve, text, g, 0, g, 17); /* EOF on a grid. */
     free(text);
+    motion_cases(l, reserve);
     assert(layout_close(l) == LAYOUT_READY);
     piece_reserve_destroy(reserve);
     base_arena_free(&arena);
