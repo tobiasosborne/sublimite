@@ -137,6 +137,18 @@ layout_open wave2-viewport-layout-spec # Prepay stages, directories and cells.
 layout_present wave2-viewport-layout-spec # Install a matching picture.
 layout_row_at wave2-viewport-layout-spec # Borrow a certified row for paint.
 layout_step wave2-viewport-layout-spec # Advance an intent using shared credits.
+font_async_measure wave2-font-spec # Check the two-bank storage and publication grant.
+font_async_open wave2-font-spec # Prepay the owner and bind the cold ASCII sheet.
+font_async_request wave2-font-spec # Copy the newest size and font selection.
+font_async_event wave2-font-spec # Match one work completion to its physical lease.
+font_async_step wave2-font-spec # Spend UI credit on dispatch and settlement.
+font_async_paint_serial wave2-font-spec # Authenticate the paint serial at submission.
+font_async_lookup wave2-font-spec # Resolve the original key at its fixed span.
+font_async_sheet wave2-font-spec # Borrow a generation's sized sheet.
+font_async_identity wave2-font-spec # Read the current ink identity by slot.
+font_async_tile wave2-font-spec # Lend matched R8 bytes for synchronous copy.
+font_async_activate wave2-font-spec # Commit the ready bank after full submit.
+font_async_close wave2-font-spec # Cancel and physically retire the owner.
 
 # Wave 2 tab set and strip. L5 and app_paint are the callers.
 tabs_init v2-4tr.5 # L5 prepays the set.
