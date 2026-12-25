@@ -132,7 +132,7 @@ struct journal_recovery {
     size_t aside_count;
     os_dir dir, home;               /* the same directory; home becomes the writer's */
     os_file file;
-    os_identity named;              /* the file that was read; zero: none */
+    os_file named;                  /* for a start in memory: the file whose whole image was read */
     image_verdict verdict;
     base_arena image_memory, plan_memory, index_memory, aside_memory;
     const uint8_t *image;

@@ -689,7 +689,8 @@ edit (replaces the by-value sentence of A37):
     session did not take over completely: such a one exchanges names with the new image in one step and is kept as
     `.damaged-N`, replacing nothing, and the user is told its path. (Corrected 2026-12-25: "first renamed aside" left no
     journal at a kill between the two renames, and the next start began empty.) If that fails, there is no way back in this
-    session. Past an image of this session a plain rename is enough.
+    session. Past an image of this session a plain rename is enough; it is known by its inode, and kept open so
+    that no other file can get that number.
   - The directory is synced before the image in memory is let go and before the row says that recovery is on again. If that
     fails, the session stays in memory. The lock covers the journal's name throughout.
   - No start and no later copy deletes or overwrites a file beside the journal because it looks like our unfinished one. It

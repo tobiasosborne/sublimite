@@ -301,8 +301,7 @@ static void adopt(journal_recovery *r)
     if (r->verdict == IMAGE_TORN && r->to == IMAGE_ON_DISK) /* in memory there is no tail */
         r->native_error = os_file_set_size(&r->file, r->plan.prefix.valid_bytes);
     r->status = r->native_error == OS_OK ? journal_writer_adopt(r->j, &r->file, r->to) : JOURNAL_IO;
-    if (r->status == JOURNAL_OK) journal_writer_name(
-        r->j, &r->home, journal_recovery_leaf(r), r->verdict == IMAGE_DAMAGED ? (os_identity){0} : r->named);
+    if (r->status == JOURNAL_OK) journal_writer_name(r->j, &r->home, journal_recovery_leaf(r), &r->named);
 }
 
 /* Everything the cursor has not handed out. */
@@ -453,6 +452,7 @@ void journal_recovery_free(journal_recovery *r)
     drop_untaken(r);
     if (r->cursor != CURSOR_DAMAGE) journal_recovery_reported(r);
     os_file_close(&r->file);
+    os_file_close(&r->named);
     os_dir_close(&r->dir);
     os_dir_close(&r->home);
     base_arena_free(&r->aside_memory);
@@ -482,7 +482,7 @@ static journal_err recover_to(image_place to, journal **out, const char *path, w
     r->byte_limit = byte_limit;
     r->to = to;
     r->dir = r->home = (os_dir)OS_DIR_INIT;
-    r->file = (os_file)OS_FILE_INIT;
+    r->file = r->named = (os_file)OS_FILE_INIT;
     memcpy(r->path, path, len + 1);
     r->window = base_arena_alloc(&memory, RECOVERY_WINDOW, align);
     r->memory = memory;

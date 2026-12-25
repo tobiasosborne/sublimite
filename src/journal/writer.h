@@ -73,8 +73,8 @@ journal_err journal_writer_adopt(journal *j, os_file *image, image_place place);
 /* Takes over *dir, where the adopted image has the name leaf. Without it the
  * writer cannot put another image in its place: a lost writeback stays. For an
  * image in memory, whole is the file it was read from, if it holds everything
- * that one did; zero: no such file. */
-void journal_writer_name(journal *j, os_dir *dir, const char *leaf, os_identity whole);
+ * that one did, and is taken over too; NULL or closed: no such file. */
+void journal_writer_name(journal *j, os_dir *dir, const char *leaf, os_file *whole);
 
 /* The three steps for an image without a session. Takes over *image on OK. */
 journal_err journal_writer_open(journal **out, os_file *image,

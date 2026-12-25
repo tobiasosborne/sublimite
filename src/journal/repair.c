@@ -166,7 +166,6 @@ void journal_recovery_load(journal_recovery *r)
     if (e == OS_E_NOENT && (os_dir_is_open(&r->dir) || memory)) return; /* IMAGE_ABSENT */
     os_stat st;
     if (e == OS_OK) e = os_file_stat(&r->file, &st);
-    if (e == OS_OK) r->named = st.id;
     if (e == OS_OK && st.kind != OS_KIND_FILE) e = OS_E_INVAL;
     if (e == OS_OK) journal_recovery_read(r, st.size);
     else if (memory && e != OS_E_NOMEM) r->verdict = IMAGE_DAMAGED; /* nothing of it can be read */
@@ -411,15 +410,23 @@ static os_err new_image(journal_recovery *r, const char *working)
         bytes = preamble;
         n = sizeof preamble;
     }
-    os_file_close(&r->file);
     os_err e = OS_OK;
     switch (r->to) {
     case IMAGE_ON_DISK:
+        os_file_close(&r->file);
         e = write_whole(&r->dir, working, bytes, n, &r->file);
         if (e == OS_OK) e = os_rename_at(&r->dir, working, &r->dir, leaf_of(r->path), OS_RENAME_REPLACE);
         break;
     case IMAGE_IN_MEMORY:
+        /* All of it is in bytes: the way back may replace the file, and knows
+         * it for as long as it is open. */
+        if (r->verdict == IMAGE_DAMAGED) os_file_close(&r->file);
+        r->named = r->file;
         e = os_file_memory(&r->file);
+        if (e != OS_OK && os_file_is_open(&r->named)) { /* perhaps for want of one descriptor */
+            os_file_close(&r->named);
+            e = os_file_memory(&r->file);
+        }
         if (e == OS_OK) e = fill(&r->file, bytes, n);
         if (e == OS_E_NOSPC) e = OS_E_NOMEM; /* a machine that counts its memory strictly */
         break;

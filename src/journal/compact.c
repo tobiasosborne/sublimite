@@ -324,6 +324,7 @@ static journal_recovery *plan_of(candidate *c, const os_file *image, uint64_t si
     r->window = base_arena_alloc(&memory, RECOVERY_WINDOW, align);
     r->memory = memory;
     r->dir = r->home = (os_dir)OS_DIR_INIT;
+    r->named = (os_file)OS_FILE_INIT;
     r->file = *image; /* borrowed */
     journal_recovery_read(r, size);
     r->file = (os_file)OS_FILE_INIT;

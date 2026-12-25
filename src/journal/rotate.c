@@ -91,44 +91,52 @@ static os_err look_for_room(candidate *c)
     return c->no_room ? OS_E_NOSPC : OS_OK;
 }
 
+static os_err identify(candidate *c)
+{
+    os_stat st;
+    os_err e = os_file_stat(&c->file, &st);
+    if (e == OS_OK) c->inode = st.id;
+    return e;
+}
+
 os_err journal_candidate_create(candidate *c)
 {
     char name[OS_NAME_MAX];
+    os_err e;
     c->file = (os_file)OS_FILE_INIT;
     c->file_end = 0;
     switch (c->to) {
-    case IMAGE_IN_MEMORY: return os_file_memory(&c->file);
+    case IMAGE_IN_MEMORY:
+        e = os_file_memory(&c->file);
+        return e == OS_OK ? identify(c) : e;
     case IMAGE_ON_DISK: break;
     }
     unsigned fresh = c->kind == CANDIDATE_COPY ? OS_OPEN_EXCL : OS_OPEN_TRUNC;
     journal_candidate_name(c->leaf, c->kind, name);
-    os_err e = c->kind == CANDIDATE_COPY ? journal_copy_settle(c->dir, c->leaf) : OS_OK;
+    e = c->kind == CANDIDATE_COPY ? journal_copy_settle(c->dir, c->leaf) : OS_OK;
     if (e != OS_OK) return e;
     e = os_file_open_at(&c->file, c->dir, name, OS_OPEN_RDWR | OS_OPEN_CREATE | OS_OPEN_NOFOLLOW | fresh);
+    if (e == OS_OK) e = identify(c);
+    c->named = e == OS_OK;
     return e == OS_OK ? look_for_room(c) : e;
 }
 
 os_err journal_candidate_finish(candidate *c)
 {
-    os_stat st = {0};
     os_err e = seal(c);
-    if (e == OS_OK) e = os_file_sync(&c->file);
-    if (e == OS_OK) e = os_file_stat(&c->file, &st);
-    c->inode = st.id;
-    return e;
+    return e == OS_OK ? os_file_sync(&c->file) : e;
 }
 
 void journal_candidate_discard(candidate *c)
 {
     char name[OS_NAME_MAX];
-    os_stat st = {0};
-    if (!os_file_is_open(&c->file)) return;
-    bool known = os_file_stat(&c->file, &st) == OS_OK;
+    if (c->named) {
+        journal_candidate_name(c->leaf, c->kind, name);
+        /* If not now, the next candidate or start sees to it. */
+        if (journal_has_name(c->dir, name, &c->inode)) (void)os_unlink_at(c->dir, name);
+    }
+    c->named = false;
     os_file_close(&c->file);
-    if (c->to == IMAGE_IN_MEMORY) return;
-    journal_candidate_name(c->leaf, c->kind, name);
-    /* If not now, the next candidate or start sees to it. */
-    if (known && journal_has_name(c->dir, name, &st.id)) (void)os_unlink_at(c->dir, name);
 }
 
 void journal_candidate_copy(candidate *c)

@@ -179,6 +179,9 @@ typedef enum switch_state {
     SWITCH_PARENT_RUNNING,  /* a worker syncs it */
     SWITCH_PARENT_FAILED    /* the same, and the last attempt failed; to be reported */
 } switch_state;
+/* A file under the journal's name that this session took over whole. Its inode
+ * is proof only while it is open: a deleted file's is given out again. */
+typedef struct own_file { os_file file; os_identity inode; } own_file;
 /* CLOSED: the name is another file's, and that one cannot be kept. */
 typedef enum way_back { WAY_OPEN, WAY_CLOSED } way_back;
 /* How the last rotation ended, for whoever meets the limit. */
@@ -204,9 +207,9 @@ struct journal {
     switch_state switching;
     image_place place;              /* of image */
     candidate *candidate;           /* BUILDING to NAME_UNKNOWN; out of memory to the end */
-    /* While the image is in memory: the files under its name that this session
-     * took over whole. The second is one whose rename could not be seen. */
-    os_identity ours[2];
+    /* While the image is in memory: what the way back may replace. The second is
+     * one whose rename could not be seen. */
+    own_file ours[2];
     way_back way_back;
     char kept_aside[OS_NAME_MAX];   /* empty: none */
     switch_state fallback;          /* where a failed candidate leaves this: IDLE, or PARENT still owed */
@@ -787,15 +790,51 @@ static void switch_settled(journal *j)
     serve_syncs(j, OS_OK);
 }
 
+static void own_drop(own_file *own)
+{
+    os_file_close(&own->file);
+    own->inode = (os_identity){0};
+}
+
+/* Takes *from over. One that cannot be identified is not ours. */
+static void own_take(own_file *own, os_file *from)
+{
+    os_stat st;
+    own_drop(own);
+    own->file = *from;
+    *from = (os_file)OS_FILE_INIT;
+    if (os_file_is_open(&own->file) && os_file_stat(&own->file, &st) == OS_OK) own->inode = st.id;
+    else own_drop(own);
+}
+
+/* May the file under the name be replaced? Yes if there is none. What is ours
+ * and has the name no more is given up: a deleted file would keep its room. */
+static os_err own_look(journal *j, bool *yes)
+{
+    os_stat st;
+    os_err e = os_stat_at(&j->dir, j->leaf, OS_STAT_NOFOLLOW, &st);
+    if (e != OS_OK && e != OS_E_NOENT) return e;
+    for (int i = 0; i < 2; i++)
+        if (e == OS_E_NOENT || !os_identity_equal(&st.id, &j->ours[i].inode)) own_drop(&j->ours[i]);
+    *yes = e == OS_E_NOENT || os_file_is_open(&j->ours[0].file) || os_file_is_open(&j->ours[1].file);
+    return OS_OK;
+}
+
 /* The candidate has the name, or needs none: everything goes to it now. */
 static void switch_route(journal *j)
 {
     candidate *c = j->candidate;
     bool settled = c->to == IMAGE_IN_MEMORY || j->place == IMAGE_IN_MEMORY; /* no name, or one that is synced */
-    if (c->to == IMAGE_IN_MEMORY && j->place == IMAGE_ON_DISK) j->ours[0] = j->inode;
+    if (c->to == IMAGE_ON_DISK) {
+        own_drop(&j->ours[0]);
+        own_drop(&j->ours[1]);
+    } else if (j->place == IMAGE_ON_DISK) {
+        own_take(&j->ours[0], &j->image);
+    }
     os_file_close(&j->image);
     j->image = c->file;
     c->file = (os_file)OS_FILE_INIT;
+    c->named = false;
     j->inode = c->inode;
     if (c->kind == CANDIDATE_COMPACT) {
         rotation_route(j, c);
@@ -871,23 +910,22 @@ static void switch_return(journal *j)
 {
     char name[OS_NAME_MAX];
     candidate *c = j->candidate;
-    os_stat st = {0};
-    c->err = os_stat_at(&j->dir, j->leaf, OS_STAT_NOFOLLOW, &st);
-    if (c->err == OS_OK && !os_identity_equal(&st.id, &j->ours[0]) && !os_identity_equal(&st.id, &j->ours[1])) {
+    bool replace = false;
+    c->err = own_look(j, &replace);
+    if (c->err == OS_OK && !replace) {
         c->err = journal_candidate_exchange(&j->dir, j->leaf, &c->inode, j->kept_aside);
         if (c->err != OS_OK) j->way_back = WAY_CLOSED;
-    } else if (c->err == OS_OK || c->err == OS_E_NOENT) {
-        j->ours[0] = st.id;
+    } else if (c->err == OS_OK) {
+        os_stat st = {0};
         journal_candidate_name(j->leaf, c->kind, name);
         c->err = os_rename_at(&j->dir, name, &j->dir, j->leaf, OS_RENAME_REPLACE);
         os_err seen = c->err == OS_OK ? OS_OK : os_stat_at(&j->dir, j->leaf, OS_STAT_NOFOLLOW, &st);
-        if (seen != OS_OK) j->ours[1] = c->inode;
-        else if (os_identity_equal(&st.id, &c->inode)) c->err = OS_OK;
+        if (seen != OS_OK) {
+            if (!os_file_is_open(&j->ours[0].file)) own_take(&j->ours[0], &j->ours[1].file);
+            own_take(&j->ours[1], &c->file);
+        } else if (os_identity_equal(&st.id, &c->inode)) c->err = OS_OK;
     }
     j->switching = c->err == OS_OK ? SWITCH_PARENT : SWITCH_FAILED;
-    if (c->err != OS_OK) return;
-    j->ours[0] = c->inode;
-    j->ours[1] = (os_identity){0};
 }
 
 static void switch_rename(journal *j)
@@ -1013,7 +1051,7 @@ journal_err journal_to_memory(journal *j)
     case SWITCH_NAME_UNKNOWN:
         /* Either image under the name is a true earlier state. If this move
          * fails, the one that serves cannot be trusted to be the named one. */
-        j->ours[1] = j->candidate->inode;
+        own_take(&j->ours[1], &j->candidate->file);
         if (j->rotation) rotation_give_up(j, JOURNAL_IO);
         candidate_drop(j);
         j->writeback = WRITEBACK_LOST;
@@ -1041,6 +1079,8 @@ journal_err journal_to_disk(journal *j, uint64_t spare)
     if (j->switching != SWITCH_IDLE) return switch_drive(j);
     if (j->way_back == WAY_CLOSED || !os_dir_is_open(&j->dir)) return JOURNAL_DAMAGED;
     if (j->barrier_state == BARRIER_RUNNING) return JOURNAL_WAIT;
+    bool replace;
+    (void)own_look(j, &replace); /* asked again at the rename; now only for the room of a deleted one */
     uint64_t image = j->end.file_end + JOURNAL_PAGE_BYTES; /* and its seal */
     return switch_begin(j, CANDIDATE_COPY, IMAGE_ON_DISK, image + (spare < UINT64_MAX - image ? spare : UINT64_MAX - image));
 }
@@ -1784,8 +1824,13 @@ static void parent_received(journal *j)
         return;
     case IMAGE_IN_MEMORY:
         j->candidate->err = j->parent.err;
-        if (j->parent.err == OS_OK) switch_route(j);
-        else j->switching = SWITCH_FAILED;
+        if (j->parent.err == OS_OK) {
+            switch_route(j);
+            return;
+        }
+        own_take(&j->ours[0], &j->candidate->file); /* it has the name now */
+        own_drop(&j->ours[1]);
+        j->switching = SWITCH_FAILED;
         return;
     }
 }
@@ -1935,7 +1980,8 @@ journal_err journal_writer_new(journal **out, work_pool *pool)
     if (base_arena_init(&memory, sizeof(journal) + JOURNAL_MAX_RECORD_BYTES + GENERATION_MAX + 3 * align))
         return JOURNAL_NOMEM;
     journal *j = base_arena_alloc(&memory, sizeof *j, align);
-    *j = (journal){.pool = pool, .image = OS_FILE_INIT, .dir = OS_DIR_INIT, .byte_limit = INT64_MAX};
+    *j = (journal){.pool = pool, .image = OS_FILE_INIT, .dir = OS_DIR_INIT, .byte_limit = INT64_MAX,
+                   .ours = {{.file = OS_FILE_INIT}, {.file = OS_FILE_INIT}}};
     j->frame = base_arena_alloc(&memory, JOURNAL_MAX_RECORD_BYTES, align);
     j->scratch = base_arena_alloc(&memory, GENERATION_MAX, align);
     j->memory = memory;
@@ -2028,13 +2074,13 @@ journal_err journal_writer_adopt(journal *j, os_file *image, image_place place)
     return JOURNAL_OK;
 }
 
-void journal_writer_name(journal *j, os_dir *dir, const char *leaf, os_identity whole)
+void journal_writer_name(journal *j, os_dir *dir, const char *leaf, os_file *whole)
 {
     size_t n = strlen(leaf);
     ASSERT(n < sizeof j->leaf);
     memcpy(j->leaf, leaf, n + 1);
     j->dir = *dir;
-    j->ours[0] = whole;
+    if (whole) own_take(&j->ours[0], whole);
     *dir = (os_dir)OS_DIR_INIT;
 }
 
@@ -2086,6 +2132,8 @@ journal_err journal_close(journal *j)
     if (ours) request_drop(j->rotation);
     candidate_drop(j);
     os_file_close(&j->image);
+    own_drop(&j->ours[0]);
+    own_drop(&j->ours[1]);
     os_dir_close(&j->dir);
     release_storage(j);
     return JOURNAL_OK;

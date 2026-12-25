@@ -26,7 +26,11 @@ static unsigned disk_steps;         /* writes, syncs and renames that a switch m
 static int fail_step = -1;          /* the n-th of them fails and does nothing */
 static bool rename_lies, rename_blinds; /* it is done and reports an error; and the name cannot be seen then */
 static int stop_step = -1, stopped = -1;  /* a child ends its days in front of the n-th, and says so here */
+static bool rename_dead;            /* with blinds: and it was not done */
 static bool plain_names;            /* a filesystem that only knows the plain rename */
+static os_identity reborn;          /* the inode of a deleted journal, which the file system gives out again */
+static bool gives_again;            /* to the file that has the name now, once nobody has the old one open */
+static bool table_full;             /* the next descriptor is refused */
 static const place *copy_taken;     /* the next sync fails, and a stranger's file has the working name then */
 static bool aside_first;            /* planted fault: the order A40 had, two renames instead of an exchange */
 static uint64_t disk_space = UINT64_MAX; /* what the disk says is free */
@@ -41,6 +45,21 @@ static bool on_disk(const os_file *f)
 static void count_bytes(size_t n)
 {
     REQUIRE(__atomic_add_fetch(&written, n, __ATOMIC_RELAXED) < (uint64_t)256 << 20); /* (G) A36: this suite's cap */
+}
+
+/* Does this process have the file open, and does it still have a name? */
+enum { NOT_OPEN, OPEN, OPEN_DELETED };
+static int is_open(const os_identity *id)
+{
+    int found = NOT_OPEN;
+    for (int fd = 0; fd < 1024; fd++) { /* (P) the soft limit is 1024, and a new one is the lowest free */
+        struct stat st;
+        os_stat seen;
+        if (fstat(fd, &st) != 0 || os_file_stat(&(os_file){fd}, &seen) != OS_OK || !os_identity_equal(&seen.id, id)) continue;
+        found = st.st_nlink ? OPEN : OPEN_DELETED;
+        if (found == OPEN_DELETED) break;
+    }
+    return found;
 }
 
 /* What a kill in front of each disk step would leave: a copy of the place. */
@@ -93,6 +112,10 @@ os_err __wrap_os_file_memory(os_file *out);
 os_err __wrap_os_file_memory(os_file *out)
 {
     if (refuse_memory) return OS_E_NOMEM;
+    if (table_full) {
+        table_full = false;
+        return OS_E_IO; /* what EMFILE is */
+    }
     os_err e = __real_os_file_memory(out);
     REQUIRE(e == OS_OK);
     if (memory_fd >= 0) close(memory_fd);
@@ -174,7 +197,7 @@ os_err __wrap_os_rename_at(const os_dir *a, const char *from, const os_dir *b, c
         m = OS_RENAME_REPLACE;
     }
     if (plain_names && m != OS_RENAME_REPLACE) return OS_E_NOTSUP;
-    os_err e = __real_os_rename_at(a, from, b, to, m);
+    os_err e = rename_dead ? OS_E_IO : __real_os_rename_at(a, from, b, to, m);
     if (rename_blinds) rename_unseen = true;
     return rename_unseen || rename_lies ? OS_E_IO : e;
 }
@@ -182,7 +205,10 @@ os_err __real_os_stat_at(const os_dir *d, const char *name, unsigned flags, os_s
 os_err __wrap_os_stat_at(const os_dir *d, const char *name, unsigned flags, os_stat *st);
 os_err __wrap_os_stat_at(const os_dir *d, const char *name, unsigned flags, os_stat *st)
 {
-    return rename_unseen ? OS_E_IO : __real_os_stat_at(d, name, flags, st);
+    if (rename_unseen) return OS_E_IO;
+    os_err e = __real_os_stat_at(d, name, flags, st);
+    if (e == OS_OK && gives_again && !strcmp(name, "journal") && is_open(&reborn) != OPEN_DELETED) st->id = reborn;
+    return e;
 }
 int __real_base_arena_init(base_arena *a, size_t n);
 int __wrap_base_arena_init(base_arena *a, size_t n);
@@ -266,8 +292,19 @@ static journal_err move_out(session *s, uint64_t spare)
         if (!journal_runnable(s->r.j)) os_sleep_ns(20000);
     }
 }
+/* Does the journal still have a deleted file of this place's disk open? The
+ * test's own descriptor of the first image does not count. */
+static bool holds_deleted(const place *p, int own)
+{
+    struct stat home, st;
+    REQUIRE(stat(p->dir, &home) == 0);
+    for (int fd = 0; fd < 1024; fd++)
+        if (fd != own && fstat(fd, &st) == 0 && st.st_dev == home.st_dev && S_ISREG(st.st_mode) && !st.st_nlink) return true;
+    return false;
+}
 static void back_on_disk(session *s, const place *p, void (*look)(session *s))
 {
+    REQUIRE(!holds_deleted(p, s->r.fd));
     REQUIRE(!journal_in_memory(s->r.j) && journal_state(s->r.j) == JOURNAL_HEALTHY);
     judge_named(p, look);
     REQUIRE(!name_taken(p, ".new") && !name_taken(p, ".copy"));
@@ -1003,20 +1040,21 @@ static void t_back_fails(void)
  * image in memory goes on, and what has the name now is still our own. */
 static void t_back_rename(void)
 {
-    for (int blind = 0; blind < 2; blind++) {
+    for (int blind = 0; blind < 3; blind++) { /* the third one is not done */
         torn l;
         torn_begin(&l);
         REQUIRE(move_in(&l.s) == JOURNAL_OK && try_key(&l.s, l.a) == JOURNAL_OK);
         disk_full = false;
         rename_lies = !blind;
         rename_blinds = blind;
+        rename_dead = blind == 2;
         REQUIRE(move_out(&l.s, 0) == (blind ? JOURNAL_IO : JOURNAL_OK));
         if (blind) {
             REQUIRE(journal_in_memory(l.s.r.j) && journal_state(l.s.r.j) == JOURNAL_HEALTHY);
             REQUIRE(move_out(&l.s, 0) == JOURNAL_IO); /* it is not even tried */
             submit_delete(&l.s.r, l.a, 0, 1);
-            rename_blinds = rename_unseen = false;
-            judge_named(&l.p, look_abcd);
+            rename_blinds = rename_unseen = rename_dead = false;
+            judge_named(&l.p, blind == 2 ? look_abc : look_abcd);
             REQUIRE(move_out(&l.s, 0) == JOURNAL_OK);
         }
         rename_lies = false;
@@ -1319,6 +1357,99 @@ static void t_copy_taken(void)
     place_remove(&p);
 }
 
+/* An inode is only proof while its file is open: here another program deletes
+ * the journal, and its own file under that name gets the same inode. It is
+ * kept, however the session came to the file that was deleted. */
+static const char *whole_text;
+static void look_whole(session *t) { REQUIRE(holds(t, whole_text)); }
+static void t_same_inode(void)
+{
+    enum { MOVED, STARTED, STARTED_TORN, UNSYNCED, UNSEEN, HOWS };
+    for (int how = 0; how < HOWS; how++) {
+        session s;
+        place p;
+        saving v;
+        leave_image(&p, &v);
+        whole_text = how == STARTED_TORN ? "xabc" : "xabcd";
+        if (how == STARTED_TORN) put_file(p.path, left, left_n - 5);
+        if (how == STARTED || how == STARTED_TORN) {
+            start_in_memory(&s, &p);
+        } else {
+            session_start(&s, pool, reserve, p.path, 0);
+            REQUIRE(move_in(&s) == JOURNAL_OK);
+        }
+        if (s.r.fd >= 0) close(s.r.fd); /* the test's own */
+        s.r.fd = -1;
+        submit_insert(&s.r, a_id, 0, "x");
+        if (how == UNSYNCED || how == UNSEEN) {
+            dir_fails = how == UNSYNCED;
+            rename_blinds = how == UNSEEN;
+            REQUIRE(move_out(&s, 0) == JOURNAL_IO && journal_in_memory(s.r.j));
+            dir_fails = rename_blinds = rename_unseen = false;
+            judge_named(&p, look_whole);
+        }
+        os_file old;
+        os_stat was;
+        REQUIRE((old.fd = open(p.path, O_RDONLY | O_CLOEXEC)) >= 0 && os_file_stat(&old, &was) == OS_OK);
+        os_file_close(&old);
+        REQUIRE(unlink(p.path) == 0);
+        put_file(p.path, "a stranger's", 12);
+        reborn = was.id;
+        gives_again = true;
+        REQUIRE(move_out(&s, 0) == JOURNAL_OK);
+        gives_again = false;
+        const char *kept = journal_kept_aside(s.r.j);
+        REQUIRE(kept != NULL && !strcmp(kept, "journal.damaged-1") && file_is(&p, ".damaged-1", "a stranger's", 12));
+        back_on_disk(&s, &p, look_whole);
+        REQUIRE(is_open(&was.id) != OPEN_DELETED); /* it may be the new file's by now, truly */
+        session_close(&s);
+        place_remove(&p);
+    }
+}
+
+/* A deleted journal gives its room back at the next attempt: it may be what the
+ * user deleted to make room. */
+static void t_deleted_room(void)
+{
+    session s;
+    place p;
+    saving v;
+    os_dir dir;
+    os_stat was;
+    leave_image(&p, &v);
+    REQUIRE(os_dir_open(&dir, p.dir) == OS_OK && os_stat_at(&dir, "journal", OS_STAT_NOFOLLOW, &was) == OS_OK);
+    os_dir_close(&dir);
+    start_in_memory(&s, &p);
+    if (s.r.fd >= 0) close(s.r.fd); /* the test's own */
+    s.r.fd = -1;
+    disk_space = 100;
+    REQUIRE(move_out(&s, 0) == JOURNAL_LIMIT && is_open(&was.id) == OPEN);
+    REQUIRE(unlink(p.path) == 0);
+    REQUIRE(move_out(&s, 0) == JOURNAL_LIMIT && is_open(&was.id) != OPEN_DELETED);
+    disk_space = UINT64_MAX;
+    REQUIRE(move_out(&s, 0) == JOURNAL_OK && journal_kept_aside(s.r.j) == NULL);
+    session_close(&s);
+    place_remove(&p);
+}
+
+/* With one descriptor too few the start gives the named file up for the image
+ * in memory. That file is then nobody's, so it is kept and not replaced. */
+static void t_table_full(void)
+{
+    session s;
+    place p;
+    saving v;
+    leave_image(&p, &v);
+    table_full = true;
+    start_in_memory(&s, &p);
+    REQUIRE(!table_full && journal_in_memory(s.r.j) && holds(&s, "abcd"));
+    submit_insert(&s.r, a_id, 0, "x");
+    REQUIRE(move_out(&s, 0) == JOURNAL_OK && journal_kept_aside(s.r.j) != NULL && file_is(&p, ".damaged-1", left, left_n));
+    back_on_disk(&s, &p, look_abcd);
+    session_close(&s);
+    place_remove(&p);
+}
+
 /* From the rename until the directory is synced the image in memory is the one
  * that serves: nothing is typed, and nobody hears that recovery is on again.
  * The session may also end there. */
@@ -1344,6 +1475,7 @@ static void t_back_unsynced(void)
             back_on_disk(&s, &p, look_abcd);
         }
         session_close(&s);
+        REQUIRE(!holds_deleted(&p, -1));
         judge_named(&p, look_abcd);
         place_remove(&p);
     }
@@ -1539,7 +1671,8 @@ int main(void)
         {"start", t_start}, {"start_damaged", t_start_damaged}, {"start_absent", t_start_absent},
         {"start_copies", t_start_copies}, {"start_refused", t_start_refused},
         {"back_fails", t_back_fails}, {"back_rename", t_back_rename}, {"back_aside", t_back_aside},
-        {"back_killed", t_back_killed}, {"leftover", t_leftover}, {"report_name", t_report_name}, {"back_unsynced", t_back_unsynced}, {"copy_taken", t_copy_taken}, {"rotation", t_rotation},
+        {"back_killed", t_back_killed}, {"leftover", t_leftover}, {"report_name", t_report_name}, {"back_unsynced", t_back_unsynced}, {"copy_taken", t_copy_taken},
+        {"same_inode", t_same_inode}, {"deleted_room", t_deleted_room}, {"table_full", t_table_full}, {"rotation", t_rotation},
     };
     const char *only = getenv("ONLY");
     REQUIRE(piece_reserve_create(&reserve) == PIECE_OK);

@@ -31,7 +31,8 @@ typedef struct candidate {
     os_err err;
     bool no_room;                   /* that is why, and nothing was written */
     os_file file;                   /* synced; open on OK */
-    os_identity inode;
+    os_identity inode;              /* of file, from the moment it is there */
+    bool named;                     /* the working name was given to it, and not yet taken away */
     uint64_t file_end;              /* sealed */
     uint64_t last_sequence;         /* COMPACT, and so is all that follows */
     journal_recovery *fresh;        /* the candidate read back: the writer's new tables */
@@ -62,7 +63,7 @@ os_err journal_candidate_put(candidate *c, const uint8_t *bytes, size_t n);
 os_err journal_candidate_finish(candidate *c);
 /* Closes a candidate that will not serve, and removes its file if the working
  * name is still that file's: on a full disk it would keep the last free bytes.
- * Nothing to do without a file. */
+ * The writer may have taken file over: then it is still open there. */
 void journal_candidate_discard(candidate *c);
 /* Worker, in repair.c: frees the working name of a copy from what an earlier
  * session left there. An empty file goes, and one that proves by its records

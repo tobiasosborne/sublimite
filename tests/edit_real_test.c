@@ -288,7 +288,7 @@ bool ej_fresh_image(journal *j)
     REQUIRE(mkdtemp(folder) != NULL);
     os_dir dir = OS_DIR_INIT;
     REQUIRE(os_dir_open(&dir, folder) == OS_OK);
-    journal_writer_name(j, &dir, "image", (os_identity){0});
+    journal_writer_name(j, &dir, "image", NULL);
     for (journal_err e; (e = journal_reconcile(j)) != JOURNAL_OK;) {
         REQUIRE(e == JOURNAL_WAIT);
         rig_turn(&one.r);

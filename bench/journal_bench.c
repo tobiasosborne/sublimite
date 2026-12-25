@@ -293,7 +293,7 @@ static void move(unsigned mib)
     double size = (double)st.st_size / (double)MIB;
     os_dir dir;
     REQUIRE(os_dir_open(&dir, "build") == OS_OK);
-    journal_writer_name(r.j, &dir, "journal-bench-move", (os_identity){0});
+    journal_writer_name(r.j, &dir, "journal-bench-move", NULL);
     moving(&r, false, size);
     if (may_write((uint64_t)st.st_size + JOURNAL_PAGE_BYTES)) {
         moving(&r, true, size);

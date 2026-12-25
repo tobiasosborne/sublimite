@@ -548,7 +548,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     rig_open_fd(&r, pool, memfd_create("journal", MFD_CLOEXEC), limits[data[0] % 4]);
     os_dir here;
     REQUIRE(os_dir_open(&here, ".") == OS_OK);
-    journal_writer_name(r.j, &here, "journal", (os_identity){0});
+    journal_writer_name(r.j, &here, "journal", NULL);
     newest = -1;
     tear = 0;
     refuse_submit = false;

@@ -53,6 +53,11 @@ as on the way in.
 - **What may be replaced:** only a file whose contents this session has taken over whole. The journal knows it by its inode:
   the image it moved from, the one a start read as whole or torn at the end, or the one an earlier way back put there. A plain
   rename is enough for it. Anything else under the name is kept, also a file that came later.
+- **The inode proves it only while the file is open**, since a deleted file's number is given out again. So the journal keeps
+  the descriptor it already had, of the image that served or that the start read, or of the copy whose directory did not sync,
+  until the image is back on the disk. No new one is opened. If a start finds the table full, it gives this one up for the
+  image in memory; the file then counts as somebody else's and is kept. A file that lost the journal's name is let go at the
+  next attempt, or it would keep the room that its deletion was meant to give.
 
 **One correction to A40** (advisor, 2026-12-25: agreed). It asked for the foreign image to be renamed aside *first*.
 Counter-example, run as a planted fault in `t_back_killed`: a kill between the two renames leaves no file under the journal's
@@ -131,8 +136,13 @@ save goes on.
 
 The way back: after each of the 21 cases of the full disk, and at once inside each of the 7 points; a failure at every write,
 sync and rename in turn; the rename that lies, seen and unseen; three kinds of foreign file with a failure at each of the three
-renames and at the directory. Planted faults: 14 in the first version and 18 for the order, the proof and the side names; all
-were found.
+renames and at the directory. Planted faults: 14 in the first version, 18 for the order, the proof and the side names, and
+13 for the descriptor; all were found.
+
+**The inode given out again** (`t_same_inode`): the named file is deleted and a stranger's file takes the name. The test's
+file system reports the old inode for it as soon as nobody holds the old file open. Five ways to the file are tried: moved,
+started whole, started torn, a directory that did not sync, a rename that could not be seen. Back
+on the disk, and after a close, no deleted file is held open.
 
 **Kills** (`t_back_killed`): a copy of the directory in front of every step of both kinds of way back. From each: two starts,
 then another move into memory and way back, and a third start. Both images survive byte for byte, and every start has a text.
@@ -142,7 +152,7 @@ the exchange, of step 3 and of the directory's sync; until then the lock is BUSY
 lost writeback at every step: the finished copy that is then reported must be whole and hold all that was acknowledged.
 
 A rotation in front of the move is tried at four points, and one more after the way back.
-`journal_writer_fuzz` has both moves as calls (8,946 runs without a finding on this state, 2026-12-25).
+`journal_writer_fuzz` has both moves as calls (5,611 runs without a finding on this state, 2026-12-25).
 
 What a save needs after the move, seen there: with PREPARED torn or its barrier lost it ends CANCELLED and the second request
 saves. With the declaration or FINISHED torn it ends SAVED by itself; with FINISHED's barrier lost, after `savectl_resolve`.
@@ -166,9 +176,8 @@ The box was busy, so these are upper observations and not limits. An image that 
 - **Memory that is really exhausted.** Linux rarely refuses memory; it kills. Seen: under a hard limit of 48 MiB, moving a
   64 MiB image ended the process by SIGKILL, without an error. The named image then holds everything but the record that the
   disk had refused. NOMEM comes only from a refused reservation, an exhausted descriptor table or strict overcommit.
-- **An inode that is used again.** The journal knows its own named file by the inode. If another program deletes that file
-  while the image is in memory, and its own file under the journal's name gets the same inode, the way back takes it for ours
-  and replaces it. An open descriptor of the named file would rule that out.
+- **Another program that ignores the lock** and puts its file under the journal's name between the look at the name and the
+  plain rename right after it (two calls in one turn): that file is replaced. The exchange has no such gap.
 - **A filesystem that cannot exchange two names** (`OS_E_NOTSUP`): no way back past a foreign image. Past our own, a plain
   rename is enough.
 - **A machine that dies** (not only the process) while the directory is being synced: the names are then what the filesystem

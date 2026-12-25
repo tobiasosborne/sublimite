@@ -111,7 +111,7 @@ static void t_moved_journal(void)
         TEST(cases[i].name);
         os_dir home;
         CHECK(os_dir_open(&home, r.dir) == OS_OK);
-        journal_writer_name(r.log, &home, "journal", (os_identity){0});
+        journal_writer_name(r.log, &home, "journal", NULL);
         r.fds++;
         buf_open(&r, 0, &a, "moved.txt", "disk", false);
         type(&a, "x ");
@@ -131,6 +131,7 @@ static void t_moved_journal(void)
             CHECK(e == JOURNAL_OK || e == JOURNAL_WAIT);
             one_turn(&r);
         }
+        r.fds += !back; /* in memory the named image stays open, back on the disk nothing old does */
         pump(&r);
         if (a.releases == 0) { /* what the session asks for once the journal is healthy */
             CHECK(savectl_resolve(a.s) == SAVECTL_OK);
