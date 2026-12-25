@@ -225,6 +225,10 @@ static void bounds(void)
     T(at(BACKSPACE, b, N - 1, N - 1, N - 1, 0, SP4).remove == CMD_CLUSTER_BYTES);
     T(at(DELETE, b, N - 1, 0, 0, 0, SP4).remove == CMD_CLUSTER_BYTES - 1);
     T(at(BACKSPACE, b, N - 1, 5, 5, 0, SP4).remove == 5);
+    b[0] = 'e';
+    for (size_t i = 1; i + 3 <= N; i += 3) memcpy(b + i, "\xe2\x83\x90", 3); /* the bound cuts one */
+    T(at(BACKSPACE, b, 1 + 3 * 5000, 1 + 3 * 5000, 1 + 3 * 5000, 0, SP4).remove == CMD_CLUSTER_BYTES - 1);
+    T(at(DELETE, b, 1 + 3 * 5000, 0, 0, 0, SP4).remove == CMD_CLUSTER_BYTES);
 
     /* Flags without a break for longer than the bound: still by pairs. */
     for (size_t i = 0; i < N; i += 4) memcpy(b + i, "\xf0\x9f\x87\xa6", 4);

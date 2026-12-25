@@ -1,6 +1,5 @@
 #include "config/config.h"
 
-#include <math.h>
 #include <string.h>
 
 #include "config/toml.h"
@@ -51,7 +50,7 @@ static int visit(void *ctx, const char *path, const config_toml_value *value)
     if (value->type == CONFIG_TOML_INTEGER) *points = (double)value->integer;
     else if (value->type == CONFIG_TOML_FLOAT) *points = value->number;
     else return CONFIG_TOML_ERR_VALUE;
-    return isfinite(*points) && *points > 0 ? CONFIG_TOML_OK : CONFIG_TOML_ERR_VALUE;
+    return *points > 0 ? CONFIG_TOML_OK : CONFIG_TOML_ERR_VALUE;
 }
 
 config_settings config_load(void)

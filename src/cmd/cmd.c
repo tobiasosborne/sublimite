@@ -277,9 +277,8 @@ cmd_edit cmd_backspace(const cmd_place *p)
     if (s.lo != s.hi) return splice(p, s.lo, s.hi, NULL, 0);
     uint8_t text[CMD_CLUSTER_BYTES];
     uint64_t from = s.lo > sizeof text ? s.lo - sizeof text : 0;
-    size_t n = copy(p->text, from, s.lo, text), skip = 0;
-    while (from && skip < 3 && (text[skip] & 0xc0) == 0x80) skip++; /* the rest of a cut scalar */
-    return splice(p, from + skip + utf8_grapheme_prev(text + skip, n - skip), s.hi, NULL, 0);
+    size_t n = copy(p->text, from, s.lo, text); /* the rest of a cut scalar is invalid bytes, each a break */
+    return splice(p, from + utf8_grapheme_prev(text, n), s.hi, NULL, 0);
 }
 
 cmd_edit cmd_delete(const cmd_place *p)
@@ -291,7 +290,7 @@ cmd_edit cmd_delete(const cmd_place *p)
     size_t n = copy(p->text, s.lo, s.lo + (rest < sizeof text ? rest : sizeof text), text), used;
     utf8_gseg g;
     utf8_gseg_init(&g);
-    (void)utf8_grapheme_step(&g, text, n, sizeof text, n == rest, &used);
+    (void)utf8_grapheme_step(&g, text, n, sizeof text, 1, &used); /* a scalar cut by the bound is not used */
     return splice(p, s.lo, s.lo + used, NULL, 0);
 }
 
