@@ -111,7 +111,7 @@ size_t base_malloc_guard_end(size_t *other_count) {{
 
 
 def law2_guard_rejected(active):
-    """The release base suite, not trace or work, must fail on the inert guard."""
+    """The lane, cut to the release base suite, must fail on the inert guard whatever suites sort before it."""
     def check(result):
         lines = result.stdout.splitlines()
         ran = [line for line in lines if line.startswith('== ')]
@@ -121,7 +121,7 @@ def law2_guard_rejected(active):
 
 
 def leave_stale_suite_binary(root):
-    edit(root, MANIFEST, r'^(?=tests/base_test\.c :=)', 'tests/absent_test.c := san\n')  # sorted
+    edit(root, MANIFEST, r'(?<=:= fuzz\n)(?=tests/)', 'tests/absent_test.c := san\n')  # sorts first
     binary = 'build/case/san/tests/absent_test'
     write(root, binary, '#!/bin/sh\nexit 0\n')
     (root / binary).chmod(0o755)
@@ -215,7 +215,7 @@ def cases():
     for active in ('false', 'true'):
         yield (f'Law-2 guard without interposition (active={active})',
                lambda repo, value=active: stub_law2_guard(repo, value),
-               ('check-law2',), law2_guard_rejected(int(active == 'true')))
+               ('check-law2', 'TEST_LAW2=build/case/rel/tests/law2_base_test'), law2_guard_rejected(int(active == 'true')))
     yield ('unregistered nested tool file',
            lambda repo: write(repo, 'tools/helpers/unregistered.txt', ''),
            ('check-layout',), registry('unregistered file: tools/helpers/unregistered.txt'))
