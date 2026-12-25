@@ -1519,7 +1519,12 @@ static void t_quit(void)
                 at = journal_request_result(last).position;
             }
             REQUIRE(journal_sync(j, NULL, at, &y) == JOURNAL_OK && journal_request_result(y).status == JOURNAL_WAIT);
-            REQUIRE((how < BACK ? journal_to_memory(j) : journal_to_disk(j, 0)) == JOURNAL_WAIT);
+            for (;;) { /* until it has begun: a worker may still have the directory */
+                REQUIRE((how < BACK ? journal_to_memory(j) : journal_to_disk(j, 0)) == JOURNAL_WAIT);
+                if (journal_state(j) != JOURNAL_PARENT_PENDING) break;
+                session_turn(&s);
+                os_sleep_ns(20000);
+            }
             for (int i = 0; i < turns_first * 20; i++) {
                 session_turn(&s);
                 os_sleep_ns(20000);

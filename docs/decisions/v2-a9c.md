@@ -77,6 +77,17 @@ way back is a plain rename.
 **The lock.** It is on `<journal>.lock`, a file that nothing here renames, so it covers the name through all four steps. A
 second editor gets BUSY and opens neither file.
 
+**What a caller may still hold.** A copy keeps every record at its place, so a position, a key and a declaration from before a
+move mean the same after it; only a rotation forgets or renews. No ASSERT rests on one that a caller cannot check.
+`rotate_held` tries every call that takes one: after a move, after the way back, and after both with a rotation before them.
+
+**Quitting.** `journal_close` ends in every phase of both moves, for a caller that has let everything go and then only turns and
+closes. A move that failed is not reported any more, a barrier that only the journal holds is given up where nothing will
+answer it, and an image in memory ends with the writer. It does wait at a gap, as before: the record is the caller's to
+repair, or to take along into memory. `t_quit` has eight ways a move can end, each at three points. Before that fix the six
+that fail never ended: a move into memory that is refused, from a healthy journal, an unseen name or an unsynced directory;
+and a way back that meets a full disk, an unseen name or an unsynced directory.
+
 ### What may be removed or written over
 
 | Name | Holds | What happens to it |
@@ -153,6 +164,13 @@ lost writeback at every step: the finished copy that is then reported must be wh
 
 A rotation in front of the move is tried at four points, and one more after the way back.
 `journal_writer_fuzz` has both moves as calls (5,611 runs without a finding on this state, 2026-12-25).
+
+**The random driver** (`journal_storm_test`, from the review of the rotation) runs every seed a second time with both moves, at
+any point, broken off, and in place of a repair. Its truth: after a kill the named file shows exactly the state at the move, or
+at the last rename of a way back. On this state 1,300 seeds
+with moves: 10,400 starts, 16,636 moves in, 12,864 back, 4,187 ways back that failed, 3,254 ends in memory, no failure (M,
+2026-12-25; 2,668 MiB, all in /dev/shm); and 900 seeds without. Seven faults were planted: five were found. A quit that
+waits for ever needs the hand test, and an unsealed copy harms no reader (`t_back_killed` has the seal).
 
 What a save needs after the move, seen there: with PREPARED torn or its barrier lost it ends CANCELLED and the second request
 saves. With the declaration or FINISHED torn it ends SAVED by itself; with FINISHED's barrier lost, after `savectl_resolve`.
