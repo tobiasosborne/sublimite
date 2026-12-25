@@ -1,3 +1,22 @@
+UPDATE at dispatch (2026-12-25 rules; where this section and the text below disagree, this section wins):
+- Bead v2-0fv.29, Opus. 2b-1 has landed as 1.36: src/journal/writer.c, writer.h, journal.h, docs/decisions/v2-0fv.28.md.
+  Read those first. The writer is yours to extend where recovery needs it (it opens an image through the module-private
+  journal_writer_open today); keep its two suites green and do not change a signed call.
+- A37 (docs/decisions/wave0-plan-amendments.md): a cutoff recovered from an open PREPARED holds the same credits as one that
+  was prepared in this process, or recovery refuses to continue on that image and says so. Test it in a nearly full image.
+- Edit, savectl and L5 are being written against your signed calls with doubles. journal_recover and journal_recovery_next
+  keep their signatures. State in the decision file what each item's owner must do, with one example.
+- Land in two steps if it helps: recovery of a sound image first, repair and set-aside second, each a commit with green suites.
+- Measurement 2: the 10 GiB source is a sparse file (holes, a few real blocks at the ends), so nothing large is written.
+  Total disk writes of all tests, fuzz and measurements together: at most 4 GiB beyond the build (A36). Figures only at load
+  below 2; if the box is busy, leave the figure out and say so.
+- Law 8 of CLAUDE.md: one review, one fix round, one re-check.
+- Commit in steps on your own branch, no push, no bd, no subagents, no `git stash`. At most make -j3. Lanes: make check,
+  make check-tsan, make fuzz-smoke with CONTRACT_CHECK_DISPLAYS=:260-:265, exit codes seen without a pipe.
+- Files you own: src/journal/**, tests/journal_*, tests/support/journal_*, fuzz/journal_*, fuzz/corpus/journal_*/**,
+  bench/journal_*, docs/decisions/v2-0fv.29.md. Additive lines only in Makefile, tests/lanes.mk, tests/layer_L2_test.c,
+  tools/export-reservations.txt and tools/system-symbols.txt.
+
 Bead L2-2b-2: journal RECOVERY AND REPAIR on A28. It covers materialising the N2 reader's logical plan into piece,
 RESTORE_BASE_RANGE per Q3, repair and set-aside. Written 2026-11-24 from the advisor's split of L2-2b; the advisor
 reads it before dispatch. Depends on 2b-1 landed.
