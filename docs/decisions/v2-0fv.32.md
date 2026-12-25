@@ -63,8 +63,8 @@ only: a Save As renames a temp that was proved when it was written, and adoption
 check report it. Every save validates the source before the first byte as well (A38 e).
 
 **Close.** What a stopped operation needs from the user, a closing controller cannot ask for. `waived` names what then falls
-away: a look that failed, and a protection that its own source denies, in IDLE_CHANGED always and with an open token only
-under A38 (c): the user's word through `savectl_discard`, and `renamed == NOT_RENAMED`. That is set at admission, and by
+away: a look that failed, and a protection that its own source denies. In IDLE_CHANGED without a cutoff that needs no word;
+after a complete FINISHED (IDLE_CHANGED, cutoff still held) it needs the user's word; with an open token only A38 (c) counts: the user's word through `savectl_discard`, and `renamed == NOT_RENAMED`. That is set at admission, and by
 publish or recovery when they prove it. A restart starts from PERHAPS_RENAMED; only the displaced file, still in its place,
 changes that. CANCELLED then names no checkpoint, and the reader finds a complete terminal that protects nothing.
 
@@ -75,7 +75,9 @@ own name that could not be seen ends the same way, with a check owed, which bars
 
 **A deleted file (A38 b).** The look says GONE, apart from DIFFERS, and GONE forgets the saved ID also of an unmodified
 buffer. In IDLE_CHANGED a hint asks only that question, and only while there is a saved ID to lose. A reload that fails or
-is superseded counts as a hint, because it had answered one.
+is superseded counts as a hint, because it had answered one. A mapped source that denies the protection does not end that
+question: `denied` stops only if every hint that came has had its look, so each denial is worth one look per hint and none
+without. What stays is the accepted limit in A38: gone and back between two looks reads as an ordinary replacement.
 
 **Barriers.** Every `journal_sync` of a save names its cutoff (A37). A LIMIT before PREPARED fails the save with the disk
 untouched. A LIMIT on the conflict checkpoint's own barrier with an open token goes on: CANCELLED lies behind that COMMIT,
@@ -109,10 +111,14 @@ comparison. The names in section 1 have the prefix `s_` there (`s_dirsync_retry`
 | Law 2 | `tests/law2_savectl_test.c`, on the writer |
 | fuzz | `fuzz/savectl_fuzz.c`: actions, foreign programs, faults, journal answers, partial turns |
 
-**Skipped on the real writer** (the suite prints this list; the double covers all but the first and the last):
+**A real restart** (`t_killed`, on the writer only): a process types, saves and is killed before or after the rename; the next
+one starts through `journal_recover`, where `savectl_create` answers BUSY while the journal is RECOVERING, and ends the save;
+a third start finds the text, the saved ID and no open save. `s_restarts` keeps the token made by hand, for the double and for
+the answers of the disk that a kill cannot arrange. The test's host shows what L5 has to do with the controls: a later
+FINISHED moves the target to its path and the identity of its GENERATION, and a checkpoint brings its own target (record 19).
 
-- v2-0fv.29 (2b-2): a restart through `journal_recover`; the suite makes the open token by hand instead
-- v2-0fv.29 (2b-2): `savectl_create` while the journal is RECOVERING
+**Skipped on the real writer** (the suite prints this list; the double covers all but the last):
+
 - v2-0fv.30 (2b-3): exceptional recovery after a lost writeback, or of a full image with an open token
 - v2-0fv.30 (2b-3): a barrier that ends in an older image epoch
 - v2-0fv.30 (2b-3): a torn record that reconciles as absent; this writer completes it
@@ -189,25 +195,33 @@ Its tests for faults that had survived, and one fault for every condition of A38
 | (e) the source is not validated before the first byte | own name unseen, stale source |
 | (e) an unseen own name blocks the cancel; its saved ID is claimed; the look is no longer owed | own name unseen, four variants |
 
+Round 3, first run on the controller before each repair, on both journals:
+
+| Scenario | Before the repair |
+|---|---|
+| `s_rotated`, `s_hints_while_unseen`, `s_discard_after_finished` (951bdec7) | red: saved ID kept after the deletion; Save As refused; closed without the word |
+| `s_deleted_behind_a_look` (a2d7ee76) | red: dirty 0, expected 1 |
+| `s_looks_counted` (a2d7ee76) | red: a hint during a look brings no further look |
+| `t_killed`, two faults: no BUSY while RECOVERING; a file that is not ours counts as installed | red, each |
+
+The writer has the gap of `s_deleted_behind_a_look` as well. A first probe missed it there: it waited for the one job that
+the hint started, which on the writer is the refused checkpoint; the look is the next job. The double refuses at once.
+
 Taking the conflict out of `land_publish` alone stays green: OP_VERIFY reads the same name again and finds it.
 
 ## 5. Questions on signed text
 
 Answered by the advisor as A38 and built: Save As onto a taken name (a), the saved ID after a deletion (b), a stale source
 under an open token (c), the look before a Save As's rename (d), Save As while the own name cannot be seen (e). Answered in
-`savectl.h` by this round: who frees a taken reload, NOMEM from `savectl_reload`, a capture that must WAIT.
+`savectl.h`: who frees a taken reload, NOMEM from `savectl_reload`, a capture that must WAIT. Answered in `journal.h`: what
+zero means in a CANCELLED after a discard, and that recovery hands out an open save right after its PREPARED.
 
 Open:
 
-1. **journal.h on CANCELLED.** It says the record follows "an independently usable current representation", and that zero
-   means "the prior representation still serves". Under A38 (c) neither is so. The record's layout and the reader need no
-   change (`cancel_protects_nothing` runs the reader on the image); the sentence needs the exception. Not this bead's file.
-2. **What A38 (c) leaves.** After a rename, or with its outcome unknown, a stale source still holds the token, the claim and
+1. **What A38 (c) leaves.** After a rename, or with its outcome unknown, a stale source still holds the token, the claim and
    destroy until the host has text that does not read that source. It takes a mapped source that somebody changes in place
    in the same moment (`s_discard`, second half). EDIT-INTEGRATION has to make that text.
-3. **2b-2 must return the pending cutoff in the state PREPARED**, also when the image held the declaration already: the
-   controller appends the declaration again, and the writer asserts that order.
-4. **The tick that lands a reload builds the tree on the UI thread** (`file_open_tree`; piece's reserve is UI-only).
+2. **The tick that lands a reload builds the tree on the UI thread** (`file_open_tree`; piece's reserve is UI-only).
    Section 6 has its time. It is the open path's cost, not a save's.
 
 ## 6. Bench
