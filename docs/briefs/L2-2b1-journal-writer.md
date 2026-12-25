@@ -131,26 +131,29 @@ Acceptance (each a test, red first):
   every owner, and stays refused after journal_cutoff_release. A refused capture reserves nothing, installs no embargo
   and leaves both outputs unchanged. A provisional command that already emitted a reference to that generation can never
   become visible after capture (savectl finishes it first, or it is aborted and restaged by value): show it.
-- Measurement 1 (A22, Q6's Wave 1 exit number): input-to-submit median and tail with the append, during ordinary typing
-  and under heavy writeback from another process, stamped [bat]/[AC] + load. The load generator is a child the bench
-  owns and reaps. If the tail fails G1, report it.
-  Stage 1 has the figures for saturation and the causes (docs/decisions/v2-0fv.28-append.md). Do not repeat its uncapped
-  runs. CAP THE TOTAL: one full run of the bench writes at most 20 GiB, loaded arms included.
+- Measurement 1 (Wave 1 exit number; A35): median and tail with the real append at typing pace, stamped [bat]/[AC] +
+  load. Three arms: idle; a writer child capped at 200 MiB/s; and a child doing small write + fsync in a loop, the
+  ordinary developer load (git, package installs), which stage 1 did not measure. Report the third arm at the top if more
+  than 1 in 1,000 keys waits above 8 ms, with the number of keys behind the rate.
+  Children are owned and reaped by the bench. NO saturating writer: stage 1 has those figures and the causes
+  (docs/decisions/v2-0fv.28-append.md). TOTAL CAP (A36): all runs of this bead, every repeat included, write at most
+  20 GiB; the bench counts what it writes, prints it, and stops at its cap.
 - The append goes through ONE internal function, so that its target can change later without touching the producers. A
-  trace span brackets it, so that a real session shows how long appends take.
+  trace span brackets it. The writer also keeps a per-session count of appends above 8 ms and the maximum (A35), readable
+  without the trace ring. If the signed runtime header has no place for them, report the smallest addition.
 - The cost of JOURNAL_LITERAL_LIMIT's one-page choice (advisor, at signature of the runtime section), as tracked
   numbers, stamped: records and UI write calls per MiB of checkpoint, and the bytes per second the UI appends while
   idle.
 - check-tsan on the journal suites. Fuzz: append sequences with interleaved producers and torn writes.
 
 Rules:
-- No git (not even git add -N), no bd.
+- Commit on your own branch whenever a part is green. No push, no bd.
 - No rm -rf, no mktemp with a clean-up trap. Nothing outside your checkout, fixtures included.
 - HOME for cache-writing tools under build/. Build under build/.
-- At most nice make -j2. Run date before each.
+- At most nice make -j4. Fuzz and torture runs state the bytes they may write (A36).
 - Report rather than run anything needing approval.
 
-Acceptance lanes: nice make -j2 check (CONTRACT_CHECK_DISPLAYS from the coordinator), check-tsan, fuzz-smoke.
+Acceptance lanes: make check (CONTRACT_CHECK_DISPLAYS=:170-:175), make check-tsan, make fuzz-smoke.
 
 Report:
 - red/green per acceptance line;
