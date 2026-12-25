@@ -467,3 +467,11 @@ check-lints: check-layout-exports
 check-layout-exports: $(call libs_desc,rel) $(B)/rel/src/main.o
 	python3 -B tools/check_exports.py $(symbol_inputs) --module layout
 $(foreach c,rel san tsan,$(eval $(B)/$(c)/tests/layout_test: $(B)/$(c)/src/layout/layout_test_hooks.o))
+
+# Font async meters the real UI path and stages worker interleavings at its API seams.
+$(foreach c,rel san tsan,$(eval $(B)/$(c)/tests/font_async_test: $(B)/$(c)/src/font/font_async_test_hooks.o))
+LDFLAGS_font_async_test := -Wl,--wrap=font_prepare,--wrap=font_compose,--wrap=font_resolve,--wrap=work_publish
+LDFLAGS_law2_font_test := $(REL_GUARD)
+
+$(B)/rel/bench/font_async_bench: $(B)/rel/bench/font_async_bench.o $(call libs_of,rel,L3 L1 L0)
+	$(CC_RELEASE) $(REL_F) -pthread $^ $(LDLIBS) -o $@
