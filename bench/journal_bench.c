@@ -4,9 +4,11 @@
  * exits 0; docs/decisions/v2-0fv.28.md reads them.
  *
  *   journal_bench [--idle S] [--capped S] [--fsync S] [--checkpoint RUNS]
- *                 [--cap-mib MIB]
+ *                 [--move MIB] [--cap-mib MIB]
  *
- * Each option replaces the default set by the arms named. --capped: a child
+ * Each option replaces the default set by the arms named. --move, never in the
+ * default set: how long typing waits while an image of MIB moves into memory
+ * (v2-a9c), read from the page cache. --capped: a child
  * writes 200 MiB/s. --fsync: a child writes one page and syncs it, in a loop.
  * The bench owns its children: they die with it and it reaps them. Every byte
  * it or a child writes is counted before it is written; at the cap the arm
@@ -251,11 +253,48 @@ static void checkpoints(unsigned runs)
     piece_reserve_destroy(reserve);
 }
 
+/* Keys wait from the first call until the journal is healthy again. One call
+ * of the UI thread must not take that long itself. */
+static void move(unsigned mib)
+{
+    static uint8_t text[JOURNAL_LITERAL_LIMIT];
+    memset(text, 'm', sizeof text);
+    rig r;
+    rig_open(&r, pool, 0);
+    uint64_t owner = rig_owner(&r), at = 0, longest = 0;
+    for (; at < mib * MIB; at += sizeof text) {
+        if (!may_write(8 + JOURNAL_HEADER_BYTES + sizeof text)) return;
+        journal_command *c = key_begin(&r, owner, sizeof text);
+        fill_insert(c, at, text, sizeof text);
+        journal_request_release(journal_command_final(c));
+    }
+    struct stat st;
+    REQUIRE(fstat(r.fd, &st) == 0);
+    stamp("the image moves into memory");
+    uint64_t start = os_now_ns();
+    for (;;) {
+        uint64_t from = os_now_ns();
+        journal_err e = journal_to_memory(r.j);
+        if (e == JOURNAL_WAIT) rig_turn(&r);
+        uint64_t took = os_now_ns() - from;
+        if (took > longest) longest = took;
+        if (e == JOURNAL_OK) break;
+        REQUIRE(e == JOURNAL_WAIT);
+        if (!journal_runnable(r.j)) os_sleep_ns(20000);
+    }
+    uint64_t took = os_now_ns() - start;
+    printf("  image of %.1f MiB: typing waits %.1f ms (%.0f MiB/s), longest UI turn %.1f us\n",
+           (double)st.st_size / (double)MIB, (double)took / 1e6,
+           (double)st.st_size / (double)MIB / ((double)took / 1e9), us(longest));
+    stamp("after");
+    rig_close(&r);
+}
+
 int main(int argc, char **argv)
 {
     /* (P) At 10 keys/s 40 s is 400 keys, and (40 + 3) s x 200 MiB/s is 8.4 GiB;
      * 400 s is 4,000 keys, so that 1 in 1,000 is four events. */
-    unsigned idle = 60, capped = 40, looped = 400, runs = 3, cap_mib = CAP_MIB_DEFAULT;
+    unsigned idle = 60, capped = 40, looped = 400, runs = 3, moved = 0, cap_mib = CAP_MIB_DEFAULT;
     bool chosen = false;
     for (int i = 1; i + 1 < argc; i += 2) {
         unsigned v = (unsigned)strtoul(argv[i + 1], NULL, 10);
@@ -269,6 +308,7 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--capped") == 0) capped = v;
         else if (strcmp(argv[i], "--fsync") == 0) looped = v;
         else if (strcmp(argv[i], "--checkpoint") == 0) runs = v;
+        else if (strcmp(argv[i], "--move") == 0) moved = v;
     }
     cap = cap_mib * MIB;
     counts = mmap(NULL, sizeof *counts, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
@@ -278,6 +318,7 @@ int main(int argc, char **argv)
     if (capped) typing(LOAD_CAPPED, capped);
     if (looped) typing(LOAD_FSYNC, looped);
     if (runs) checkpoints(runs);
+    if (moved) move(moved);
     printf("total bytes written: %.1f MiB of a %u MiB cap\n",
            (double)atomic_load(&counts->bytes) / (double)MIB, cap_mib);
     return 0;

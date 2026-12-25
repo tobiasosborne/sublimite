@@ -92,6 +92,56 @@ static void t_lost_writeback(void)
     }
 }
 
+/* The disk of the journal takes no more at one point of a save, and the image
+ * moves into memory (v2-a9c). A save that had not renamed ends unsaved, with
+ * the old file whole, and the same request once more saves; one that had is
+ * SAVED. Either way it is this controller's ordinary course. */
+static void t_moved_journal(void)
+{
+    static const struct { const char *name; torn tears; int loses; bool renamed; } cases[] = {
+        {"PREPARED torn", TORN_PREPARED, -1, false},     {"PREPARED's barrier lost", TORN_NONE, 0, false},
+        {"declaration torn", TORN_DECLARED, -1, true},   {"FINISHED torn", TORN_FINISHED, -1, true},
+        {"FINISHED's barrier lost", TORN_NONE, 1, true},
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) {
+        TEST(cases[i].name);
+        buf_open(&r, 0, &a, "moved.txt", "disk", false);
+        type(&a, "x ");
+        bk_tear(r.log, cases[i].tears);
+        if (cases[i].loses >= 0) bk_lose_barrier(r.log, (unsigned)cases[i].loses);
+        CHECK(save(&a) == SAVECTL_OK);
+        pump(&r);
+        CHECK(model(&a).outcome == SAVECTL_SAVE_FAILED && journal_state(r.log) != JOURNAL_HEALTHY);
+        CHECK(holds(a.path, cases[i].renamed ? "x disk" : "disk") && a.releases == 0);
+        bk_stuck = false; /* the memory takes what the disk did not */
+        for (journal_err e; (e = journal_to_memory(r.log)) != JOURNAL_OK;) {
+            CHECK(e == JOURNAL_WAIT);
+            one_turn(&r);
+        }
+        pump(&r);
+        if (a.releases == 0) { /* what the session asks for once the journal is healthy */
+            CHECK(savectl_resolve(a.s) == SAVECTL_OK);
+            pump(&r);
+        }
+        CHECK(a.releases == 1 && phase(&a) == SAVECTL_IDLE_CLEAN);
+        if (!cases[i].renamed) {
+            CHECK(model(&a).outcome == SAVECTL_CANCELLED && model(&a).dirty && holds(a.path, "disk"));
+            CHECK(save(&a) == SAVECTL_OK);
+            pump(&r);
+        }
+        expect(&a, SAVECTL_IDLE_CLEAN, SAVECTL_SAVED, SAVECTL_OK, false);
+        CHECK(holds(a.path, "x disk") && a.releases == a.admissions && count_names(r.dir, "") == 3);
+        /* And on: another key, another save, all in memory. */
+        type(&a, "y ");
+        CHECK(save(&a) == SAVECTL_OK);
+        pump(&r);
+        expect(&a, SAVECTL_IDLE_CLEAN, SAVECTL_SAVED, SAVECTL_OK, false);
+        CHECK(holds(a.path, "y x disk") && journal_in_memory(r.log));
+        buf_close(&r, 0);
+        rig_stop(&r);
+    }
+}
+
 /* ---- a kill, and a restart through journal_recover ---------------------------------- */
 /* What one start hands over about the one buffer; PREPARED and TARGET borrow
  * from the request. */
@@ -329,6 +379,7 @@ int main(void)
 {
     t_killed();
     t_lost_writeback();
+    t_moved_journal();
     run_scenarios();
     t_full_image();
     for (size_t i = 0; i < sizeof skipped / sizeof *skipped; i++) printf("  SKIPPED %s\n", skipped[i]);
