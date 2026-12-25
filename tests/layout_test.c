@@ -562,7 +562,7 @@ static void cancel_reader(layout *l, piece_reserve *reserve, work_pool *reader)
     viewport_answer answer;
     layout_view view = {0};
     assert(layout_begin(l, &in) == LAYOUT_READY);
-    assert(layout_step(l, 8, &answer, &view) == LAYOUT_MORE);
+    assert(layout_step(l, 8, &answer, &view) == LAYOUT_WAIT);
     assert(sem_wait(&delayed.entered) == 0); /* Dedicated reader ran while ordinary bulk is held. */
     layout_cancel(l);
     piece_snapshot_release(snapshot);
@@ -847,7 +847,261 @@ static void clip_prefix_determinism(layout *l, piece_reserve *reserve)
     piece_snapshot_release(snapshot);
 }
 
-int main(void)
+static piece_snapshot *take(piece_tree *tree)
+{
+    piece_snapshot *s;
+    assert(piece_snapshot_take(tree, &s) == PIECE_OK);
+    return s;
+}
+
+static piece_tree *copy_text(piece_reserve *r, const uint8_t *bytes, size_t n)
+{
+    piece_tree *tree;
+    assert(piece_open_copy(r, bytes, n, &tree) == PIECE_OK);
+    return tree;
+}
+
+static layout_input review_input(piece_snapshot *s, uint32_t cols, uint32_t rows, bool wrap)
+{
+    layout_input in = input_for(s, wrap ? cols : 0, 0);
+    in.geometry = (layout_geometry){.cols = cols, .wrap_cols = wrap ? cols : 0, .tab_cols = 4,
+        .cell_px = 1, .row_px = 10, .width_px = cols, .height_px = rows * 10};
+    return in;
+}
+
+static uint64_t review_step(layout *l, layout_input *in, viewport_answer *a, layout_view *v)
+{
+    assert(layout_begin(l, in) == LAYOUT_READY);
+    uint64_t steps = 0;
+    layout_result result;
+    do {
+        result = layout_step(l, UTF8_GRAPHEME_BUDGET, a, v);
+        ++steps;
+    } while (result == LAYOUT_MORE);
+    assert(result == LAYOUT_READY);
+    return steps;
+}
+
+static void eof_visibility(layout *l, piece_reserve *r)
+{
+    const uint8_t text[] = "a\na\na\na\na\na\na\na\na\na\na\na\na\na\na\na\na\na\na\nz";
+    piece_tree *tree = copy_text(r, text, sizeof text - 1);
+    piece_snapshot *s = take(tree);
+    for (unsigned wrap = 0; wrap < 2; ++wrap) {
+        const viewport_action commands[] = {VIEWPORT_FOLLOW, VIEWPORT_DOC_END, VIEWPORT_SCROLL_Q8};
+        for (size_t j = 0; j < sizeof commands / sizeof *commands; ++j) {
+            layout_input in = review_input(s, 20, 10, wrap != 0);
+            in.geometry.height_px = 105;
+            in.intent.action = commands[j];
+            in.intent.origin.top.byte = 20;
+            in.intent.selection.caret = in.intent.selection.mark = sizeof text - 1;
+            in.intent.pixels_q8 = (int64_t)sizeof text * in.geometry.row_px * RENDER_Q8_ONE;
+            viewport_answer a;
+            layout_view v;
+            review_step(l, &in, &a, &v);
+            layout_row last;
+            assert(a.top.byte == 20 && a.top.subrow_q8 == 0);
+            assert(layout_row_at(&v, 9, &last) && last.cert.end == sizeof text - 1);
+            layout_cancel(l);
+        }
+    }
+    piece_snapshot_release(s);
+    piece_close(tree);
+}
+
+static void empty_first_line(layout *l, piece_reserve *r)
+{
+    /* The leading LF blocks the first grid. The second grid is synthetic. */
+    size_t n = 70001;
+    uint8_t *text = malloc(n);
+    assert(text);
+    memset(text, 'x', n);
+    text[0] = '\n';
+    piece_tree *tree = copy_text(r, text, n);
+    free(text);
+    piece_snapshot *s = take(tree);
+    layout_input in = review_input(s, 20, 1, false);
+    in.geometry.gutter_cols = 3;
+    in.intent.action = VIEWPORT_SCROLL_Q8;
+    in.intent.origin.top.byte = 1;
+    in.intent.pixels_q8 = -(int64_t)in.geometry.row_px * RENDER_Q8_ONE;
+    viewport_answer a;
+    layout_view v;
+    review_step(l, &in, &a, &v);
+    layout_row row;
+    assert(a.top.byte == 0 && layout_row_at(&v, 0, &row) && !row.cert.approximate);
+    assert(layout_present(l, &v));
+    uint64_t point;
+    bool trailing;
+    assert(layout_hit_at(&v, v.key, 2 * RENDER_Q8_ONE, 0, &point, &trailing) && point == 0);
+    piece_snapshot_release(s);
+    piece_close(tree);
+}
+
+static void backward_cost(layout *l, piece_reserve *r)
+{
+    /* Review's 30,000 byte CJK line. A backward endpoint can read once to
+     * find its proof and once to decode forward, with a window halo each. */
+    uint8_t text[30000];
+    for (size_t i = 0; i < sizeof text; i += 3)
+        memcpy(text + i, "\xe7\x95\x8c", 3);
+    piece_tree *tree = copy_text(r, text, sizeof text);
+    piece_snapshot *s = take(tree);
+    const viewport_action commands[] = {VIEWPORT_LEFT, VIEWPORT_WORD_LEFT, VIEWPORT_SELECT_WORD};
+    bool bounded = true;
+    for (size_t i = 0; i < sizeof commands / sizeof *commands; ++i) {
+        layout_input in = review_input(s, 80, 40, false);
+        in.intent.action = commands[i];
+        in.intent.origin.top.byte = sizeof text;
+        in.intent.selection.caret = in.intent.selection.mark = sizeof text - (i == 2 ? 3 : 0);
+        viewport_answer a;
+        layout_view v;
+        uint64_t steps = review_step(l, &in, &a, &v);
+        layout_meter count = layout_test_meter(l);
+        printf("M3 motion %zu: %llu steps, %llu window bytes\n", i, PH_U(steps), PH_U(count.window_bytes));
+        bounded &= count.window_bytes <= 2 * (VIEWPORT_DISPLAY_MAX + UTF8_GRAPHEME_BUDGET);
+        assert(a.selection.caret == (i == 1 ? 0 : i == 2 ? sizeof text : sizeof text - 3));
+        layout_cancel(l);
+    }
+    assert(bounded);
+    piece_snapshot_release(s);
+    piece_close(tree);
+}
+
+static void wrap_motion_cost(layout *l, piece_reserve *r)
+{
+    /* The review's 64,000-byte blob spans two canonical display lines.
+     * Each endpoint walk and final placement can plan those lines once.
+     * Include the first-width probe for each line in each pass. */
+    uint8_t text[64000];
+    memset(text, 'x', sizeof text);
+    piece_tree *tree = copy_text(r, text, sizeof text);
+    piece_snapshot *s = take(tree);
+    const struct { viewport_action action; uint32_t cols; uint64_t caret; } cases[] = {
+        {VIEWPORT_WORD_RIGHT, 80, 0}, {VIEWPORT_SELECT_WORD, 80, 32000},
+        {VIEWPORT_WORD_LEFT, 80, sizeof text}, {VIEWPORT_WORD_RIGHT, 10, 0},
+        {VIEWPORT_SCROLL_Q8, 80, sizeof text}
+    };
+    bool bounded = true;
+    for (size_t i = 0; i < sizeof cases / sizeof *cases; ++i) {
+        layout_input in = review_input(s, cases[i].cols, 40, true);
+        in.intent.action = cases[i].action;
+        in.intent.origin.top.byte = cases[i].caret;
+        in.intent.selection.caret = in.intent.selection.mark = cases[i].caret;
+        in.intent.pixels_q8 = -(int64_t)300 * in.geometry.row_px * RENDER_Q8_ONE;
+        viewport_answer a;
+        layout_view v;
+        uint64_t steps = review_step(l, &in, &a, &v);
+        layout_meter count = layout_test_meter(l);
+        printf("M4 motion %zu: %llu steps, %llu probes, %llu start-table visits\n",
+               i, PH_U(steps), PH_U(count.probes), PH_U(count.plan_visits));
+        bounded &= count.probes <= 3 * (sizeof text + 2) && count.plan_visits <= 3 * (sizeof text + 2);
+        if (cases[i].action != VIEWPORT_SCROLL_Q8)
+            assert(a.selection.caret == (i == 2 ? 0 : sizeof text));
+        layout_cancel(l);
+    }
+    assert(bounded);
+    piece_snapshot_release(s);
+    piece_close(tree);
+}
+
+static void paste_reveal(layout *l, piece_reserve *r)
+{
+    uint8_t text[120];
+    for (size_t i = 0; i < sizeof text; i += 2)
+        memcpy(text + i, "a\n", 2);
+    for (unsigned present = 0; present < 2; ++present) {
+        piece_tree *tree = copy_text(r, text, sizeof text);
+        piece_snapshot *s = take(tree);
+        layout_input in = review_input(s, 8, 10, true);
+        in.intent.key.buffer = 78 + present;
+        in.intent.selection.caret = in.intent.selection.mark = 10;
+        viewport_answer a;
+        layout_view v;
+        review_step(l, &in, &a, &v);
+        if (present)
+            assert(layout_present(l, &v));
+        piece_snapshot_release(s);
+        /* 8 lines expose history dependence. 10 and 20 also cover the
+         * review's paste jump and E12's beyond-two-page case. */
+        const size_t lines[] = {8, 10, 20};
+        uint64_t caret = 10;
+        for (size_t i = 0; i < sizeof lines / sizeof *lines; ++i) {
+            size_t n = 2 * lines[i];
+            assert(piece_replace(tree, caret, 0, text, n) == PIECE_OK);
+            s = take(tree);
+            in.source.snapshot = s;
+            ++in.intent.serial;
+            ++in.intent.key.text;
+            in.update = LAYOUT_EDIT;
+            in.change = (edit_change){caret, 0, n, i + 1};
+            in.intent.origin.top = a.top;
+            in.intent.action = VIEWPORT_FOLLOW;
+            caret += n;
+            in.intent.selection.caret = in.intent.selection.mark = caret;
+            review_step(l, &in, &a, &v);
+            printf("M5 %zu lines, history %u: top %llu\n", lines[i], present, PH_U(a.top.byte));
+            assert(a.top.byte == caret - 18);
+            if (present)
+                assert(layout_present(l, &v));
+            piece_snapshot_release(s);
+        }
+        layout_cancel(l);
+        piece_close(tree);
+    }
+}
+
+static void long_clip_typing(layout *l, piece_reserve *r)
+{
+    /* Review's 4 MB at 80x40, sampled over 20 edits. Time is descriptive.
+     * The gate is S4's (2R-1)D plus D on each side and a fixed seam halo. */
+    size_t n = 4000000;
+    uint8_t *text = malloc(n);
+    assert(text);
+    for (size_t i = 0; i < n; ++i)
+        text[i] = (uint8_t)"var a=f(x);"[i % 11];
+    piece_tree *tree = copy_text(r, text, n);
+    free(text);
+    piece_snapshot *s = take(tree);
+    layout_input in = review_input(s, 80, 40, false);
+    in.intent.key.buffer = 81;
+    in.intent.action = VIEWPORT_FOLLOW;
+    in.intent.origin.top.byte = 1900000;
+    uint64_t caret = 2000000;
+    in.intent.selection.caret = in.intent.selection.mark = caret;
+    viewport_answer a;
+    layout_view v;
+    review_step(l, &in, &a, &v);
+    assert(layout_present(l, &v));
+    piece_snapshot_release(s);
+    uint64_t total = 0, peak = 0, steps = 0;
+    for (uint64_t i = 1; i <= 20; ++i) {
+        assert(piece_replace(tree, caret, 0, (const uint8_t *)"q", 1) == PIECE_OK);
+        s = take(tree);
+        in.source.snapshot = s;
+        ++in.intent.serial;
+        ++in.intent.key.text;
+        in.update = LAYOUT_EDIT;
+        in.change = (edit_change){caret, 0, 1, i};
+        in.intent.origin.top = a.top;
+        ++caret;
+        in.intent.selection.caret = in.intent.selection.mark = caret;
+        uint64_t start = os_now_ns();
+        steps = review_step(l, &in, &a, &v);
+        total += os_now_ns() - start;
+        layout_meter count = layout_test_meter(l);
+        if (count.raw_bytes > peak)
+            peak = count.raw_bytes;
+        assert(layout_present(l, &v));
+        piece_snapshot_release(s);
+    }
+    printf("M6 peak %llu raw bytes, last %llu steps, mean %.3f ms/key\n",
+           PH_U(peak), PH_U(steps), (double)total / 20e6);
+    assert(peak <= 81u * VIEWPORT_DISPLAY_MAX);
+    piece_close(tree);
+}
+
+int main(int argc, char **argv)
 {
     base_arena arena;
     work_pool reader;
@@ -856,6 +1110,19 @@ int main(void)
     assert(base_arena_init(&arena, (size_t)VIEWPORT_DISPLAY_MAX * 192) == 0);
     assert(work_pool_init(&reader, 1, 0) == 0);
     assert(piece_reserve_create(&reserve) == PIECE_OK);
+    if (argc > 1) {
+        assert(layout_open(&arena, (layout_limits){41, 80, UTF8_GRAPHEME_BUDGET}, &reader, &l)
+               == LAYOUT_READY);
+        if (strcmp(argv[1], "M1") == 0) eof_visibility(l, reserve);
+        else if (strcmp(argv[1], "M2") == 0) empty_first_line(l, reserve);
+        else if (strcmp(argv[1], "M3") == 0) backward_cost(l, reserve);
+        else if (strcmp(argv[1], "M4") == 0) wrap_motion_cost(l, reserve);
+        else if (strcmp(argv[1], "M5") == 0) paste_reveal(l, reserve);
+        else if (strcmp(argv[1], "M6") == 0) long_clip_typing(l, reserve);
+        else if (strcmp(argv[1], "E11") == 0) cancel_reader(l, reserve, &reader);
+        else assert(false);
+        goto done;
+    }
     assert(layout_open(&arena, (layout_limits){4, 8, UTF8_GRAPHEME_BUDGET}, &reader, &l)
            == LAYOUT_READY);
     const uint8_t short_text[] = "ab\r\ncd\n";
@@ -893,6 +1160,7 @@ int main(void)
     dense_eof(l, reserve);
     bounded_follow(l, reserve);
     publication_cases(l, reserve, &reader);
+done:
     assert(layout_close(l) == LAYOUT_READY);
     piece_reserve_destroy(reserve);
     base_arena_free(&arena);

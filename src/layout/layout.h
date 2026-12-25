@@ -18,7 +18,7 @@
  * or retired. Serial exhaustion retires the owner. */
 typedef struct layout layout;
 typedef enum {
-    LAYOUT_READY, LAYOUT_MORE, LAYOUT_STALE, LAYOUT_CONFLICT, LAYOUT_CAPACITY
+    LAYOUT_READY, LAYOUT_MORE, LAYOUT_WAIT, LAYOUT_STALE, LAYOUT_CONFLICT, LAYOUT_CAPACITY
 } layout_result;
 typedef enum {
     LAYOUT_BIND, LAYOUT_EDIT, LAYOUT_REFLOW, LAYOUT_DECORATE, LAYOUT_RELABEL

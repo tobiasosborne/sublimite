@@ -45,7 +45,7 @@ typedef struct display_line {
 } display_line;
 
 typedef struct entry {
-    uint32_t next, draw, depth, target, origin, jump;
+    uint32_t next, draw, depth, target, jump;
 } entry;
 
 typedef struct row_plan {
@@ -56,7 +56,7 @@ typedef struct row_plan {
 
 typedef struct row_slot {
     viewport_row_cert cert;
-    uint64_t lo, hi, prefix_hi, draw;
+    uint64_t lo, hi, draw;
     uint32_t slot;
 } row_slot;
 
@@ -149,7 +149,7 @@ struct layout {
     uint32_t group_index, group_at, group_end;
     bool group_active;
     bool band_follow, exact, share_prefix, relabel_only, decorate_only;
-    uint64_t band_point, origin_distance, rank;
+    uint64_t band_point, rank;
 
     uint32_t cell, unit, part, part_end, cursor_cell;
     uint64_t style_end, paint_origin;
@@ -512,7 +512,7 @@ static display_line *load_line(layout *l, uint64_t t, bool known, bool synthetic
         if (c->grid == l->length && c->grid)
             c->grid -= GRID;
         if (known || !t)
-            start_raw(l, t, synthetic);
+            start_raw(l, t, known && synthetic);
     }
     display_line *d = c->line;
     while (*credit && c->phase != LOAD_IDLE) {
@@ -743,10 +743,11 @@ static bool table(layout *l, display_line *d, uint64_t target, bool trailing, si
             }
             breaker(l, 0, p->right, l->wrap);
             p->index = d->count ? d->count : 1;
-            l->entries[p->index] = (entry){.target = UINT32_MAX, .origin = UINT32_MAX};
+            l->entries[p->index] = (entry){.target = UINT32_MAX};
             p->phase = TABLE_DEPTH;
             break;
         case TABLE_DEPTH: {
+            METER(l, plan_visits, 1);
             uint32_t i = --p->index;
             entry *at = &l->entries[i];
             entry after = l->entries[at->next];
@@ -756,8 +757,6 @@ static bool table(layout *l, display_line *d, uint64_t target, bool trailing, si
             bool shared = at->next < d->count || d->end == d->next;
             at->target = target >= start && (target < end || (trailing && shared && target == end))
                 ? at->depth : after.target;
-            uint64_t origin = l->input.intent.origin.top.byte;
-            at->origin = origin >= start && origin < end ? at->depth : after.origin;
             if (!i)
                 p->phase = TABLE_READY;
             break;
@@ -778,6 +777,7 @@ static bool jump(layout *l, uint32_t depth, uint32_t *index, size_t *credit)
     }
     while (p->jump_at && *credit) {
         --*credit;
+        METER(l, plan_visits, 1);
         entry *at = &l->entries[--p->jump_at];
         if (at->depth >= depth)
             at->jump = at->depth == depth ? p->jump_at : l->entries[at->next].jump;
@@ -986,6 +986,7 @@ static viewport_progress provider(void *ctx, const viewport_request *q, size_t *
         if (!n)
             return VP_MORE;
         *credit -= n;
+        METER(l, window_bytes, n);
         *e = (viewport_evidence){.bytes = bytes, .off = point, .len = n};
         return VP_DONE;
     }
@@ -1058,8 +1059,6 @@ static bool make_band(layout *l, size_t *credit)
             rows = l->wrap ? l->entries[0].depth : 1;
             depth = l->wrap ? l->entries[0].target : 1;
             ASSERT(depth <= rows);
-            if (l->wrap && l->entries[0].origin <= rows && l->entries[0].origin >= depth)
-                l->origin_distance = l->entries[0].origin - depth;
             before = (uint32_t)minimum(rows - depth, radius);
             after = (uint32_t)minimum(depth - 1, radius);
             if (!band_group(l, d, depth + before, l->middle - before, before + 1 + after, credit))
@@ -1097,8 +1096,6 @@ static bool make_band(layout *l, size_t *credit)
                                   !table(l, d, d->end, true, credit))))
                 return false;
             rows = l->wrap ? l->entries[0].depth : 1;
-            if (l->wrap && l->entries[0].origin <= rows)
-                l->origin_distance = (uint64_t)(l->middle - l->first) + l->entries[0].origin;
             before = (uint32_t)minimum(rows, need - (l->middle - l->first));
             if (!band_group(l, d, before, l->first - before, before, credit))
                 return false;
@@ -1125,36 +1122,8 @@ static uint32_t find_band(const layout *l, uint64_t point)
     return lo == l->first ? lo : lo - 1;
 }
 
-/* A prefix proof from the accepted picture can connect the earliest
- * retained candidate to the origin without planning extra rows above it. */
-static uint64_t accepted_distance(const layout *l)
-{
-    const picture *p = &l->pictures[l->active];
-    viewport_key key = l->input.intent.key;
-    if (!p->view.serial || p->view.key.buffer != key.buffer || p->view.key.geometry != key.geometry ||
-        p->answer.top.byte != l->answer.top.byte)
-        return UINT64_MAX;
-    uint64_t byte = l->band[l->first].cert.byte;
-    uint32_t lo = 0, hi = p->real;
-    while (lo < hi) {
-        uint32_t i = lo + (hi - lo) / 2;
-        uint64_t prior = p->directory[i].cert.byte;
-        if (prior == byte) {
-            if (i && p->directory[i - 1].prefix_hi < l->input.change.off)
-                return (uint64_t)i + l->middle - l->first;
-            break;
-        }
-        if (prior < byte)
-            lo = i + 1;
-        else
-            hi = i;
-    }
-    return UINT64_MAX;
-}
-
 static void place(layout *l)
 {
-    uint32_t rows = l->frame.layout_rows;
     uint32_t top = l->middle;
     if (l->band_follow) {
         uint64_t h = (uint64_t)l->frame.row_px * RENDER_Q8_ONE;
@@ -1168,28 +1137,18 @@ static void place(layout *l)
         if (first < l->first)
             first = l->first;
         uint32_t last = l->middle - (uint32_t)minimum(l->middle - l->first, margin + partial);
-        uint64_t origin = l->answer.top.byte;
-        uint32_t original = find_band(l, origin);
-        if (!owns(l->band[l->first].cert, origin, false) && origin < l->band[l->first].cert.byte) {
-            /* The pinned wrapped edit policy reveals up to a page beyond
-             * the old bottom. Remaining-row counts prove this distance
-             * even when the origin itself is outside the retained band. */
-            uint64_t near_edit = full ? (uint64_t)2 * (full - 1) : 0;
-            top = first;
-            if (l->wrap && l->input.update == LAYOUT_EDIT && l->origin_distance > near_edit &&
-                accepted_distance(l) > near_edit)
-                top = last;
-        } else if (original < first) {
-            top = first;
-        } else {
-            top = original > last ? last : original;
-        }
+        uint32_t original = find_band(l, l->answer.top.byte);
+        top = original < first ? first : (uint32_t)minimum(original, last);
         if (top == l->middle && partial)
             l->answer.top.subrow_q8 = 0;
     }
-    if (l->band[l->last - 1].cert.next == UINT64_MAX && l->last - top < rows) {
+    uint32_t settled = l->frame.height_px / l->frame.row_px;
+    if (!settled)
+        settled = 1;
+    uint32_t remaining = l->last - top;
+    if (l->band[l->last - 1].cert.next == UINT64_MAX &&
+        (remaining < settled || (remaining == settled && l->answer.top.subrow_q8))) {
         l->answer.top.subrow_q8 = 0;
-        uint64_t settled = ((uint64_t)l->frame.height_px + l->frame.row_px - 1) / l->frame.row_px;
         top = l->last - (uint32_t)minimum(settled, l->last - l->first);
     }
     l->top = top;
@@ -1628,8 +1587,7 @@ static bool emit_row(layout *l, picture *p, size_t *credit)
     if (!share)
         METER(l, rows, 1);
     uint64_t hi = share ? prior->hi : r.hi;
-    uint64_t prefix = i && p->directory[i - 1].prefix_hi > hi ? p->directory[i - 1].prefix_hi : hi;
-    p->directory[i] = (row_slot){r.cert, share ? prior->lo : r.lo, hi, prefix,
+    p->directory[i] = (row_slot){r.cert, share ? prior->lo : r.lo, hi,
                                  share ? prior->draw : r.draw, slot};
     l->row_started = false;
     l->cell = 0;
@@ -1669,7 +1627,6 @@ layout_result layout_step(layout *l, size_t credit, viewport_answer *answer, lay
             }
             l->band_follow = follow_action(l->input.intent.action);
             l->band_point = l->band_follow ? l->answer.selection.caret : l->answer.top.byte;
-            l->origin_distance = UINT64_MAX;
             l->middle = l->frame.layout_rows ? l->frame.layout_rows - 1 : 0;
             l->band_phase = BAND_TARGET;
             l->group_active = false;
