@@ -169,7 +169,7 @@ static void press(uint8_t code, bool down)
 }
 
 enum { CTRL = 0xffe3, SHIFT = 0xffe1, ENTER = 0xff0d, BACK = 0xff08, HOME = 0xff50, END = 0xff57, LEFT = 0xff51,
-       RIGHT = 0xff53 };    /* X11/keysymdef.h */
+       UP = 0xff52, RIGHT = 0xff53, DOWN = 0xff54, PAGE_UP = 0xff55, PAGE_DOWN = 0xff56 };    /* X11/keysymdef.h */
 
 static void chord(uint32_t mod, uint32_t mod2, uint32_t sym)
 {
@@ -1352,8 +1352,8 @@ static void unseen(void)
     CHECK(ended() == 0 && journals() == 0);
 }
 
-/* Keys that wait cost nothing: the server answers no frame, so the third
- * motion waits, and the letters, sizes and the save stand behind it. */
+/* No key and no save waits for a frame: the server answers none. The size
+ * that does wait for it costs nothing. */
 static void waiting(void)
 {
     const char *path = in_root("waiting.txt"), *const args[] = { path, NULL };
@@ -1367,6 +1367,7 @@ static void waiting(void)
     linger();
     CHECK(kill(xvfb, SIGSTOP) == 0);
     CHECK(unlink(in_root("hold-loop")) == 0);
+    WAIT_FOR(holds(path, "abcd\n", 5));
     linger();
     uint64_t before = ticks();
     (void)usleep(1000000);
@@ -1374,7 +1375,6 @@ static void waiting(void)
     CHECK(kill(xvfb, SIGCONT) == 0);
     (void)printf("waiting for a frame: %llu ticks of 100 in 1 s\n", (unsigned long long)spent);
     CHECK(spent <= 1);                      /* (P) as in idle */
-    WAIT_FOR(holds(path, "abcd\n", 5));
     quit(0);
 }
 
@@ -1515,6 +1515,94 @@ static void large(void)
     quit(0);
 }
 
+static void trace_read(const char *name, trace_loaded *t)
+{
+    os_dir dir;
+    os_file dump;
+    CHECK(os_dir_open(&dir, root) == OS_OK && os_file_open_at(&dump, &dir, name, OS_OPEN_READ) == OS_OK);
+    CHECK(trace_fmt_load_dump(&dump, t) == 0);
+    os_file_close(&dump);
+    os_dir_close(&dir);
+}
+
+/* The frames after the first key's up to the last key's. */
+static unsigned frames(const char *name)
+{
+    trace_loaded t;
+    uint64_t first = 0, last = 0;
+    trace_read(name, &t);
+    for (size_t i = 0; i < t.nrecs; i++) {
+        if (t.recs[i].ev != TRACE_T3_RENDER_DONE) continue;
+        if (!first) first = t.recs[i].frame_id;
+        last = t.recs[i].frame_id;
+    }
+    trace_fmt_dump_free(&t);
+    CHECK(first);
+    return (unsigned)(last - first);
+}
+
+/* Moves that stand in a queue end where the same moves end one by one, with
+ * the same rows in the window, and only their end is painted. */
+static void queued_moves(void)
+{
+    enum { MOVES = 150, LINES = 300 };
+    static const uint32_t moves[][2] = { { 0, RIGHT }, { 0, DOWN }, { 0, RIGHT }, { 0, UP }, { 0, DOWN }, { 0, END },
+        { 0, LEFT }, { CTRL, RIGHT }, { 0, PAGE_DOWN }, { 0, DOWN }, { SHIFT, RIGHT }, { 0, HOME }, { CTRL, LEFT },
+        { SHIFT, DOWN }, { 0, PAGE_UP }, { 0, RIGHT }, { 0, DOWN } };
+    static char text[LINES * 80], one[LINES * 80 + 1];
+    const char *path = in_root("moves.c"), *const args[] = { "--trace", in_root("moves.trace"), path, NULL };
+    size_t n = 0;
+    for (int i = 0; i < LINES; i++)
+        n += (size_t)snprintf(text + n, sizeof text - n, "%.*s%s %d;\n", i % 5, "\t\t\t\t",
+                              i % 7 == 3 ? "" : i % 3 ? "int m = other_name + 1" : "x = \xe6\xbc\xa2\xe6\xbc\xa2", i);
+    uint32_t *seen = NULL;
+    size_t size = 0;
+    for (int queued = 0; queued < 2; queued++) {
+        put(path, text, n);
+        start(args);
+        key(RIGHT);
+        WAIT_FOR(shows_caret(0, 1));
+        linger();
+        if (queued) hold_loop();
+        unsigned turn = 7;
+        for (int i = 0; i < MOVES; i++) {
+            turn = turn * 1103515245u + 12345u;
+            const uint32_t *m = moves[(turn >> 16) % (sizeof moves / sizeof *moves)];
+            chord(m[0], 0, m[1]);
+            if (!queued) (void)usleep(20000);
+        }
+        if (queued) free_loop();
+        if (!queued) {
+            linger();
+            linger();
+            picture p = look();
+            size = (size_t)p.w * (size_t)p.h * sizeof *p.px;
+            seen = malloc(size);
+            CHECK(seen);
+            memcpy(seen, p.px, size);
+        } else {
+            WAIT_FOR(!memcmp(seen, look().px, size));   /* both have the first size */
+        }
+        key('q');
+        chord(CTRL, 0, 's');
+        WAIT_FOR(!holds(path, text, n));
+        linger();
+        FILE *f = fopen(path, "rb");
+        CHECK(f);
+        if (!queued) {
+            one[fread(one, 1, sizeof one - 1u, f)] = 0;
+        } else {
+            CHECK(holds_text(path, one));
+        }
+        (void)fclose(f);
+        quit(0);
+    }
+    free(seen);
+    unsigned painted = frames("moves.trace");
+    (void)printf("%d queued moves: %u frames\n", MOVES, painted);
+    CHECK(painted <= MOVES / 10);
+}
+
 static void percentile(const trace_loaded *t, enum trace_ev to, const char *name, size_t least)
 {
     static uint64_t lat[TRACE_RING_CAP];
@@ -1557,16 +1645,11 @@ static void typing(void)
     (void)printf("Law 2: guard active=%d, %llu keys, %zu allocations on the UI thread, %zu on others\n",
                  active, keys, own, other);
     CHECK(active == 1 && keys >= KEYS / 2 && own == 0);
-    os_dir dir;
-    os_file dump;
     trace_loaded t;
-    CHECK(os_dir_open(&dir, root) == OS_OK && os_file_open_at(&dump, &dir, "typing.trace", OS_OPEN_READ) == OS_OK);
-    CHECK(trace_fmt_load_dump(&dump, &t) == 0);
+    trace_read("typing.trace", &t);
     percentile(&t, TRACE_T3_RENDER_DONE, "submit", KEYS / 2);
     percentile(&t, TRACE_T4_PRESENT_SUBMITTED, "present", 1);
     trace_fmt_dump_free(&t);
-    os_file_close(&dump);
-    os_dir_close(&dir);
 }
 
 int main(int argc, char **argv)
@@ -1577,7 +1660,7 @@ int main(int argc, char **argv)
         CASE(edit_save_quit), CASE(wrong_bytes), CASE(failed_sync), CASE(crash), CASE(server_hangs),
         CASE(early_resize), CASE(small_sizes), CASE(unseen), CASE(waiting), CASE(full_disk),
         CASE(replace_asks), CASE(write_protected), CASE(font_sizes), CASE(discard_asks), CASE(new_file), CASE(save_behind), CASE(slow_quit),
-        CASE(pointing), CASE(failed_says), CASE(saved_twice), CASE(changed_twice), CASE(failed_twice),
+        CASE(pointing), CASE(queued_moves), CASE(failed_says), CASE(saved_twice), CASE(changed_twice), CASE(failed_twice),
         CASE(saved_then_closed), CASE(failed_not_closed), CASE(cut_short),
         ALONE(typing), ALONE(large), ALONE(idle) };
     unsigned from, to;

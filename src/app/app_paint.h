@@ -40,7 +40,7 @@ typedef struct app_paint_result {
     render_rc render; /* consulted once layout is READY */
     render_need need;
     render_frame_id frame; /* nonzero on render acceptance */
-    viewport_answer answer; /* install only on LAYOUT_READY with a frame */
+    viewport_answer answer; /* the accepted frame's */
     bool retry_pressure; /* accepted changes may have released a visible glyph */
 } app_paint_result;
 
@@ -76,6 +76,12 @@ render_rc app_paint_bind(app_paint *, render *, font_async *, const render_bindi
  * A new action needs a new intent serial. To repair chrome, ink or rank
  * for a presented intent, reuse its key and serial. */
 layout_result app_paint_begin(app_paint *, const app_paint_frame *);
+/* Lay the begun frame out, no more: nothing is submitted. On READY the
+ * answer is the intent's, true whether its frame is ever painted or not.
+ * The caller may install it and begin the next intent from it, which
+ * supersedes the frame, or go on to app_paint_step, which submits it.
+ * Other results are as in app_paint_step. */
+layout_result app_paint_layout(app_paint *, size_t credit, viewport_answer *);
 /* Advance once. MORE is runnable. On layout WAIT, service the shared reader
  * wake or supply a newer rank snapshot with begin. On render WAIT/BUSY,
  * route feedback and step again, or supersede with a newer committed frame.

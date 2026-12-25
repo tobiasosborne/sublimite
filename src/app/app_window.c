@@ -56,8 +56,9 @@ typedef enum window_phase {
     WINDOW_SHUT_LAYOUT, WINDOW_SHUT_FONT, WINDOW_SHUT_RENDER, WINDOW_SHUT_PLAT
 } window_phase;
 
-/* What the pending frame's answer is for. Input behind a motion waits for
- * it, since the next command starts from its caret. */
+/* What the pending layout's answer is for. Input behind a motion waits for
+ * it, since the next command starts from its caret; it does not wait for the
+ * frame. */
 typedef enum window_answer { ANSWER_VIEW, ANSWER_CARET, ANSWER_WALK } window_answer;
 
 typedef enum window_frame {
@@ -101,6 +102,7 @@ struct app_window {
     plat_surface surface;
     plat_event held[HELD];      /* input in its order, the oldest at first_held */
     unsigned first_held, held_count;
+    uint64_t behind;            /* the last event the next frame waits for, or 0 */
     bool deaf;                  /* no room: plat is not listened to */
     bool drag;
     uint64_t click_ns, click_byte;
@@ -128,6 +130,7 @@ struct app_window {
     window_answer answer;
     cmd_id walk;
     viewport_intent intent;
+    bool placed;                /* the intent's answer is in the view */
     viewport_state view;
     uint64_t preferred;
     uint64_t owner;             /* the buffer the fields above speak of */
@@ -462,6 +465,7 @@ static void act(app_window *w, viewport_action action, window_answer answer)
 {
     uint64_t serial = w->intent.serial + 1u;
     w->intent = (viewport_intent){ .serial = serial, .action = action };
+    w->placed = false;
     w->answer = answer;
     w->frame = FRAME_DUE;
 }
@@ -980,7 +984,9 @@ static layout_result begin(app_window *w, app_buffer *b)
     w->intent.origin = w->view;
     w->intent.selection = (viewport_selection){ at.selection.active.cursor, at.selection.active.anchor,
                                                 w->preferred };
-    app_paint_frame f = { .intent = w->intent,
+    viewport_intent intent = w->intent;
+    if (w->placed) intent.action = VIEWPORT_RESTORE;    /* it has moved the view already */
+    app_paint_frame f = { .intent = intent,
         .source = { .snapshot = at.snapshot, .validate = file_backing_validate,
                     .rank_serial = b->rank_serial },
         .previous_text = w->change_from, .change = w->change, .tabs = w->tabs,
@@ -992,7 +998,7 @@ static layout_result begin(app_window *w, app_buffer *b)
     return app_paint_begin(w->paint, &f);
 }
 
-/* The accepted frame's answer becomes the state. */
+/* The layout's answer becomes the state, painted or not. */
 static void install(app_window *w, app_buffer *b, const viewport_answer *answer)
 {
     edit_boundary at;
@@ -1000,6 +1006,7 @@ static void install(app_window *w, app_buffer *b, const viewport_answer *answer)
     viewport_selection s = w->intent.selection;
     window_answer kind = w->answer;
     w->answer = ANSWER_VIEW;
+    w->placed = true;
     if (!viewport_accept(&w->view, &s, &w->intent, answer)) return;
     if (kind == ANSWER_WALK) {
         cmd c = { .id = w->walk };
@@ -1027,6 +1034,27 @@ static void again(app_window *w)
     w->frame = FRAME_CLEAN;
 }
 
+/* No frame of this text can be painted, one with a message neither: the
+ * title tells it. The next key tries again. */
+static void unreadable(app_window *w)
+{
+    if (w->titled == TITLE_LOST) asked(w);  /* and it tells how to close */
+    w->lost = true;
+    w->a->moved = true;
+    w->answer = ANSWER_VIEW;
+    w->frame = FRAME_CLEAN;
+}
+
+/* Input that came while the frame was laid out goes before it: what is
+ * painted is the latest state. Only what stood in the queue when that began
+ * does, so that a stream of input cannot hold every frame back. */
+static bool catches_up(app_window *w)
+{
+    if (!w->held_count) return false;
+    if (!w->behind) w->behind = w->held[(w->first_held + w->held_count - 1u) % HELD].seq;
+    return w->held[w->first_held].seq <= w->behind;
+}
+
 static void paint(app_window *w)
 {
     app_buffer *b = live(w);
@@ -1042,8 +1070,8 @@ static void paint(app_window *w)
             }
             w->frame = FRAME_PENDING;
         }
-        app_paint_result r = app_paint_step(w->paint, UTF8_GRAPHEME_BUDGET);
-        switch (r.layout) {
+        viewport_answer answer;
+        switch (app_paint_layout(w->paint, UTF8_GRAPHEME_BUDGET, &answer)) {
         case LAYOUT_MORE: continue;
         case LAYOUT_WAIT: return;       /* the reader's wake */
         case LAYOUT_STALE:
@@ -1051,16 +1079,22 @@ static void paint(app_window *w)
             again(w);
             return;
         case LAYOUT_CONFLICT:
-            /* No frame of this text can be painted, one with a message
-             * neither: the title tells it. The next key tries again. */
-            if (w->titled == TITLE_LOST) asked(w);  /* and it tells how to close */
-            w->lost = true;
-            w->a->moved = true;
-            w->answer = ANSWER_VIEW;
-            w->frame = FRAME_CLEAN;
+            unreadable(w);
             return;
         case LAYOUT_READY: break;
         }
+        install(w, b, &answer);
+        if (catches_up(w)) {
+            input(w);
+            if (w->a->session == SESSION_DRAINING || w->a->end.step != APP_STEP_MORE || live(w) != b) return;
+        }
+        if (w->frame == FRAME_DUE) continue;    /* a newer state takes the frame's place */
+        app_paint_result r = app_paint_step(w->paint, UTF8_GRAPHEME_BUDGET);
+        if (r.layout == LAYOUT_CONFLICT) {
+            unreadable(w);
+            return;
+        }
+        ASSERT(r.layout == LAYOUT_READY);
         switch (r.render) {
         case RENDER_OK:
             measure_submit(w);
@@ -1069,8 +1103,8 @@ static void paint(app_window *w)
             w->tries = 0;
             w->frame = r.retry_pressure || w->frame == FRAME_AGAIN ? FRAME_DUE : FRAME_CLEAN;
             w->input_first = w->input_last = 0;
+            w->behind = 0;
             w->a->moved = true;
-            install(w, b, &r.answer);
             return;
         case RENDER_MORE: continue;
         case RENDER_STALE: continue;

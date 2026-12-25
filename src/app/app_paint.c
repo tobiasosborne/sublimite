@@ -749,26 +749,26 @@ static render_rc get_tile(void *ctx, render_image_id id, render_tile_view *out)
         ? RENDER_OK : RENDER_STALE;
 }
 
-app_paint_result app_paint_step(app_paint *p, size_t credit)
+layout_result app_paint_layout(app_paint *p, size_t credit, viewport_answer *answer)
 {
-    app_paint_result r = {.layout = LAYOUT_STALE};
-    if (!p) return r;
+    if (!p) return LAYOUT_STALE;
     picture *pic = candidate(p);
+    layout_result rc;
     switch (p->phase) {
     case PAINT_IDLE:
-        return r;
+        return LAYOUT_STALE;
     case PAINT_RESTART:
-        r.layout = begin_layout(p, &p->frame, false);
-        if (r.layout != LAYOUT_READY) {
+        rc = begin_layout(p, &p->frame, false);
+        if (rc != LAYOUT_READY) {
             app_paint_cancel(p);
-            return r;
+            return rc;
         }
         /* fall through */
     case PAINT_LAYOUT:
-        r.layout = layout_step(p->layout, credit, &pic->answer, &pic->view);
-        if (r.layout != LAYOUT_READY) {
-            if (r.layout != LAYOUT_MORE && r.layout != LAYOUT_WAIT) forget_request(p);
-            return r;
+        rc = layout_step(p->layout, credit, &pic->answer, &pic->view);
+        if (rc != LAYOUT_READY) {
+            if (rc != LAYOUT_MORE && rc != LAYOUT_WAIT) forget_request(p);
+            return rc;
         }
         draw_status(p, pic);
         p->phase = PAINT_SUBMIT;
@@ -776,8 +776,17 @@ app_paint_result app_paint_step(app_paint *p, size_t credit)
     case PAINT_SUBMIT:
         break;
     }
+    *answer = pic->answer;
+    return LAYOUT_READY;
+}
 
-    r.layout = LAYOUT_READY;
+app_paint_result app_paint_step(app_paint *p, size_t credit)
+{
+    app_paint_result r = {0};
+    viewport_answer answer;
+    r.layout = app_paint_layout(p, credit, &answer);
+    if (r.layout != LAYOUT_READY) return r;
+    picture *pic = candidate(p);
     prepare(p, pic);
     render_source source = {p, current, get_run, get_row, get_region, get_identity, get_tile};
     r.render = render_submit(p->renderer, &p->offer, &source, &r.frame, &r.need);

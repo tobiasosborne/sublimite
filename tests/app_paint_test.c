@@ -207,6 +207,53 @@ static void sequence(void)
     ap_close(&f);
 }
 
+/* One move from the state the one before it left, painted or not. */
+static void move(ap_fixture *f, viewport_action action, bool painted)
+{
+    viewport_answer got;
+    ++f->frame.intent.serial;
+    f->frame.intent.action = action;
+    if (painted) {
+        got = ap_submit(f).answer;
+    } else {
+        layout_result rc;
+        assert(app_paint_begin(f->paint, &f->frame) == LAYOUT_READY);
+        while ((rc = app_paint_layout(f->paint, UTF8_GRAPHEME_BUDGET, &got)) == LAYOUT_MORE) {}
+        assert(rc == LAYOUT_READY);
+    }
+    f->frame.intent.origin.top = got.top;
+    f->frame.intent.selection = got.selection;
+}
+
+/* An answer is good without its frame, and a picture that was never
+ * submitted leaves the one on the screen as it is. */
+static void unpainted_moves(void)
+{
+    static const char text[] = "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine\nten";
+    static const viewport_action moves[] = { VIEWPORT_RIGHT, VIEWPORT_DOWN, VIEWPORT_END, VIEWPORT_PAGE_DOWN,
+        VIEWPORT_LEFT, VIEWPORT_DOWN, VIEWPORT_WORD_LEFT, VIEWPORT_UP, VIEWPORT_DOWN, VIEWPORT_DOWN };
+    static render_cell shown[ROWS + 1][COLS];
+    viewport_intent end[2];
+    uint32_t frames[2];
+    for (int painted = 0; painted < 2; ++painted) {
+        ap_fixture f;
+        ap_open(&f, COLS, ROWS, 8, text);
+        uint32_t first = ap_submit(&f).frame.frame;
+        for (size_t i = 0; i < sizeof moves / sizeof *moves; ++i) move(&f, moves[i], painted);
+        if (!painted) assert(point(&f, 6, 1, 0).byte == 1);
+        app_paint_result r = painted ? ap_submit(&f) : ap_step(&f);
+        while (!r.frame.frame) r = ap_step(&f);
+        frames[painted] = r.frame.frame - first;
+        end[painted] = f.frame.intent;
+        if (!painted) memcpy(shown, picture, sizeof picture);
+        ap_close(&f);
+    }
+    assert(frames[0] == 1 && frames[1] == sizeof moves / sizeof *moves + 1);
+    assert(!memcmp(&end[0].selection, &end[1].selection, sizeof end[0].selection));
+    assert(end[0].origin.top.byte == end[1].origin.top.byte && end[0].origin.top.byte > 0);
+    assert(!memcmp(shown, picture, sizeof picture));
+}
+
 static void chrome_scroll(void)
 {
     ap_fixture f;
@@ -670,6 +717,7 @@ int main(int argc, char **argv)
 {
     if (argc == 1 || !strcmp(argv[1], "capacity")) admit_capacity();
     if (argc == 1 || !strcmp(argv[1], "sequence")) sequence();
+    if (argc == 1 || !strcmp(argv[1], "unpainted-moves")) unpainted_moves();
     if (argc == 1 || !strcmp(argv[1], "chrome-scroll")) chrome_scroll();
     if (argc == 1 || !strcmp(argv[1], "status-fields")) status_fields();
     if (argc == 1 || !strcmp(argv[1], "wrap-relabel")) wrap_and_relabel();
