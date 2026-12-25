@@ -443,6 +443,13 @@ clean:
 DEP_DIRS := $(wildcard $(addprefix $(B)/,$(CFGS)))
 -include $(if $(DEP_DIRS),$(shell find $(DEP_DIRS) -name '*.d'))
 
+# Observe the parked owner and inject XI2 wire packets at XCB intake.
+PLAT_FIXTURE_WRAP := -Wl,--wrap=os_waitset_modify,--wrap=xcb_poll_for_event,--wrap=xcb_change_window_attributes,--wrap=xcb_get_property_reply,--wrap=xkb_x11_keymap_new_from_device,--wrap=xcb_disconnect,--wrap=os_now_ns,--wrap=os_waitset_remove,--wrap=os_socket_abort
+LDFLAGS_plat_test := $(PLAT_FIXTURE_WRAP)
+LDFLAGS_law2_plat_test := $(REL_GUARD) $(PLAT_FIXTURE_WRAP)
+$(B)/rel/bench/plat_bench: $(B)/rel/bench/plat_bench.o $(call libs_desc,rel)
+	$(CC_RELEASE) $(REL_F) -pthread $^ $(PLAT_FIXTURE_WRAP) -Wl,--wrap=os_waitset_wait,--wrap=plat_owner_event $(LDLIBS) -o $@
+
 # W2 font: check every byte of the signed bakes independently of runtime raster.
 $(B)/atlasbake: tools/atlasbake.c $(B)/rel/src/font/embedded.o src/font/identity.h vendor/stb_truetype.h
 	$(CC_RELEASE) $(WARN) $(REL_F) $(INC) -isystem vendor -Wno-unused-function $(filter %.c %.o,$^) $(LDLIBS) -o $@

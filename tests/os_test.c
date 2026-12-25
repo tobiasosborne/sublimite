@@ -946,6 +946,31 @@ static void case_modes(void)
     os_dir_close(&dir);
 }
 
+static void write_broken_pipe(void *arg)
+{
+    int fd = *(const int *)arg;
+    CHECK(write(fd, "x", 1) == -1 && errno == EPIPE);
+}
+
+static void case_sigpipe(void)
+{
+    int pipefd[2];
+    CHECK(pipe(pipefd) == 0);
+    CHECK(close(pipefd[0]) == 0);
+    struct sigaction action = {.sa_handler = SIG_DFL}, previous;
+    CHECK(sigemptyset(&action.sa_mask) == 0);
+    CHECK(sigaction(SIGPIPE, &action, &previous) == 0);
+    sigset_t old_mask, sigpipe;
+    CHECK(sigemptyset(&sigpipe) == 0 && sigaddset(&sigpipe, SIGPIPE) == 0);
+    CHECK(pthread_sigmask(SIG_UNBLOCK, &sigpipe, &old_mask) == 0);
+    os_thread writer;
+    OK(os_thread_start(&writer, write_broken_pipe, &pipefd[1]));
+    OK(os_thread_join(&writer));
+    CHECK(close(pipefd[1]) == 0);
+    CHECK(pthread_sigmask(SIG_SETMASK, &old_mask, NULL) == 0);
+    CHECK(sigaction(SIGPIPE, &previous, NULL) == 0);
+}
+
 typedef struct capture_probe {
     char reply[64]; /* Fits a decimal pid or the short shell replies below. */
     size_t used, polls;
@@ -975,8 +1000,22 @@ static size_t open_fds(void)
     return count;
 }
 
+static void capture_signal_mask(void *unused)
+{
+    (void)unused;
+    capture_probe probe = {0};
+    int code = -1;
+    const char *const mask[] = {"/bin/grep", "SigBlk", "/proc/self/status", NULL};
+    OK(os_run_capture(mask, os_now_ns() + HANG_GUARD_NS, capture_step, &probe, &code));
+    CHECK(code == 0 && !strcmp(probe.reply, "SigBlk:\t0000000000000000\n"));
+}
+
 static void case_capture(void)
 {
+    /* os blocks SIGPIPE on its own threads. A child must not inherit that. */
+    os_thread caller;
+    OK(os_thread_start(&caller, capture_signal_mask, NULL));
+    OK(os_thread_join(&caller));
     size_t descriptors = open_fds();
     capture_probe probe = {0};
     int code = -1;
@@ -1041,6 +1080,7 @@ static const struct {
     {"errors", case_errors},
     {"clocks", case_clocks},
     {"threads", case_threads},
+    {"sigpipe", case_sigpipe},
     {"wake", case_wake},
     {"files", case_files},
     {"modes", case_modes},

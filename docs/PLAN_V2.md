@@ -55,7 +55,7 @@ L3  libgfx_plat.a  plat (src/plat/plat.h + plat_native.h + DPI helpers relocated
                    gl (single measured GL 3.3-compatible direct-cell/TBO path),
                    font (stb hostile-input validator + GSUB + baked ASCII cold-start +
                          single live font_async owner with explicit T5-ordered pin tokens)
-                   [Internal order: plat_types < x11 | wayland; render_types < render < raster | gl;
+                   [Internal order: plat_types < x11 | wayland < plat_factory; render_types < render < raster | gl;
                     render_types < font; plat_native < raster | gl]
         │
 L4  libui.a        viewport (persistent byte anchor + full certified visual-row descriptor +
