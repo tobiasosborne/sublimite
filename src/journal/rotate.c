@@ -104,12 +104,22 @@ static os_err create(candidate *c)
                            OS_OPEN_RDWR | OS_OPEN_CREATE | OS_OPEN_TRUNC | OS_OPEN_NOFOLLOW);
 }
 
+/* After create, which gave back what a kill had left of another candidate. A
+ * disk that cannot say is tried. */
+static os_err look_for_room(candidate *c)
+{
+    uint64_t space;
+    c->no_room = c->room && os_dir_space(c->dir, &space) == OS_OK && space < c->room;
+    return c->no_room ? OS_E_NOSPC : OS_OK;
+}
+
 void journal_candidate_copy(candidate *c)
 {
     os_stat st = {0};
     c->file = (os_file)OS_FILE_INIT;
     c->file_end = 0;
     c->err = create(c);
+    if (c->err == OS_OK) c->err = look_for_room(c);
     if (c->err == OS_OK) c->err = copy_records(c);
     if (c->err == OS_OK) c->err = seal(c);
     if (c->err == OS_OK) c->err = os_file_sync(&c->file);

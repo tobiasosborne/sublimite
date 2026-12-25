@@ -172,6 +172,8 @@ typedef enum switch_state {
     SWITCH_PARENT_RUNNING,  /* a worker syncs it */
     SWITCH_PARENT_FAILED    /* the same, and the last attempt failed; to be reported */
 } switch_state;
+/* CLOSED: the name is another file's, and that one cannot be kept. */
+typedef enum way_back { WAY_OPEN, WAY_CLOSED } way_back;
 /* The job that syncs the directory. */
 typedef struct parent_barrier {
     journal *j;
@@ -193,6 +195,11 @@ struct journal {
     switch_state switching;
     image_place place;              /* of image */
     candidate *candidate;           /* BUILDING to NAME_UNKNOWN */
+    /* While the image is in memory: the files under its name that this session
+     * took over whole. The second is one whose rename could not be seen. */
+    os_identity ours[2];
+    way_back way_back;
+    char kept_aside[OS_NAME_MAX];   /* empty: none */
     switch_state fallback;          /* where a failed candidate leaves this: IDLE, or PARENT still owed */
     parent_barrier parent;
     journal_recovery *recovery;     /* until its request has a result */
@@ -647,7 +654,7 @@ static void candidate_drop(journal *j)
 }
 
 /* Lends the image as it stands, with the frame it may miss, to a worker. */
-static journal_err switch_begin(journal *j, image_place to)
+static journal_err switch_begin(journal *j, image_place to, uint64_t room)
 {
     base_arena memory = {0};
     if (base_arena_init(&memory, sizeof(candidate) + CANDIDATE_WINDOW)) return JOURNAL_NOMEM;
@@ -656,6 +663,7 @@ static journal_err switch_begin(journal *j, image_place to)
     c->j = j;
     c->phase = JOB_RUN;
     c->to = to;
+    c->room = room;
     c->from = j->image;
     c->dir = &j->dir;
     c->leaf = j->leaf;
@@ -690,6 +698,8 @@ static void switch_settled(journal *j)
 static void switch_route(journal *j)
 {
     candidate *c = j->candidate;
+    if (c->to == IMAGE_ON_DISK) j->ours[1] = (os_identity){0};
+    else if (j->place == IMAGE_ON_DISK) j->ours[0] = j->inode;
     os_file_close(&j->image);
     j->image = c->file;
     c->file = (os_file)OS_FILE_INIT;
@@ -697,6 +707,7 @@ static void switch_route(journal *j)
     j->end.image_epoch++;
     j->end.file_end = c->file_end;
     j->durable.image_epoch = j->end.image_epoch;
+    if (j->place == IMAGE_IN_MEMORY) j->durable = (journal_position){.image_epoch = j->end.image_epoch}; /* of the disk */
     for (size_t i = 0; i < j->owners; i++) {
         owner *who = (owner *)(void *)j->owner_table.base + i;
         who->boundary = carried(j, who->boundary);
@@ -730,11 +741,39 @@ static void switch_look(journal *j)
     else j->switching = e == OS_OK || e == OS_E_NOENT ? SWITCH_FAILED : SWITCH_NAME_UNKNOWN;
 }
 
+/* The same for an image out of memory. Whatever comes of it, the one in memory
+ * can go on: under the name is then a true earlier state, or a file that was
+ * never this session's. */
+static void switch_return(journal *j)
+{
+    char name[OS_NAME_MAX];
+    candidate *c = j->candidate;
+    os_stat st = {0};
+    c->err = os_stat_at(&j->dir, j->leaf, OS_STAT_NOFOLLOW, &st);
+    if (c->err == OS_OK && !os_identity_equal(&st.id, &j->ours[0]) && !os_identity_equal(&st.id, &j->ours[1])) {
+        c->err = journal_candidate_exchange(&j->dir, j->leaf, &c->inode, j->kept_aside);
+        if (c->err != OS_OK) j->way_back = WAY_CLOSED;
+    } else if (c->err == OS_OK || c->err == OS_E_NOENT) {
+        j->ours[0] = st.id;
+        journal_candidate_name(j->leaf, name);
+        c->err = os_rename_at(&j->dir, name, &j->dir, j->leaf, OS_RENAME_REPLACE);
+        os_err seen = c->err == OS_OK ? OS_OK : os_stat_at(&j->dir, j->leaf, OS_STAT_NOFOLLOW, &st);
+        if (seen != OS_OK) j->ours[1] = c->inode;
+        else if (os_identity_equal(&st.id, &c->inode)) c->err = OS_OK;
+    }
+    if (c->err == OS_OK) switch_route(j);
+    else j->switching = SWITCH_FAILED;
+}
+
 static void switch_rename(journal *j)
 {
     char name[OS_NAME_MAX];
     if (j->candidate->to == IMAGE_IN_MEMORY) {
         switch_route(j);
+        return;
+    }
+    if (j->place == IMAGE_IN_MEMORY) {
+        switch_return(j);
         return;
     }
     journal_candidate_name(j->leaf, name);
@@ -765,8 +804,11 @@ static journal_err switch_failed(journal *j)
     const candidate *c = j->candidate;
     /* A machine that counts its memory strictly answers a write there NOSPC. */
     bool memory = c->to == IMAGE_IN_MEMORY && (c->err == OS_E_NOMEM || c->err == OS_E_NOSPC);
+    bool closed = c->to == IMAGE_ON_DISK && j->way_back == WAY_CLOSED, no_room = c->no_room;
     candidate_drop(j);
     j->switching = j->fallback;
+    if (closed) return JOURNAL_DAMAGED;
+    if (no_room) return JOURNAL_LIMIT;
     return memory ? JOURNAL_NOMEM : JOURNAL_IO;
 }
 
@@ -774,7 +816,7 @@ static journal_err switch_failed(journal *j)
 static journal_err switch_drive(journal *j)
 {
     switch (j->switching) {
-    case SWITCH_IDLE: return switch_begin(j, j->place); /* a repair stays where the image is */
+    case SWITCH_IDLE: return switch_begin(j, j->place, 0); /* a repair stays where the image is */
     case SWITCH_FAILED: return switch_failed(j);
     case SWITCH_NAME_UNKNOWN:
         switch_look(j);
@@ -837,6 +879,7 @@ journal_err journal_to_memory(journal *j)
     case SWITCH_NAME_UNKNOWN:
         /* Either image under the name is a true earlier state. If this move
          * fails, the one that serves cannot be trusted to be the named one. */
+        j->ours[1] = j->candidate->inode;
         candidate_drop(j);
         j->writeback = WRITEBACK_LOST;
         break;
@@ -849,7 +892,25 @@ journal_err journal_to_memory(journal *j)
     j->switching = j->fallback; /* what was found above is given up, or owed again after a failure */
     if (j->place == IMAGE_IN_MEMORY && j->writeback == WRITEBACK_INTACT) return JOURNAL_OK;
     if (j->barrier_state == BARRIER_RUNNING) return JOURNAL_WAIT;
-    return switch_begin(j, IMAGE_IN_MEMORY);
+    return switch_begin(j, IMAGE_IN_MEMORY, 0);
+}
+
+journal_err journal_to_disk(journal *j, uint64_t spare)
+{
+    ASSERT(j != NULL);
+    if (j->image_state == IMAGE_PENDING) return JOURNAL_WAIT;
+    if (j->place == IMAGE_ON_DISK) return journal_reconcile(j);
+    if (j->switching != SWITCH_IDLE) return switch_drive(j);
+    if (j->way_back == WAY_CLOSED || !os_dir_is_open(&j->dir)) return JOURNAL_DAMAGED;
+    if (j->barrier_state == BARRIER_RUNNING) return JOURNAL_WAIT;
+    uint64_t image = j->end.file_end + JOURNAL_PAGE_BYTES; /* and its seal */
+    return switch_begin(j, IMAGE_ON_DISK, image + (spare < UINT64_MAX - image ? spare : UINT64_MAX - image));
+}
+
+const char *journal_kept_aside(const journal *j)
+{
+    ASSERT(j != NULL);
+    return j->kept_aside[0] ? j->kept_aside : NULL;
 }
 
 journal_append_cost journal_writer_append_cost(const journal *j) { return j->cost; }
@@ -1786,12 +1847,13 @@ journal_err journal_writer_adopt(journal *j, os_file *image, image_place place)
     return JOURNAL_OK;
 }
 
-void journal_writer_name(journal *j, os_dir *dir, const char *leaf)
+void journal_writer_name(journal *j, os_dir *dir, const char *leaf, os_identity whole)
 {
     size_t n = strlen(leaf);
     ASSERT(n < sizeof j->leaf);
     memcpy(j->leaf, leaf, n + 1);
     j->dir = *dir;
+    j->ours[0] = whole;
     *dir = (os_dir)OS_DIR_INIT;
 }
 

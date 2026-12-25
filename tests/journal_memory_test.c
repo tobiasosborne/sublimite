@@ -23,6 +23,9 @@ static bool rename_unseen, dir_fails;
 static _Atomic bool barrier_waits, barrier_fails;
 static int memory_fd = -1;          /* the newest memory file, for reading */
 static unsigned disk_steps;         /* writes, syncs and renames that a switch makes on the disk */
+static int fail_step = -1;          /* the n-th of them fails and does nothing */
+static bool rename_lies, rename_blinds; /* it is done and reports an error; and the name cannot be seen then */
+static uint64_t disk_space = UINT64_MAX; /* what the disk says is free */
 static uint64_t written;
 
 static bool on_disk(const os_file *f)
@@ -36,6 +39,47 @@ static void count_bytes(size_t n)
     REQUIRE(__atomic_add_fetch(&written, n, __ATOMIC_RELAXED) < (uint64_t)256 << 20); /* (G) A36: this suite's cap */
 }
 
+/* What a kill in front of each disk step would leave: a copy of the place. */
+enum { SHOTS = 32 };
+static const place *shot_of;
+static place shot[SHOTS];
+static unsigned shots;
+static void take_shot(void)
+{
+    if (!shot_of) return;
+    REQUIRE(shots < SHOTS);
+    place *to = &shot[shots++];
+    *to = place_new();
+    DIR *d = opendir(shot_of->dir);
+    REQUIRE(d != NULL);
+    for (struct dirent *e; (e = readdir(d));) {
+        if (e->d_name[0] == '.') continue;
+        char from[512], copy[512];
+        size_t n;
+        REQUIRE(snprintf(from, sizeof from, "%s/%s", shot_of->dir, e->d_name) < (int)sizeof from);
+        REQUIRE(snprintf(copy, sizeof copy, "%s/%s", to->dir, e->d_name) < (int)sizeof copy);
+        uint8_t *bytes = get_file(from, &n);
+        put_file(copy, bytes, n);
+        free(bytes);
+    }
+    closedir(d);
+}
+/* May this step be done? */
+static bool disk_step(void)
+{
+    take_shot();
+    disk_steps++;
+    return fail_step < 0 || fail_step-- != 0;
+}
+
+os_err __real_os_dir_space(const os_dir *d, uint64_t *bytes);
+os_err __wrap_os_dir_space(const os_dir *d, uint64_t *bytes);
+os_err __wrap_os_dir_space(const os_dir *d, uint64_t *bytes)
+{
+    if (disk_space == UINT64_MAX) return __real_os_dir_space(d, bytes);
+    *bytes = disk_space;
+    return OS_OK;
+}
 os_err __real_os_file_memory(os_file *out);
 os_err __wrap_os_file_memory(os_file *out);
 os_err __wrap_os_file_memory(os_file *out)
@@ -54,8 +98,7 @@ os_err __wrap_os_file_pwrite(os_file *f, const void *b, size_t n, uint64_t at, s
 {
     count_bytes(n);
     if (on_disk(f)) {
-        disk_steps++;
-        if (disk_full) return OS_E_NOSPC;
+        if (!disk_step() || disk_full) return OS_E_NOSPC;
     } else if (fail_memory >= 0 && fail_memory-- == 0) {
         return OS_E_NOSPC; /* what strict overcommit answers */
     }
@@ -86,7 +129,7 @@ os_err __real_os_file_sync(os_file *f);
 os_err __wrap_os_file_sync(os_file *f);
 os_err __wrap_os_file_sync(os_file *f)
 {
-    if (on_disk(f)) disk_steps++;
+    if (on_disk(f) && !disk_step()) return OS_E_IO;
     return __real_os_file_sync(f);
 }
 os_err __real_os_file_sync_data(os_file *f);
@@ -100,16 +143,17 @@ os_err __real_os_dir_sync(os_dir *d);
 os_err __wrap_os_dir_sync(os_dir *d);
 os_err __wrap_os_dir_sync(os_dir *d)
 {
-    disk_steps++;
+    if (!disk_step()) return OS_E_IO;
     return dir_fails ? OS_E_IO : __real_os_dir_sync(d);
 }
 os_err __real_os_rename_at(const os_dir *a, const char *from, const os_dir *b, const char *to, os_rename_mode m);
 os_err __wrap_os_rename_at(const os_dir *a, const char *from, const os_dir *b, const char *to, os_rename_mode m);
 os_err __wrap_os_rename_at(const os_dir *a, const char *from, const os_dir *b, const char *to, os_rename_mode m)
 {
-    disk_steps++;
+    if (!disk_step()) return OS_E_IO;
     os_err e = __real_os_rename_at(a, from, b, to, m);
-    return rename_unseen ? OS_E_IO : e;
+    if (rename_blinds) rename_unseen = true;
+    return rename_unseen || rename_lies ? OS_E_IO : e;
 }
 os_err __real_os_stat_at(const os_dir *d, const char *name, unsigned flags, os_stat *st);
 os_err __wrap_os_stat_at(const os_dir *d, const char *name, unsigned flags, os_stat *st);
@@ -181,6 +225,24 @@ static journal_err move_in(session *s)
         if (!journal_runnable(s->r.j)) os_sleep_ns(20000);
     }
 }
+/* The same for the way back. */
+static journal_err move_out(session *s, uint64_t spare)
+{
+    for (unsigned turns = 0;; turns++) {
+        REQUIRE(turns < 100000);
+        journal_err e = journal_to_disk(s->r.j, spare);
+        if (e != JOURNAL_WAIT) return e;
+        session_turn(s);
+        if (!journal_runnable(s->r.j)) os_sleep_ns(20000);
+    }
+}
+static void back_on_disk(session *s, const place *p, void (*look)(session *s))
+{
+    REQUIRE(!journal_in_memory(s->r.j) && journal_state(s->r.j) == JOURNAL_HEALTHY);
+    judge_named(p, look);
+    char name[256];
+    REQUIRE(snprintf(name, sizeof name, "%s.new", p->path) < (int)sizeof name && access(name, F_OK) != 0);
+}
 /* The repair on the disk, to its first failure. */
 static journal_err mend(session *s)
 {
@@ -230,6 +292,7 @@ static const size_t rooms[ROOMS] = {0, 1, 40}; /* nothing, one byte, all but the
 static session *live;
 static place *live_place;
 static unsigned moves;
+static bool back_at_once;
 
 /* What the session does about a record that is held. */
 static void held(rig *r)
@@ -242,6 +305,9 @@ static void held(rig *r)
     REQUIRE(move_in(live) == JOURNAL_OK);
     REQUIRE(journal_in_memory(r->j) && journal_state(r->j) == JOURNAL_HEALTHY && disk_steps == 0);
     moves++;
+    if (!back_at_once) return;
+    disk_full = false;
+    REQUIRE(move_out(live, 0) == JOURNAL_OK && !journal_in_memory(r->j) && journal_state(r->j) == JOURNAL_HEALTHY);
 }
 
 static journal_result barrier(session *s, journal_cutoff *payer, journal_position at)
@@ -273,6 +339,7 @@ static void look_memory(session *t)
     journal_save save;
     REQUIRE(f != NULL && journal_save_decode(f, &save) == JOURNAL_CODEC_OK && save.phase == JOURNAL_SAVE_FINISHED);
 }
+static void look_after(session *t) { REQUIRE(says(t, a_id, "ZXYabc") && says(t, b_id, "typed on, peer!")); }
 
 enum { STAGES = 7 };
 /* The disk is full from the stage-th point on. */
@@ -334,16 +401,25 @@ static void one_stage(int stage, size_t room)
     submit_insert(r, b_id, 0, "typed on, ");
     got = journal_request_result(old); /* a request from before counts in this image too */
     REQUIRE(got.publication == JOURNAL_DURABLE && barrier(&s, NULL, got.position).status == JOURNAL_OK);
-    REQUIRE(journal_to_memory(r->j) == JOURNAL_OK && journal_reconcile(r->j) == JOURNAL_OK);
-    named_untouched(&p);
-    judge_named(&p, look_named);
-    judge_memory(&p, look_memory);
-    disk_full = false;
+    REQUIRE(journal_reconcile(r->j) == JOURNAL_OK);
+    if (!back_at_once) {
+        REQUIRE(journal_to_memory(r->j) == JOURNAL_OK);
+        named_untouched(&p);
+        judge_named(&p, look_named);
+        judge_memory(&p, look_memory);
+        disk_full = false;
+        REQUIRE(move_out(&s, 0) == JOURNAL_OK);
+    }
+    /* Back on the disk, with everything there was in memory. */
+    REQUIRE(journal_to_disk(r->j, 0) == JOURNAL_OK && journal_kept_aside(r->j) == NULL);
+    back_on_disk(&s, &p, look_memory);
+    submit_insert(r, a_id, 0, "Z");
+    judge_named(&p, look_after);
     submit_held = NULL;
     journal_request_release(old);
     journal_request_release(torn);
     session_close(&s);
-    named_untouched(&p);
+    judge_named(&p, look_after);
     place_remove(&p);
 #undef AT
 }
@@ -351,6 +427,9 @@ static void t_stages(void)
 {
     for (int stage = 0; stage < STAGES; stage++)
         for (size_t i = 0; i < ROOMS; i++) one_stage(stage, rooms[i]);
+    back_at_once = true;
+    for (int stage = 0; stage < STAGES; stage++) one_stage(stage, rooms[1]);
+    back_at_once = false;
 }
 
 /* ---- the smaller cases share one session with a torn key ---- */
@@ -499,6 +578,9 @@ static void t_lost(void)
         REQUIRE(mend(&s) == JOURNAL_OK && journal_in_memory(s.r.j) && disk_steps == 0);
         judge_memory(&p, look_abcd);
         named_untouched(&p);
+        /* Whichever image has the name is one of this session's. */
+        REQUIRE(move_out(&s, 0) == JOURNAL_OK && journal_kept_aside(s.r.j) == NULL);
+        back_on_disk(&s, &p, look_abcd);
         session_close(&s);
         place_remove(&p);
     }
@@ -655,7 +737,9 @@ static void look_saved(session *t)
  * of it goes on. */
 static void t_start(void)
 {
-    for (int tail = 0; tail < 3; tail++) {
+    for (int n = 0; n < 6; n++) {
+        int tail = n % 3;
+        bool again = n >= 3;
         session s;
         place p;
         saving v;
@@ -682,9 +766,15 @@ static void t_start(void)
         }
         disk_full = false;
         named_untouched(&p);
+        if (again) { /* and the disk is there again: all of the named image is in this one */
+            REQUIRE(move_out(&s, 0) == JOURNAL_OK && journal_kept_aside(s.r.j) == NULL);
+            back_on_disk(&s, &p, tail == 1 ? look_undone : look_saved);
+        }
         session_close(&s);
-        named_untouched(&p);
-        judge_named(&p, tail == 1 ? look_abc : look_undone); /* the next start may have the disk again */
+        if (!again) {
+            named_untouched(&p);
+            judge_named(&p, tail == 1 ? look_abc : look_undone); /* the next start may have the disk again */
+        }
         place_remove(&p);
     }
 }
@@ -740,7 +830,8 @@ static void t_start_damaged(void)
 /* No image yet, and no room or no directory for one. */
 static void t_start_absent(void)
 {
-    for (int no_dir = 0; no_dir < 2; no_dir++) {
+    for (int i = 0; i < 2; i++) {
+        bool no_dir = i != 0;
         session s;
         place p = place_new(), at = p;
         if (no_dir) REQUIRE(snprintf(at.path, sizeof at.path, "%s/none/journal", p.dir) < (int)sizeof at.path);
@@ -752,8 +843,12 @@ static void t_start_absent(void)
         submit_insert(&s.r, a_id, 0, "abc");
         judge_memory(&p, look_abc);
         disk_full = false;
-        session_close(&s);
         REQUIRE(access(at.path, F_OK) != 0);
+        for (int n = 0; n < 2; n++) REQUIRE(move_out(&s, 0) == (no_dir ? JOURNAL_DAMAGED : JOURNAL_OK));
+        REQUIRE(journal_kept_aside(s.r.j) == NULL && journal_in_memory(s.r.j) == no_dir);
+        if (!no_dir) back_on_disk(&s, &p, look_abc);
+        session_close(&s);
+        REQUIRE((access(at.path, F_OK) != 0) == no_dir);
         place_remove(&p);
     }
 }
@@ -805,9 +900,244 @@ static void t_start_refused(void)
     place_remove(&p);
 }
 
+/* ---- the way back ---- */
+
+/* The way back fails at every step in turn. What serves goes on, and typing
+ * with it; the name holds a whole image all the while. */
+static void t_back_fails(void)
+{
+    torn l;
+    torn_begin(&l);
+    REQUIRE(move_in(&l.s) == JOURNAL_OK && try_key(&l.s, l.a) == JOURNAL_OK);
+    journal *j = l.s.r.j;
+    REQUIRE(move_out(&l.s, 0) == JOURNAL_IO); /* the disk is still full */
+    disk_full = false;
+    fail_reserve = 0;
+    REQUIRE(journal_to_disk(j, 0) == JOURNAL_NOMEM);
+    refuse_jobs = 1;
+    REQUIRE(journal_to_disk(j, 0) == JOURNAL_WAIT && refuse_jobs == 0 && journal_state(j) == JOURNAL_HEALTHY);
+    flip_at = 60;
+    REQUIRE(move_out(&l.s, 0) == JOURNAL_IO);
+    flip_at = UINT64_MAX;
+    /* No room for the image, or none for a save after it: nothing is written. */
+    disk_steps = 0;
+    disk_space = 100;
+    REQUIRE(move_out(&l.s, 0) == JOURNAL_LIMIT);
+    disk_space = 1 << 20;
+    REQUIRE(move_out(&l.s, 1 << 20) == JOURNAL_LIMIT && move_out(&l.s, UINT64_MAX) == JOURNAL_LIMIT);
+    REQUIRE(disk_steps == 0);
+    disk_space = UINT64_MAX;
+    REQUIRE(journal_in_memory(j) && journal_state(j) == JOURNAL_HEALTHY);
+    named_untouched(&l.p);
+    unsigned in_memory = 0, unsynced = 0;
+    for (int n = 0;; n++) {
+        fail_step = n;
+        journal_err e = move_out(&l.s, 0);
+        if (fail_step >= 0) { /* past the last step */
+            REQUIRE(e == JOURNAL_OK);
+            fail_step = -1;
+            break;
+        }
+        REQUIRE(e == JOURNAL_IO);
+        if (journal_in_memory(j)) {
+            in_memory++;
+        } else { /* only the directory: the name may be either image's */
+            unsynced++;
+            REQUIRE(journal_state(j) == JOURNAL_PARENT_PENDING && try_key(&l.s, l.a) == JOURNAL_WAIT);
+            REQUIRE(journal_request_result(l.held).publication == JOURNAL_VISIBLE);
+            judge_named(&l.p, look_abcd);
+            keep_named(&l.p);
+            REQUIRE(move_in(&l.s) == JOURNAL_OK);
+        }
+        REQUIRE(journal_state(j) == JOURNAL_HEALTHY);
+        named_untouched(&l.p);
+        submit_delete(&l.s.r, l.a, 0, 1);
+        judge_memory(&l.p, look_undone);
+        submit_insert(&l.s.r, l.a, 0, "x");
+    }
+    REQUIRE(in_memory >= 4 && unsynced == 1); /* records, seal, sync, rename */
+    back_on_disk(&l.s, &l.p, look_abcd);
+    REQUIRE(journal_kept_aside(j) == NULL && journal_request_result(l.held).publication == JOURNAL_DURABLE);
+    journal_request_release(l.held);
+    session_close(&l.s);
+    place_remove(&l.p);
+}
+
+/* A rename that was done and says it was not. Seen, it is done. Not seen, the
+ * image in memory goes on, and what has the name now is still our own. */
+static void t_back_rename(void)
+{
+    for (int blind = 0; blind < 2; blind++) {
+        torn l;
+        torn_begin(&l);
+        REQUIRE(move_in(&l.s) == JOURNAL_OK && try_key(&l.s, l.a) == JOURNAL_OK);
+        disk_full = false;
+        rename_lies = !blind;
+        rename_blinds = blind;
+        REQUIRE(move_out(&l.s, 0) == (blind ? JOURNAL_IO : JOURNAL_OK));
+        if (blind) {
+            REQUIRE(journal_in_memory(l.s.r.j) && journal_state(l.s.r.j) == JOURNAL_HEALTHY);
+            REQUIRE(move_out(&l.s, 0) == JOURNAL_IO); /* it is not even tried */
+            submit_delete(&l.s.r, l.a, 0, 1);
+            rename_blinds = rename_unseen = false;
+            judge_named(&l.p, look_abcd);
+            REQUIRE(move_out(&l.s, 0) == JOURNAL_OK);
+        }
+        rename_lies = false;
+        REQUIRE(journal_kept_aside(l.s.r.j) == NULL);
+        back_on_disk(&l.s, &l.p, blind ? look_undone : look_abcd);
+        journal_request_release(l.held);
+        session_close(&l.s);
+        place_remove(&l.p);
+    }
+}
+
+static bool file_is(const place *p, const char *suffix, const void *want, size_t n)
+{
+    char name[256];
+    size_t got;
+    REQUIRE(snprintf(name, sizeof name, "%s%s", p->path, suffix) < (int)sizeof name);
+    if (access(name, F_OK) != 0) return false;
+    uint8_t *bytes = get_file(name, &got);
+    bool same = got == n && !memcmp(bytes, want, n);
+    free(bytes);
+    return same;
+}
+/* Is what the damaged journal held still in some file here? */
+static bool still_there(const place *p)
+{
+    static const char *const names[] = {"", ".unreported-1", ".unreported-2", ".unreported-3", ".damaged-1",
+                                        ".damaged-2", ".damaged-3", ".damaged-4"};
+    for (size_t i = 0; i < sizeof names / sizeof *names; i++)
+        if (file_is(p, names[i], left, left_n)) return true;
+    return false;
+}
+
+/* A journal that this session could not read, or never saw, has the name. */
+enum { WAS_FLIPPED, WAS_CLOSED, CAME_LATER, ASIDES };
+static void aside_begin(session *s, place *p, int how)
+{
+    saving v;
+    char name[256];
+    leave_image(p, &v);
+    REQUIRE(unlink(v.temp) == 0);
+    REQUIRE(snprintf(name, sizeof name, "%s.unreported-1", p->path) < (int)sizeof name);
+    put_file(name, "first", 5);
+    REQUIRE(snprintf(name, sizeof name, "%s.damaged-1", p->path) < (int)sizeof name);
+    put_file(name, "second", 6);
+    if (how != CAME_LATER) left[left_n - 60] ^= 1; /* in front of the last key */
+    put_file(p->path, left, left_n);
+    if (how == WAS_CLOSED) REQUIRE(chmod(p->path, 0) == 0);
+    start_in_memory(s, p);
+    REQUIRE(chmod(p->path, 0600) == 0);
+    if (how == CAME_LATER) { /* another file with the same bytes takes the name */
+        REQUIRE(snprintf(name, sizeof name, "%s/other", p->dir) < (int)sizeof name);
+        left[left_n - 60] ^= 1;
+        put_file(name, left, left_n);
+        REQUIRE(rename(name, p->path) == 0);
+    }
+    a_id = rig_owner(&s->r);
+    submit_insert(&s->r, a_id, 0, "xabcd");
+}
+static void t_back_aside(void)
+{
+    for (int how = 0; how < ASIDES; how++) {
+        enum { NOWHERE = -1, UNDER_ITS_NAME, SWAPPED, NAMED_LAST, WAYS };
+        for (int at = NOWHERE; at < WAYS; at++) {
+            session s;
+            place p;
+            aside_begin(&s, &p, how);
+            /* Two writes and the sync are the worker's. Then come the renames;
+             * the first name of each kind is taken. */
+            static const int steps[WAYS] = {[UNDER_ITS_NAME] = 4, [SWAPPED] = 5, [NAMED_LAST] = 7};
+            fail_step = at == NOWHERE ? -1 : steps[at];
+            journal_err e = move_out(&s, 0);
+            REQUIRE(fail_step == -1 && still_there(&p));
+            REQUIRE(file_is(&p, ".unreported-1", "first", 5) && file_is(&p, ".damaged-1", "second", 6));
+            if (at == UNDER_ITS_NAME || at == SWAPPED) { /* no way back any more */
+                disk_steps = 0;
+                REQUIRE(e == JOURNAL_DAMAGED && move_out(&s, 0) == JOURNAL_DAMAGED && disk_steps == 0);
+                REQUIRE(journal_in_memory(s.r.j) && journal_state(s.r.j) == JOURNAL_HEALTHY);
+                REQUIRE(journal_kept_aside(s.r.j) == NULL && !file_is(&p, ".unreported-2", left, left_n));
+                named_untouched(&p);
+                char name[256];
+                REQUIRE(snprintf(name, sizeof name, "%s.unreported-2", p.path) < (int)sizeof name);
+                REQUIRE(access(name, F_OK) != 0 && try_key(&s, a_id) == JOURNAL_OK);
+                session_close(&s);
+                named_untouched(&p);
+                place_remove(&p);
+                continue;
+            }
+            const char *suffix = at == NOWHERE ? ".damaged-2" : ".unreported-2", *kept = journal_kept_aside(s.r.j);
+            REQUIRE(e == JOURNAL_OK && kept != NULL && !strncmp(kept, "journal", 7) && !strcmp(kept + 7, suffix));
+            REQUIRE(file_is(&p, suffix, left, left_n));
+            back_on_disk(&s, &p, look_abcd);
+            submit_delete(&s.r, a_id, 0, 1);
+            session_close(&s);
+            /* The next start tells of the copies nobody was told of. */
+            session_start(&s, pool, reserve, p.path, 0);
+            REQUIRE(s.result.status == JOURNAL_DAMAGED && s.damages == (at == NOWHERE ? 1u : 2u));
+            look_undone(&s);
+            session_close(&s);
+            REQUIRE(still_there(&p));
+            place_remove(&p);
+        }
+    }
+}
+
+static bool holds(session *s, const char *want)
+{
+    for (size_t i = 0; i < s->buffers; i++)
+        if (says(s, s->buffer[i].owner, want)) return true;
+    return false;
+}
+
+/* A kill in front of every step of both kinds of way back: the next start has
+ * the image from before or the one from memory, never none, and a journal that
+ * was not ours is still there. */
+static void t_back_killed(void)
+{
+    for (int aside = 0; aside < 2; aside++) {
+        session s;
+        place p;
+        if (aside) {
+            aside_begin(&s, &p, WAS_FLIPPED);
+        } else {
+            torn l;
+            torn_begin(&l);
+            REQUIRE(move_in(&l.s) == JOURNAL_OK && try_key(&l.s, l.a) == JOURNAL_OK);
+            disk_full = false;
+            journal_request_release(l.held);
+            s = l.s;
+            p = l.p;
+        }
+        shots = 0;
+        shot_of = &p;
+        REQUIRE(move_out(&s, 0) == JOURNAL_OK);
+        take_shot();
+        shot_of = NULL;
+        session_close(&s);
+        bool new_one = false;
+        for (unsigned i = 0; i < shots; i++) {
+            bool kept = still_there(&shot[i]);
+            session_start(&s, pool, reserve, shot[i].path, 0);
+            REQUIRE(s.result.status == (aside ? JOURNAL_DAMAGED : JOURNAL_OK));
+            bool now = holds(&s, "xabcd");
+            REQUIRE(now || (!new_one && holds(&s, "abc")));
+            new_one = now;
+            session_close(&s);
+            if (aside) REQUIRE(kept && still_there(&shot[i]));
+            place_remove(&shot[i]);
+        }
+        REQUIRE(new_one && shots == (aside ? 10u : 6u)); /* two writes, sync, renames, directory, the end */
+        place_remove(&p);
+    }
+}
+
 /* ---- two processes: the lock beside the image, and a kill ---- */
 
-static void in_child(const place *p, int ready, bool small)
+typedef enum child_kind { CHILD_SMALL, CHILD_IN_MEMORY, CHILD_BACK } child_kind;
+static void in_child(const place *p, int ready, child_kind kind)
 {
     work_pool *own = fixture_pool();
     piece_reserve *r = NULL;
@@ -824,7 +1154,7 @@ static void in_child(const place *p, int ready, bool small)
     disk_full = true;
     disk_room = 7;
     journal_request *q = key(&s.r, a, 3, 'd');
-    if (small) {
+    if (kind == CHILD_SMALL) {
         /* Nothing more can be reserved: a refusal, and typing waits as before. */
         struct rlimit none = {0, 0};
         REQUIRE(setrlimit(RLIMIT_AS, &none) == 0);
@@ -835,10 +1165,11 @@ static void in_child(const place *p, int ready, bool small)
     submit_insert(&s.r, a, 0, "in memory ");
     disk_full = false;
     REQUIRE(journal_request_result(q).status == JOURNAL_OK);
+    if (kind == CHILD_BACK) REQUIRE(move_out(&s, 0) == JOURNAL_OK);
     REQUIRE(write(ready, &a, sizeof a) == sizeof a);
     for (;;) pause();
 }
-static pid_t child(const place *p, int out[2], bool small)
+static pid_t child(const place *p, int out[2], child_kind kind)
 {
     REQUIRE(pipe(out) == 0);
     fflush(NULL);
@@ -846,37 +1177,41 @@ static pid_t child(const place *p, int out[2], bool small)
     REQUIRE(pid >= 0);
     if (!pid) {
         close(out[0]);
-        in_child(p, out[1], small);
+        in_child(p, out[1], kind);
     }
     close(out[1]);
     return pid;
 }
+static void look_back(session *t) { REQUIRE(says(t, a_id, "in memory abcd")); }
 static void t_two_processes(void)
 {
-    place p = place_new();
-    int from[2], status = 0;
-    pid_t pid = child(&p, from, false);
+    place p[2] = {place_new(), place_new()};
+    int from[2][2], status = 0;
+    pid_t pid[2];
+    for (int i = 0; i < 2; i++) pid[i] = child(&p[i], from[i], i ? CHILD_BACK : CHILD_IN_MEMORY);
     pool = fixture_pool(); /* only now: a process with threads cannot fork under TSan */
-    REQUIRE(read(from[0], &a_id, sizeof a_id) == sizeof a_id); /* it is in memory now */
-    os_dir dir;
-    os_file lock;
-    REQUIRE(os_dir_open(&dir, p.dir) == OS_OK);
-    REQUIRE(os_file_open_at(&lock, &dir, "lock", OS_OPEN_RDWR | OS_OPEN_CREATE) == OS_OK);
-    REQUIRE(os_file_try_lock(&lock, OS_LOCK_EXCLUSIVE) == OS_E_BUSY);
-    REQUIRE(kill(pid, SIGKILL) == 0 && waitpid(pid, &status, 0) == pid && WIFSIGNALED(status));
-    REQUIRE(os_file_try_lock(&lock, OS_LOCK_EXCLUSIVE) == OS_OK);
-    judge_named(&p, look_abc);
-    os_file_close(&lock);
-    os_dir_close(&dir);
-    close(from[0]);
-    place_remove(&p);
+    for (int i = 0; i < 2; i++) {
+        REQUIRE(read(from[i][0], &a_id, sizeof a_id) == sizeof a_id); /* it is in memory now, or back */
+        os_dir dir;
+        os_file lock;
+        REQUIRE(os_dir_open(&dir, p[i].dir) == OS_OK);
+        REQUIRE(os_file_open_at(&lock, &dir, "lock", OS_OPEN_RDWR | OS_OPEN_CREATE) == OS_OK);
+        REQUIRE(os_file_try_lock(&lock, OS_LOCK_EXCLUSIVE) == OS_E_BUSY);
+        REQUIRE(kill(pid[i], SIGKILL) == 0 && waitpid(pid[i], &status, 0) == pid[i] && WIFSIGNALED(status));
+        REQUIRE(os_file_try_lock(&lock, OS_LOCK_EXCLUSIVE) == OS_OK);
+        judge_named(&p[i], i ? look_back : look_abc);
+        os_file_close(&lock);
+        os_dir_close(&dir);
+        close(from[i][0]);
+        place_remove(&p[i]);
+    }
 }
 
 static void t_small_memory(void)
 {
     place p = place_new();
     int from[2], status = 0;
-    pid_t pid = child(&p, from, true);
+    pid_t pid = child(&p, from, CHILD_SMALL);
     REQUIRE(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
     close(from[0]);
     place_remove(&p);
@@ -889,6 +1224,8 @@ int main(void)
         {"owed_then_paid", t_owed_then_paid}, {"limit", t_limit}, {"checkpoint", t_checkpoint},
         {"start", t_start}, {"start_damaged", t_start_damaged}, {"start_absent", t_start_absent},
         {"start_copies", t_start_copies}, {"start_refused", t_start_refused},
+        {"back_fails", t_back_fails}, {"back_rename", t_back_rename}, {"back_aside", t_back_aside},
+        {"back_killed", t_back_killed},
     };
     const char *only = getenv("ONLY");
     REQUIRE(piece_reserve_create(&reserve) == PIECE_OK);
@@ -897,7 +1234,7 @@ int main(void)
         if (!pool && all[i].run != t_small_memory && all[i].run != t_two_processes) pool = fixture_pool();
         all[i].run();
         REQUIRE(!disk_full && fail_reserve < 0 && fail_memory < 0 && !refuse_jobs && !refuse_memory &&
-                broken_from == UINT64_MAX);
+                broken_from == UINT64_MAX && fail_step < 0 && disk_space == UINT64_MAX && !shot_of);
         printf("  %s\n", all[i].name);
         fflush(stdout);
     }

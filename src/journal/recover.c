@@ -301,7 +301,8 @@ static void adopt(journal_recovery *r)
     if (r->verdict == IMAGE_TORN && r->to == IMAGE_ON_DISK) /* in memory there is no tail */
         r->native_error = os_file_set_size(&r->file, r->plan.prefix.valid_bytes);
     r->status = r->native_error == OS_OK ? journal_writer_adopt(r->j, &r->file, r->to) : JOURNAL_IO;
-    if (r->status == JOURNAL_OK) journal_writer_name(r->j, &r->home, journal_recovery_leaf(r));
+    if (r->status == JOURNAL_OK) journal_writer_name(
+        r->j, &r->home, journal_recovery_leaf(r), r->verdict == IMAGE_DAMAGED ? (os_identity){0} : r->named);
 }
 
 /* Everything the cursor has not handed out. */

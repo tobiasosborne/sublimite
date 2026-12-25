@@ -1413,6 +1413,30 @@ journal_err journal_reconcile(journal *j);
 journal_err journal_to_memory(journal *j);
 bool journal_in_memory(const journal *j);
 
+/* The way back: a worker copies the image out of memory beside the journal,
+ * the UI gives it the journal's name, and a worker syncs the directory. What
+ * was typed meanwhile is in it, and everything goes on as after the way in.
+ * Call it again until it does not say WAIT; typing waits as long.
+ *
+ * OK: the image is on the disk, and DURABLE means that again. Whatever else
+ * it says it says once, and the next call tries again. LIMIT: the disk has no
+ * room for the image and spare bytes more, and nothing was written. NOMEM: no
+ * memory for the attempt. IO: is journal_in_memory still true, then nothing has
+ * changed, but the whole image may have been written for it, so leave time
+ * before the next call. Is it false, then only the directory does not sync:
+ * typing waits until a call says OK or journal_to_memory has moved the image.
+ *
+ * The file under the name is replaced only if this session has taken over all
+ * it holds. Any other one gets a name of its own beside the journal, in the
+ * step that gives the image its name (journal_kept_aside). DAMAGED: that cannot
+ * be done, or the journal has no directory. There is no way back in this
+ * session then, and every later call says so.
+ */
+journal_err journal_to_disk(journal *j, uint64_t spare);
+/* The name, in the journal's directory, that a file under the journal's name
+ * got on the way back, for the user to be told. NULL: none had to. */
+const char *journal_kept_aside(const journal *j);
+
 /* The shared dispatcher routes immutable messages here, including stale
  * ones requiring retirement. Each turn serves input first, then advances
  * at least one ready record of each producer class in rotation, rotating

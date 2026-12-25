@@ -8,7 +8,7 @@
  *
  * Each option replaces the default set by the arms named. --move, never in the
  * default set: how long typing waits while an image of MIB moves into memory
- * (v2-a9c), read from the page cache. --capped: a child
+ * (v2-a9c), read from the page cache, and back to the disk. --capped: a child
  * writes 200 MiB/s. --fsync: a child writes one page and syncs it, in a loop.
  * The bench owns its children: they die with it and it reaps them. Every byte
  * it or a child writes is counted before it is written; at the cap the arm
@@ -255,13 +255,33 @@ static void checkpoints(unsigned runs)
 
 /* Keys wait from the first call until the journal is healthy again. One call
  * of the UI thread must not take that long itself. */
+/* Calls again until the image is where it should be. */
+static void moving(rig *r, bool back, double size)
+{
+    stamp(back ? "the image moves back to the disk" : "the image moves into memory");
+    uint64_t start = os_now_ns(), longest = 0;
+    for (;;) {
+        uint64_t from = os_now_ns();
+        journal_err e = back ? journal_to_disk(r->j, 0) : journal_to_memory(r->j);
+        if (e == JOURNAL_WAIT) rig_turn(r);
+        uint64_t took = os_now_ns() - from;
+        if (took > longest) longest = took;
+        if (e == JOURNAL_OK) break;
+        REQUIRE(e == JOURNAL_WAIT);
+        if (!journal_runnable(r->j)) os_sleep_ns(20000);
+    }
+    double took = (double)(os_now_ns() - start) / 1e9;
+    printf("  image of %.1f MiB: typing waits %.1f ms (%.0f MiB/s), longest UI turn %.1f us\n",
+           size, took * 1e3, size / took, us(longest));
+}
+
 static void move(unsigned mib)
 {
     static uint8_t text[JOURNAL_LITERAL_LIMIT];
     memset(text, 'm', sizeof text);
     rig r;
     rig_open(&r, pool, 0);
-    uint64_t owner = rig_owner(&r), at = 0, longest = 0;
+    uint64_t owner = rig_owner(&r), at = 0;
     for (; at < mib * MIB; at += sizeof text) {
         if (!may_write(8 + JOURNAL_HEADER_BYTES + sizeof text)) return;
         journal_command *c = key_begin(&r, owner, sizeof text);
@@ -270,22 +290,15 @@ static void move(unsigned mib)
     }
     struct stat st;
     REQUIRE(fstat(r.fd, &st) == 0);
-    stamp("the image moves into memory");
-    uint64_t start = os_now_ns();
-    for (;;) {
-        uint64_t from = os_now_ns();
-        journal_err e = journal_to_memory(r.j);
-        if (e == JOURNAL_WAIT) rig_turn(&r);
-        uint64_t took = os_now_ns() - from;
-        if (took > longest) longest = took;
-        if (e == JOURNAL_OK) break;
-        REQUIRE(e == JOURNAL_WAIT);
-        if (!journal_runnable(r.j)) os_sleep_ns(20000);
+    double size = (double)st.st_size / (double)MIB;
+    os_dir dir;
+    REQUIRE(os_dir_open(&dir, "build") == OS_OK);
+    journal_writer_name(r.j, &dir, "journal-bench-move", (os_identity){0});
+    moving(&r, false, size);
+    if (may_write((uint64_t)st.st_size + JOURNAL_PAGE_BYTES)) {
+        moving(&r, true, size);
+        REQUIRE(unlink("build/journal-bench-move") == 0);
     }
-    uint64_t took = os_now_ns() - start;
-    printf("  image of %.1f MiB: typing waits %.1f ms (%.0f MiB/s), longest UI turn %.1f us\n",
-           (double)st.st_size / (double)MIB, (double)took / 1e6,
-           (double)st.st_size / (double)MIB / ((double)took / 1e9), us(longest));
     stamp("after");
     rig_close(&r);
 }

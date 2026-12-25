@@ -2,6 +2,7 @@
  * Worker only, but for the names at release. Under any cut the journal's name
  * holds a complete image: the old one until the rename, the new one after it. */
 #include "journal/recover.h"
+#include "journal/rotate.h"
 
 #include <string.h>
 
@@ -99,6 +100,7 @@ static os_err read_image(journal_recovery *r)
     os_stat st;
     os_err e = os_file_stat(&r->file, &st);
     if (e != OS_OK) return e;
+    r->named = st.id;
     if (st.kind != OS_KIND_FILE) return OS_E_INVAL;
     if (!st.size) return OS_OK;
     if (st.size > SIZE_MAX || base_arena_init(&r->image_memory, (size_t)st.size)) return OS_E_NOMEM;
@@ -291,6 +293,42 @@ void journal_recovery_reported(journal_recovery *r)
     for (size_t i = r->aside_count; i-- > 0;)
         if (os_rename_at(&r->dir, unreported(r, (uint32_t)i + 1, leaf), &r->dir, leaf_of(r->asides[i].name),
                          OS_RENAME_REPLACE) != OS_OK) return;
+}
+
+static bool has_name(const os_dir *dir, const char *name, const os_identity *id)
+{
+    os_stat st;
+    return os_stat_at(dir, name, OS_STAT_NOFOLLOW, &st) == OS_OK && os_identity_equal(&st.id, id);
+}
+
+/* from gets the first free name "<leaf><suffix>N", left in to. */
+static os_err take_number(const os_dir *dir, const char *from, const char *leaf, const char *suffix,
+                          char to[OS_NAME_MAX])
+{
+    os_err e = OS_E_EXIST;
+    for (uint32_t n = 1; n && e == OS_E_EXIST; n++) {
+        put_number(put(put(to, leaf), suffix), n);
+        e = os_rename_at(dir, from, dir, to, OS_RENAME_NOREPLACE);
+    }
+    return e;
+}
+
+/* At a kill in front of the exchange the candidate is one more unreported
+ * copy; after it, the image that had the name is. */
+os_err journal_candidate_exchange(const os_dir *dir, const char *leaf, const os_identity *image,
+                                  char kept[OS_NAME_MAX])
+{
+    char name[OS_NAME_MAX];
+    journal_candidate_name(leaf, name);
+    os_err e = take_number(dir, name, leaf, ".unreported-", kept);
+    if (e == OS_OK) e = os_rename_at(dir, kept, dir, leaf, OS_RENAME_EXCHANGE);
+    if (e != OS_OK && !has_name(dir, leaf, image)) {
+        if (has_name(dir, kept, image)) (void)os_unlink_at(dir, kept);
+        kept[0] = 0;
+        return e;
+    }
+    if (take_number(dir, kept, leaf, ".damaged-", name) == OS_OK) (void)put(kept, name);
+    return OS_OK;
 }
 
 /* What of the image is whole, or the head of an empty one, in place of file. */

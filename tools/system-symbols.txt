@@ -64,6 +64,7 @@ fremovexattr           os # remove an inherited extended attribute (os_file_copy
 fsetxattr              os # set an extended attribute, ACL or label (os_file_copy_metadata)
 fstat                  os # metadata by descriptor
 fstatat                os # directory-relative metadata
+fstatvfs               os # free space, asked before an image goes back to its disk
 fsync                  os # flush file or directory data and metadata
 ftruncate              os # resize a file
 getcwd                 os # current working directory
