@@ -265,12 +265,19 @@ $(B)/fuzz/savectl_fuzz: private LDLIBS += $(SAVECTL_WRAPS)
 LDFLAGS_undo_test := -Wl,--wrap=os_vm_reserve,--wrap=os_vm_release,--wrap=os_fault_poll,--wrap=piece_replace_spans,--wrap=piece_replace,--wrap=piece_span_nl_join
 $(foreach c,rel san tsan,$(eval $(B)/$(c)/tests/undo_test: $(B)/$(c)/src/piece/piece_test_hooks.o))
 # EDIT-CORE links the flat runtime only into its suites and benchmark.
-EDIT_TEST_WRAPS := os_vm_reserve piece_snapshot_take piece_reclaim piece_lines_resolve piece_replenish undo_maintain
+EDIT_TEST_WRAPS := os_vm_reserve piece_snapshot_take piece_reclaim piece_lines_resolve piece_replenish undo_maintain \
+                   journal_command_abort piece_snapshot_release undo_abort os_vm_release
 LDFLAGS_edit_test := $(foreach s,$(EDIT_TEST_WRAPS),-Wl,--wrap=$(s))
 $(foreach c,rel san tsan,$(eval $(B)/$(c)/tests/edit_test: $(B)/$(c)/tests/support/edit_journal.o $(B)/$(c)/src/piece/piece_test_hooks.o $(B)/$(c)/src/edit/edit_test_hooks.o))
-$(B)/rel/tests/law2_edit_test: $(B)/rel/tests/support/edit_journal.o
+# The double beside the writer: edit's calls are wrapped and made on both.
+EDIT_DOUBLE_WRAPS := journal_state journal_range_allowed journal_request_result journal_request_release \
+                     $(addprefix journal_command_,begin payload member abort final) os_file_pwrite_once os_file_sync_data
+LDFLAGS_edit_double_test := $(foreach s,$(EDIT_DOUBLE_WRAPS),-Wl,--wrap=$(s))
+$(foreach c,rel san tsan,$(eval $(B)/$(c)/tests/edit_double_test: $(B)/$(c)/tests/support/edit_journal_test_hooks.o))
+# Law 2 runs on the writer itself.
+LDFLAGS_law2_edit_test := $(foreach s,os_vm_reserve os_file_pwrite_once journal_command_begin journal_command_abort,-Wl,--wrap=$(s))
 $(B)/fuzz/edit_fuzz: $(B)/fuzz/tests/support/edit_journal.o
-$(B)/rel/bench/edit_bench: $(B)/rel/bench/edit_bench.o $(B)/rel/tests/support/edit_journal.o $(call libs_of,rel,L2 L1 L0)
+$(B)/rel/bench/edit_bench: $(B)/rel/bench/edit_bench.o $(call libs_of,rel,L2 L1 L0)
 	$(CC_RELEASE) $(REL_F) -pthread $^ $(LDLIBS) -o $@
 
 # Local stream and wait-set faults are injected beneath os (v2-0fv.13).
@@ -477,6 +484,13 @@ clean:
 DEP_DIRS := $(wildcard $(addprefix $(B)/,$(CFGS)))
 -include $(if $(DEP_DIRS),$(shell find $(DEP_DIRS) -name '*.d'))
 
+# Observe the parked owner and inject XI2 wire packets at XCB intake.
+PLAT_FIXTURE_WRAP := -Wl,--wrap=os_waitset_modify,--wrap=xcb_poll_for_event,--wrap=xcb_poll_for_reply,--wrap=xcb_change_window_attributes,--wrap=xcb_get_property_reply,--wrap=xkb_x11_keymap_new_from_device,--wrap=xcb_disconnect,--wrap=os_now_ns,--wrap=os_waitset_remove,--wrap=os_socket_abort
+LDFLAGS_plat_test := $(PLAT_FIXTURE_WRAP)
+LDFLAGS_law2_plat_test := $(REL_GUARD) $(PLAT_FIXTURE_WRAP)
+$(B)/rel/bench/plat_bench: $(B)/rel/bench/plat_bench.o $(call libs_desc,rel)
+	$(CC_RELEASE) $(REL_F) -pthread $^ $(PLAT_FIXTURE_WRAP) -Wl,--wrap=os_waitset_wait,--wrap=plat_owner_event $(LDLIBS) -o $@
+
 # W2 font: check every byte of the signed bakes independently of runtime raster.
 $(B)/atlasbake: tools/atlasbake.c $(B)/rel/src/font/embedded.o src/font/identity.h vendor/stb_truetype.h
 	$(CC_RELEASE) $(WARN) $(REL_F) $(INC) -isystem vendor -Wno-unused-function $(filter %.c %.o,$^) $(LDLIBS) -o $@
@@ -502,6 +516,14 @@ check-layout-exports: $(call libs_desc,rel) $(B)/rel/src/main.o
 	python3 -B tools/check_exports.py $(symbol_inputs) --module layout
 $(foreach c,rel san tsan,$(eval $(B)/$(c)/tests/layout_test: $(B)/$(c)/src/layout/layout_test_hooks.o))
 
+# Font async meters the real UI path and stages worker interleavings at its API seams.
+$(foreach c,rel san tsan,$(eval $(B)/$(c)/tests/font_async_test: $(B)/$(c)/src/font/font_async_test_hooks.o))
+LDFLAGS_font_async_test := -Wl,--wrap=font_prepare,--wrap=font_compose,--wrap=font_resolve,--wrap=work_publish
+LDFLAGS_law2_font_test := $(REL_GUARD)
+
+$(B)/rel/bench/font_async_bench: $(B)/rel/bench/font_async_bench.o $(call libs_of,rel,L3 L1 L0)
+	$(CC_RELEASE) $(REL_F) -pthread $^ $(LDLIBS) -o $@
+
 # Tabs: the work count comes from the hooks variant (v2-4tr.5).
 $(foreach c,rel san tsan,$(eval $(B)/$(c)/tests/tabs_test: $(B)/$(c)/src/tabs/tabs_test_hooks.o))
 LDFLAGS_law2_tabs_test := $(REL_GUARD)
@@ -511,3 +533,11 @@ check-lints: check-tabs-exports
 .PHONY: check-tabs-exports
 check-tabs-exports: $(call libs_desc,rel) $(B)/rel/src/main.o
 	python3 -B tools/check_exports.py $(symbol_inputs) --module tabs
+
+# Raster transport witnesses interpose the real owner-side XCB intake.
+RASTER_TRANSPORT_WRAPS := xcb_present_select_input_checked xcb_shm_query_version_reply raster_draw_row xcb_sync_query_fence xcb_poll_for_reply os_now_ns xcb_poll_for_event xcb_poll_for_queued_event xcb_disconnect
+LDFLAGS_raster_transport_test := $(foreach s,$(RASTER_TRANSPORT_WRAPS),-Wl,--wrap=$(s))
+RASTER_LAW2_WRAPS := xcb_present_select_input_checked xcb_poll_for_event xcb_poll_for_queued_event
+LDFLAGS_law2_raster_test := $(REL_GUARD) $(foreach s,$(RASTER_LAW2_WRAPS),-Wl,--wrap=$(s))
+$(B)/rel/bench/raster_bench: $(B)/rel/bench/raster_bench.o $(call libs_of,rel,L3 L2 L1 L0)
+	$(CC_RELEASE) $(REL_F) -pthread $^ $(LDLIBS) -o $@

@@ -376,6 +376,25 @@ static journal_record_type edit_record_type(edit_operand kind, bool grouped)
     return JOURNAL_REC_DELETE;
 }
 
+/* An admitted command has nothing to issue now, or has issued its record.
+ * It waits for a repairable gap. A lost writeback is not repaired in this
+ * image, so a command that has not committed gives the buffer back. */
+static edit_result edit_pause(edit_buffer *b, edit_pending *p)
+{
+    switch (journal_state(b->journal)) {
+    case JOURNAL_HEALTHY: return EDIT_MORE;
+    case JOURNAL_RECOVERING:
+    case JOURNAL_PARENT_PENDING:
+    case JOURNAL_GAP:
+    case JOURNAL_NAME_UNCERTAIN: return EDIT_SUSPENDED;
+    case JOURNAL_WRITEBACK_LOST: return edit_abort(b, p, EDIT_SUSPENDED);
+    }
+    ASSERT(false);
+    return EDIT_SUSPENDED;
+}
+
+/* OK leaves an open command: a group's BEGIN is this call's one record, a
+ * singleton has issued nothing yet. */
 static edit_result edit_begin_journal(edit_buffer *b, edit_pending *p)
 {
     if (!p->candidate) {
@@ -450,10 +469,9 @@ static edit_result edit_fill(edit_buffer *b, edit_pending *p, edit_op op, uint8_
 
 static void edit_trim_bookmark(edit_bookmark *m, undo_history before, undo_history after)
 {
-    uint64_t start = after.evicted_groups;
-    uint64_t end = edit_position(after) + after.redo_groups;
+    /* Evicted, in the discarded redo, or the endpoint a join replaced. */
     uint64_t prior = edit_position(before);
-    if (m->reachable && (m->position < start || m->position > end || m->position > prior ||
+    if (m->reachable && (m->position < after.evicted_groups || m->position > prior ||
                          (m->position == prior && before.group_serial == after.group_serial)))
         m->reachable = false;
 }
@@ -489,7 +507,7 @@ static edit_result edit_adopt_final(edit_buffer *b)
 
 static edit_result edit_commit(edit_buffer *b, edit_pending *p)
 {
-    if (journal_state(b->journal) != JOURNAL_HEALTHY) return EDIT_SUSPENDED;
+    if (journal_state(b->journal) != JOURNAL_HEALTHY) return edit_pause(b, p);
     bool replay = b->phase == EDIT_REPLAYING;
     uint64_t id = replay ? edit_replay_id(b, b->state.replay.position) : 0;
     if (!id && b->high_id == UINT64_MAX) return edit_abort(b, p, EDIT_LIMIT);
@@ -519,25 +537,70 @@ static edit_result edit_commit(edit_buffer *b, edit_pending *p)
     return edit_adopt_final(b);
 }
 
+/* Enumerate a prepared group twice: exact sizing, then owned descriptors.
+ * A step describes one operation, so a large inverse with many spans
+ * cannot postpone a deadline check. All cursors die with the checkpoint. */
+static void edit_start_walk(edit_buffer *b, edit_replaying *r, edit_replay_step step)
+{
+    r->step = step;
+    r->splice = (undo_prepared_splice){0};
+    r->span = 0;
+    undo_splice_iter_init(&r->iter, b->undo);
+}
+
+/* Plan the prepared group from its start, under the restore policy of now.
+ * An embargo is permanent, so a command is planned at most twice. */
+static void edit_plan_group(edit_buffer *b, edit_replaying *r)
+{
+    edit_pending *p = &r->pending;
+    if (p->storage.base) base_arena_free(&p->storage);
+    p->plan = edit_new_plan(b);
+    p->plan.selection.active = edit_decode_selection(r->target);
+    p->emitted = r->filled = 0;
+    p->skip = 0;
+    p->loan = EDIT_NEEDS_PAYLOAD;
+    r->range_allowed = b->generation && journal_range_allowed(b->journal, b->generation);
+    edit_start_walk(b, r, EDIT_SIZE_GROUP);
+}
+
+/* A37: the journal refused a reference to a generation embargoed since the
+ * group began, and consumed nothing. The claim is spent exactly, so the
+ * literal takes the member's place only if its frame has the same size.
+ * Otherwise the group begins again by value. The prepared text stands. */
+static edit_result edit_embargoed(edit_buffer *b, edit_pending *p)
+{
+    ASSERT(b->phase == EDIT_REPLAYING); /* a forward command names only ADD */
+    edit_op *op = &edit_ops(p)[p->emitted];
+    if (JOURNAL_HEADER_BYTES + sizeof op->off + op->source.len == JOURNAL_RESTORE_BASE_RANGE_BYTES) {
+        op->kind = EDIT_LITERAL;
+        p->loan = EDIT_NEEDS_PAYLOAD;
+        return EDIT_MORE;
+    }
+    journal_command_abort(p->command);
+    p->command = NULL;
+    edit_plan_group(b, &b->state.replay);
+    return EDIT_MORE;
+}
+
+/* One ready record per call (L5 item 8): a singleton's final, one member,
+ * or the group's final, which commits. */
 static edit_result edit_emit(edit_buffer *b, edit_pending *p)
 {
     if (p->emitted == p->plan.count) return edit_commit(b, p);
-    /* A turn advances at most one member (G, A28 fair service). The last
-     * healthy member and RAM commit/final may complete in the same turn. */
     edit_op op = edit_ops(p)[p->emitted];
     bool grouped = p->plan.wire.count > 1;
     size_t size = edit_payload_size(op, p->skip);
     if (p->loan == EDIT_NEEDS_PAYLOAD) {
         uint8_t *payload = journal_command_payload(p->command);
-        if (!payload) return EDIT_SUSPENDED;
+        if (!payload) return edit_pause(b, p);
         edit_result result = edit_fill(b, p, op, payload, size);
         if (result != EDIT_OK) return edit_abort(b, p, result);
         p->loan = EDIT_FILLED_PAYLOAD;
     }
     if (grouped) {
         journal_err e = journal_command_member(p->command, edit_record_type(op.kind, true), size);
-        if (e == JOURNAL_WAIT)
-            return journal_state(b->journal) == JOURNAL_HEALTHY ? EDIT_MORE : EDIT_SUSPENDED;
+        if (e == JOURNAL_WAIT) return edit_pause(b, p);
+        if (e == JOURNAL_SOURCE) return edit_embargoed(b, p);
         if (e != JOURNAL_OK) return edit_abort(b, p, edit_journal_result(e));
     }
     if (op.kind == EDIT_LITERAL) p->skip += size - sizeof op.off;
@@ -546,8 +609,7 @@ static edit_result edit_emit(edit_buffer *b, edit_pending *p)
         p->emitted++;
     }
     p->loan = EDIT_NEEDS_PAYLOAD;
-    if (p->emitted == p->plan.count) return edit_commit(b, p);
-    return journal_state(b->journal) == JOURNAL_HEALTHY ? EDIT_MORE : EDIT_SUSPENDED;
+    return grouped ? edit_pause(b, p) : edit_commit(b, p);
 }
 
 static bool edit_join(const edit_buffer *b, edit_burst next, undo_history before)
@@ -622,7 +684,7 @@ static edit_result edit_forward(edit_buffer *b, const edit_splice *s, size_t n,
     ASSERT((size_t)(out - edit_ops(p)) == plan.count);
     edit_result result = edit_begin_journal(b, p);
     if (result != EDIT_OK) return edit_abort(b, p, result);
-    return edit_emit(b, p);
+    return plan.wire.count > 1 ? edit_pause(b, p) : edit_emit(b, p);
 }
 
 edit_result edit_apply_plan(edit_buffer *b, const edit_splice *s, size_t n, edit_selection after)
@@ -661,9 +723,6 @@ edit_result edit_replace(edit_buffer *b, edit_kind kind, edit_splice s, uint64_t
     return result;
 }
 
-/* Enumerate a prepared group twice: exact sizing, then owned descriptors.
- * A step describes one operation, so a large inverse with many spans
- * cannot postpone a deadline check. All cursors die with the checkpoint. */
 static bool edit_next_replay_op(edit_replaying *r, edit_op *out)
 {
     if (r->span == r->splice.span_count) {
@@ -689,14 +748,6 @@ static bool edit_due(uint64_t deadline)
     return deadline != OS_DEADLINE_NEVER && os_now_ns() >= deadline;
 }
 
-static void edit_start_walk(edit_buffer *b, edit_replaying *r, edit_replay_step step)
-{
-    r->step = step;
-    r->splice = (undo_prepared_splice){0};
-    r->span = 0;
-    undo_splice_iter_init(&r->iter, b->undo);
-}
-
 static edit_result edit_replay_progress(edit_buffer *b, uint64_t deadline)
 {
     edit_replaying *r = &b->state.replay;
@@ -707,9 +758,7 @@ static edit_result edit_replay_progress(edit_buffer *b, uint64_t deadline)
         if (e == UNDO_MORE) return EDIT_MORE;
         if (e != UNDO_OK) return edit_abort(b, p, edit_undo_result(e));
         ASSERT(r->target);
-        p->plan.selection.active = edit_decode_selection(r->target);
-        r->range_allowed = b->generation && journal_range_allowed(b->journal, b->generation);
-        edit_start_walk(b, r, EDIT_SIZE_GROUP);
+        edit_plan_group(b, r);
         if (edit_due(deadline)) return EDIT_MORE;
     }
     /* fall through */
@@ -744,11 +793,14 @@ static edit_result edit_replay_progress(edit_buffer *b, uint64_t deadline)
         break;
     }
     if (!p->command) {
-        edit_result ready = edit_admission(b);
-        if (ready != EDIT_OK) return ready == EDIT_WAIT ? EDIT_MORE : ready;
+        if (r->range_allowed && !journal_range_allowed(b->journal, b->generation)) {
+            edit_plan_group(b, r);
+            return EDIT_MORE;
+        }
         edit_result begin = edit_begin_journal(b, p);
-        if (begin == EDIT_WAIT) return EDIT_MORE;
+        if (begin == EDIT_WAIT) return edit_pause(b, p);
         if (begin != EDIT_OK) return edit_abort(b, p, begin);
+        if (p->plan.wire.count > 1) return edit_pause(b, p);
     }
     return edit_emit(b, p);
 }
@@ -840,22 +892,29 @@ void edit_save_boundary(edit_buffer *b, edit_save_event event)
     ASSERT(false);
 }
 
-edit_result edit_maintain(edit_buffer *b, size_t reclaim, size_t resolve, size_t undo)
+edit_result edit_maintain(edit_buffer *b, size_t reclaim, size_t resolve, size_t undo, bool *more)
 {
     edit_require(b);
+    ASSERT(more);
+    *more = false;
     if (!edit_complete(b)) return EDIT_WAIT;
     b->in_dispatch = true;
-    (void)piece_reclaim(b->tree, reclaim);
-    bool more;
-    piece_err geometry = piece_lines_resolve(b->tree, resolve, &more);
+    bool retiring = piece_reclaim(b->tree, reclaim);
+    bool unresolved = false;
+    piece_err geometry = piece_lines_resolve(b->tree, resolve, &unresolved);
     piece_snapshot *snapshot;
     piece_err take = piece_snapshot_take(b->tree, &snapshot);
     if (take == PIECE_OK) {
+        /* Dropping the last owner of the old geometry queues its storage
+         * behind the reclaim of this slice. */
+        retiring |= snapshot != b->published.snapshot;
         piece_snapshot_release(b->published.snapshot);
         b->published.snapshot = snapshot;
     }
     piece_err topup = piece_replenish(b->tree);
-    (void)undo_maintain(b->undo, undo);
+    size_t retired = undo_maintain(b->undo, undo);
+    /* A refused resolve waits for capacity. */
+    *more = retiring || (geometry == PIECE_OK && unresolved) || (undo && retired == undo);
     b->in_dispatch = false;
     return geometry == PIECE_OK && take == PIECE_OK && topup == PIECE_OK ? EDIT_OK : EDIT_NOMEM;
 }

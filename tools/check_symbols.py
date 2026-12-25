@@ -48,6 +48,9 @@ def vendor_symbol(symbol):
 
 
 def symbol_module(symbol, layers):
+    # PE3: the public plat entry point belongs to the backend factory.
+    if symbol == 'plat_open' and 'plat_factory' in layers:
+        return 'plat_factory'
     if symbol == 'main':
         return 'main'
     if vendor_symbol(symbol):
@@ -154,6 +157,8 @@ def object_module(path):
 
 def owns_symbol(member, module, owner, symbol):
     if member == BASE_ALLOCATOR_HOOK and symbol in BASE_ALLOCATOR_EXPORTS:
+        return True
+    if symbol == 'render_driver_xshm' and module == 'raster': # signed name, wave2-render-spec
         return True
     if member == TS_RUNTIME:
         return symbol.startswith('ts_') or symbol in TS_RUNTIME_EXPORTS

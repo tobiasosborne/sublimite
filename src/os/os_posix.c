@@ -125,6 +125,13 @@ void os_sleep_ns(uint64_t ns)
 static void *thread_main(void *arg)
 {
     os_thread *t = arg;
+    sigset_t pipe_signal;
+    int rc = sigemptyset(&pipe_signal);
+    ASSERT(rc == 0);
+    rc = sigaddset(&pipe_signal, SIGPIPE);
+    ASSERT(rc == 0);
+    rc = pthread_sigmask(SIG_BLOCK, &pipe_signal, NULL);
+    ASSERT(rc == 0);
     t->fn(t->arg);
     return NULL;
 }
@@ -642,7 +649,11 @@ static int capture_spawn(const char *const argv[], int stdout_fd, pid_t *pid)
         err = posix_spawnattr_init(&attrs);
         if (!err) {
             err = posix_spawnattr_setpgroup(&attrs, 0);
-            if (!err) err = posix_spawnattr_setflags(&attrs, POSIX_SPAWN_SETPGROUP);
+            /* os threads block SIGPIPE. The child starts with nothing blocked. */
+            sigset_t none;
+            sigemptyset(&none);
+            if (!err) err = posix_spawnattr_setsigmask(&attrs, &none);
+            if (!err) err = posix_spawnattr_setflags(&attrs, POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGMASK);
             if (!err) {
                 struct sigaction action = {.sa_handler = SIG_DFL};
                 sigemptyset(&action.sa_mask);
@@ -773,6 +784,40 @@ void os_unmap(os_map *m)
     m->addr = NULL;
     m->len = 0;
 }
+
+os_err os_shared_map_create(os_shared_map *out, size_t len, int *fd)
+{
+    *out = (os_shared_map){0};
+    *fd = -1;
+    if (!len || len > (uint64_t)INT64_MAX) return fail_with(OS_E_INVAL);
+    os_file f = {memfd_create(EDIT_APP_ID "-shared", MFD_CLOEXEC | MFD_ALLOW_SEALING)};
+    if (f.fd < 0) return fail();
+    int allocated;
+    RETRY(allocated, fallocate(f.fd, 0, 0, (off_t)len));
+    os_err rc = allocated < 0 ? fail() : OS_OK;
+    if (rc == OS_OK && fcntl(f.fd, F_ADD_SEALS, F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL) < 0)
+        rc = fail();
+    if (rc == OS_OK) {
+        void *p = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED, f.fd, 0);
+        if (p != MAP_FAILED) {
+            *out = (os_shared_map){p, len};
+            *fd = f.fd;
+            return OS_OK;
+        }
+        rc = fail();
+    }
+    int saved = errno;
+    os_file_close(&f);
+    errno = saved;
+    return rc;
+}
+
+void os_shared_map_release(os_shared_map *m)
+{
+    if (m->addr) (void)munmap(m->addr, m->len);
+    *m = (os_shared_map){0};
+}
+
 os_err os_vm_reserve(void **out, size_t len)
 {
     *out = NULL;
@@ -1345,6 +1390,14 @@ os_err os_stream_peer_uid(const os_stream *s, uint32_t *uid)
     *uid = (uint32_t)cred.uid;
     return OS_OK;
 }
+void os_socket_abort(int fd)
+{
+    int saved = errno;
+    int rc;
+    RETRY(rc, shutdown(fd, SHUT_RDWR));
+    errno = saved;
+}
+
 void os_stream_close(os_stream *s)
 {
     if (s->fd >= 0) close_quiet(s->fd);

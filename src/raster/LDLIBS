@@ -1,0 +1,1 @@
+-lxcb-present -lxcb-shm -lxcb-sync

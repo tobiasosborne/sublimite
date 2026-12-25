@@ -97,7 +97,8 @@ uint64_t os_now_ns(void);
 /* Restarts interrupted sleeps with the remaining time. */
 void os_sleep_ns(uint64_t ns);
 
-/* Keep the object alive and unmoved until a successful join. */
+/* Keep the object alive and unmoved until a successful join. The new
+ * thread blocks SIGPIPE before calling the supplied function. */
 typedef struct os_thread {
     pthread_t thread;
     void (*fn)(void *);
@@ -269,6 +270,19 @@ typedef struct os_map {
 os_err os_map_file(os_map *out, const os_file *f, uint64_t offset, size_t len);
 void os_unmap(os_map *m);
 
+/* Creates a zero-filled, backed, anonymous shared writable mapping of len bytes and
+ * a close-on-exec descriptor for passing to a peer. The file cannot grow,
+ * shrink or acquire more seals. The caller owns the descriptor separately
+ * and can transfer or close it without invalidating the mapping. Failure
+ * leaves an empty mapping and fd -1. Release clears only the local mapping
+ * and is idempotent on an empty handle. */
+typedef struct os_shared_map {
+    void *addr;
+    size_t len;
+} os_shared_map;
+os_err os_shared_map_create(os_shared_map *out, size_t len, int *fd);
+void os_shared_map_release(os_shared_map *m);
+
 /* Mapped-file fault service (docs/decisions/wave1-os-fault-lease.md). A file
  * can shrink, or its device fail, under a view: Linux raises SIGBUS with code
  * BUS_ADRERR or BUS_OBJERR. For a registered view the process-wide handler
@@ -350,6 +364,11 @@ os_err os_run_capture(const char *const argv[], uint64_t deadline_ns,
 
 /* The real user ID, for endpoint names and ownership checks. */
 uint32_t os_user_id(void);
+
+/* Shut down both directions of a socket without closing its descriptor.
+ * Any thread, including while its owner is in I/O. The caller must pin the
+ * descriptor against close and reuse. Harmless when the peer has gone. */
+void os_socket_abort(int fd);
 
 /* ---- local streams (v2-0fv.13) ----
  * Unix-domain stream endpoints. Every descriptor is close-on-exec and

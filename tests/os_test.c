@@ -946,6 +946,31 @@ static void case_modes(void)
     os_dir_close(&dir);
 }
 
+static void write_broken_pipe(void *arg)
+{
+    int fd = *(const int *)arg;
+    CHECK(write(fd, "x", 1) == -1 && errno == EPIPE);
+}
+
+static void case_sigpipe(void)
+{
+    int pipefd[2];
+    CHECK(pipe(pipefd) == 0);
+    CHECK(close(pipefd[0]) == 0);
+    struct sigaction action = {.sa_handler = SIG_DFL}, previous;
+    CHECK(sigemptyset(&action.sa_mask) == 0);
+    CHECK(sigaction(SIGPIPE, &action, &previous) == 0);
+    sigset_t old_mask, sigpipe;
+    CHECK(sigemptyset(&sigpipe) == 0 && sigaddset(&sigpipe, SIGPIPE) == 0);
+    CHECK(pthread_sigmask(SIG_UNBLOCK, &sigpipe, &old_mask) == 0);
+    os_thread writer;
+    OK(os_thread_start(&writer, write_broken_pipe, &pipefd[1]));
+    OK(os_thread_join(&writer));
+    CHECK(close(pipefd[1]) == 0);
+    CHECK(pthread_sigmask(SIG_SETMASK, &old_mask, NULL) == 0);
+    CHECK(sigaction(SIGPIPE, &previous, NULL) == 0);
+}
+
 typedef struct capture_probe {
     char reply[64]; /* Fits a decimal pid or the short shell replies below. */
     size_t used, polls;
@@ -975,8 +1000,22 @@ static size_t open_fds(void)
     return count;
 }
 
+static void capture_signal_mask(void *unused)
+{
+    (void)unused;
+    capture_probe probe = {0};
+    int code = -1;
+    const char *const mask[] = {"/bin/grep", "SigBlk", "/proc/self/status", NULL};
+    OK(os_run_capture(mask, os_now_ns() + HANG_GUARD_NS, capture_step, &probe, &code));
+    CHECK(code == 0 && !strcmp(probe.reply, "SigBlk:\t0000000000000000\n"));
+}
+
 static void case_capture(void)
 {
+    /* os blocks SIGPIPE on its own threads. A child must not inherit that. */
+    os_thread caller;
+    OK(os_thread_start(&caller, capture_signal_mask, NULL));
+    OK(os_thread_join(&caller));
     size_t descriptors = open_fds();
     capture_probe probe = {0};
     int code = -1;
@@ -1034,6 +1073,33 @@ static void case_capture(void)
     CHECK(open_fds() == descriptors);
 }
 
+static void case_shared_map(void)
+{
+    size_t descriptors = open_fds();
+    os_shared_map m = {0};
+    int fd = -1;
+    EXPECT(os_shared_map_create(&m, 0, &fd), OS_E_INVAL);
+    CHECK(!m.addr && !m.len && fd == -1);
+    size_t len = os_page_size() + 1;
+    OK(os_shared_map_create(&m, len, &fd));
+    CHECK(m.addr && m.len == len && fd >= 0);
+    CHECK(fcntl(fd, F_GETFD) & FD_CLOEXEC);
+    struct stat st;
+    CHECK(fstat(fd, &st) == 0 && st.st_size == (off_t)len && st.st_nlink == 0);
+    CHECK(ftruncate(fd, (off_t)(len - 1)) == -1 && errno == EPERM);
+    CHECK(ftruncate(fd, (off_t)(len + 1)) == -1 && errno == EPERM);
+    unsigned char *p = m.addr;
+    unsigned char byte = 0xff;
+    CHECK(p[0] == 0 && p[len - 1] == 0);
+    p[len - 1] = 0x7f;
+    CHECK(pread(fd, &byte, 1, (off_t)(len - 1)) == 1 && byte == 0x7f);
+    CHECK(close(fd) == 0);
+    CHECK(p[len - 1] == 0x7f);
+    os_shared_map_release(&m);
+    os_shared_map_release(&m);
+    CHECK(!m.addr && !m.len && descriptors == open_fds());
+}
+
 static const struct {
     const char *name;
     void (*run)(void);
@@ -1041,12 +1107,14 @@ static const struct {
     {"errors", case_errors},
     {"clocks", case_clocks},
     {"threads", case_threads},
+    {"sigpipe", case_sigpipe},
     {"wake", case_wake},
     {"files", case_files},
     {"modes", case_modes},
     {"dirs", case_dirs},
     {"locks", case_locks},
     {"map", case_map},
+    {"shared_map", case_shared_map},
     {"utf8", case_utf8},
     {"paths", case_paths},
     {"proc", case_proc},

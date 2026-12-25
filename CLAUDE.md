@@ -8,21 +8,27 @@ v2 is a clean-slate rebuild on branch `v2`. v1 (`main`, `~/.local/bin/sublimite`
 
 1. **Perf is a goal, not a progress blocker.** Every module ships `tests/<m>_test.c` and, if it parses or mutates, `fuzz/<m>_fuzz.c`; `make check` must pass before a bead closes. Benches are tracked numbers: `bench/<m>_bench.c` prints p50/p99 and exits 0; a miss is a note in the bead, never a blocker. The single enforced perf guard is typing latency **G1** (input → submit) as a regression test. Perf beads open only from lag Tobias observes, with a repro, or from a trace-ring profile naming the hot module. Check `/sys/class/power_supply/BAT0/status` before measuring and stamp it. Milestones exit by use: Tobias declares them done. Docs-only changes (`docs/`, `*.md`, `.beads/`) need `make all` to build, not the suites.
 2. **No malloc on the typing path** (input → mutation → layout → submit). Pools and arenas from `src/base` only. Enforced **live on release builds**: the Law-2 + G1 lane (`gcc -O2`) fails closed if `edit_malloc_guard` reports inert (`active && count == 0` required).
-3. **One bead per worker, then stop.** Do exactly the bead's scope; report anything else, do not fix it. Workers never run `bd` or `git`; the coordinator does. When the budget is reached, make the tree build, write `STATUS.md` in your module, report what is missing. Briefs carry scope and acceptance, never wall-clock deadlines.
+3. **One bead per worker, then stop.** Do exactly the bead's scope; report anything else, do not fix it. Workers commit on
+   their own branch and never run `bd`, push or land; the coordinator does. A brief is at most a page: what, files owned,
+   acceptance. It carries no wall-clock deadline.
 4. **Numbers carry evidence tags and a derivation**: (P) physics, (M) measured (stamped [bat]/[AC] and load), (E) estimate, (G) gate. No number enters a brief, bead, bench, test or doc without its derivation beside it. A (G) bounded only by (E) is an aspiration, not an enforced limit. Underived numbers are struck on sight; agents do not invent budgets, durations or counts.
 5. **Settled decisions stay settled.** C11 (`-std=c11 -Wall -Wextra -Werror -Wshadow -Wconversion -Wswitch-enum`); Linux is first-class (X11 GL 3.3 + XShm raster; Wayland EGL-only); Windows is second-class (keep only `os.h` / `plat.h` portability seams; no Windows builds in MVP); no GUI toolkit; raw xcb/xkbcommon/wayland-client; GL 3.3 via dlopen on a worker; piece tree + chunked add buffer; static link; AGPL-3.0-or-later. Do not re-ask. Speculative features listed in `docs/PLAN_V2.md` §1 stay out until a real repro opens a post-cutover bead.
-6. **Docs in lockstep.** A design choice made while coding goes into `docs/decisions/<bead>.md`; a review into `docs/reviews/`; each session ends with a `docs/worklog/YYYY-MM-DD.md` entry and an updated `HANDOFF.md`.
+6. **One commit per landing**, with its docs and the tracker export in it. A design choice goes into
+   `docs/decisions/<bead>.md`, a review into `docs/reviews/`. `HANDOFF.md` and the worklog are written once per session or
+   before a pause. No new specs: use the signed ones; where code proves one wrong, correct the header and give the reason
+   in the commit.
 7. **Tracking is beads only** (`bd`). No TODO files, no issue lists in markdown.
-8. **At most two review rounds, then accept or reject** (Tobias, 2026-12-25: "max 2 rounds: if nits and minors left then
-   accept. if blockers or majors reject."). One review, one fix round, one re-check; there is no third look of any kind.
-   Every finding carries a severity. BLOCKER: loses or corrupts text, crashes, hangs, or breaks the build. MAJOR: wrong
-   text or clearly wrong behaviour that a user or a planned caller will reach, or a broken signed contract on such a
-   path. MINOR or NIT: everything else, including faults that need an unusual font, a forged input or a state nothing can
-   reach. The reviewer states the path that reaches a BLOCKER or MAJOR; without a path it is MINOR. Only MINORs and NITs
-   left, after either round: land, and file them in one backlog bead, pulled only when a user, fuzzer or trace points at
-   one. A BLOCKER or MAJOR left after round 2: rejected, and the advisor decides once. Docs, briefs and test-only changes
-   get no review.
+8. **Review by risk** (Tobias, 2026-12-25). Code that can lose text (file, journal, undo, edit, savectl, session, os
+   writes): one review, one fix round, one re-check, then it lands or is rejected; the advisor decides once on a
+   rejection. Everything else: one review, BLOCKERs and MAJORs repaired with a test that failed first, then it lands with no
+   re-check. Docs, briefs and test-only changes: no review. BLOCKER: loses or corrupts text, crashes, hangs, or breaks
+   the build. MAJOR: wrong text or clearly wrong behaviour that a user or a planned caller will reach, or a broken signed
+   contract on such a path; the reviewer states the path, and without one it is MINOR. MINORs and NITs never hold a
+   landing: they go into one backlog bead, pulled only when a user, fuzzer or trace points at one.
 9. **Red-green TDD.** Write the failing test (or fuzz op / bench) first, see it fail, implement to green, refactor. The bead report shows the red run and the green run.
+10. **v2 always runs.** From the preview on, no landing may break the running editor. The lane `check-run` drives the
+    shipped binary (open, type, undo, save, compare bytes; from step 2 also kill and reopen) on every landing. Work goes in
+    steps Tobias can try (`docs/PLAN_V2.md` section 6), not in layers. What Tobias finds in use goes ahead of every backlog.
 
 ## v2 mechanical anti-decay rules (script-enforced in `make check-lints`)
 
@@ -54,7 +60,7 @@ v2 is a clean-slate rebuild on branch `v2`. v1 (`main`, `~/.local/bin/sublimite`
 
 | | |
 |---|---|
-| Architecture + waves | `docs/PLAN_V2.md` |
+| Architecture + steps | `docs/PLAN_V2.md` |
 | Session state | `HANDOFF.md` |
 | Tool registry | `tools/README.md` |
 | Decisions / reviews / worklog | `docs/decisions/`, `docs/reviews/`, `docs/worklog/` |

@@ -27,6 +27,7 @@ INTRA_RULES = [
     "journal < edit",
     # L3 gfx_plat: x11 and wayland are unrelated; neither may see the other.
     "plat < x11,wayland",
+    "x11,wayland < plat_factory",
     "render < raster,gl,font",
     "plat < raster,gl",
     # L4 ui (findui is a single module: its internal file order is not a module order)
@@ -38,6 +39,7 @@ INTRA_RULES = [
 MAIN_LAYER = 5
 # The modules L5 (app and main) may never reach; check_symbols.py shares it.
 L5_BACKENDS = ('x11', 'wayland', 'gl', 'raster')
+L5_BACKEND_HEADERS = (*L5_BACKENDS, 'plat_factory')
 EXTS = ('.c', '.h', '.inc')
 MAKE_WORD = re.compile(r'(?:\\[ \t#]|[^\s])+')
 MAKE_ESCAPE = re.compile(r'\\([ \t#])|\$\$')
@@ -206,7 +208,7 @@ def main():
                 continue
             nedges += 1
             who = f'{me} (L{layer_of[me]}) reaches "src/{inc}" ({other}, L{layer_of[other]})'
-            if layer_of[me] == MAIN_LAYER and other in L5_BACKENDS:
+            if layer_of[me] == MAIN_LAYER and other in L5_BACKEND_HEADERS:
                 errors.append(f'{where} [forbidden] {who}: L5 may not reach backend headers')
             elif layer_of[other] > layer_of[me]:
                 errors.append(f'{where} [inter-layer] {who}: upward include')
