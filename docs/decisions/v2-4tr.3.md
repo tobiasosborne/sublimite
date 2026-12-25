@@ -46,7 +46,7 @@ The bench injects key presses and releases with XTEST.
 | 2. Atomic translation and pressure | `plat_test` verifies consecutive sequences and the exact down, repeat, keymap, focus-out, up, configure and close order after saturation, including modifiers and inline key text. The saturated disconnect also covers a motion consuming the last credit, a paused wheel and a reserved LOST. |
 | 3. Focus and keymap | The pressure fixture sees no repeat after focus-out. `plat_input_test` covers dead keys, committed and cancelled compose, swallowed releases, AltGr, overlength, focus reset and timestamp wrap. The full-queue history fixtures cover PE1 with one change and with a superseded value. |
 | 4. Surfaces | The live suite covers SURFACE first, work area, physical DPI, Xft-only DPI, exact resize snapshots, serials and negative click coordinates. The input unit test covers the 96 fallback and the PE4 XWayland default. The surface fixture covers em rounding and clamping. |
-| 5. Terminal events and close | Two WM close messages yield one CLOSE. Idle and saturated disconnect each produce one LOST. Close reaches OK after disconnect, lease release and two stopped-server cases. The deadline-overlap fixture reuses the X socket's descriptor before close observes retirement and verifies the replacement can still send and receive. The default TSan suite runs these fixtures plus a real X input sender racing UI polling and close. |
+| 5. Terminal events and close | Two WM close messages yield one CLOSE. Idle and saturated disconnect each produce one LOST. Close reaches OK after disconnect, lease release and two stopped-server cases. An orderly close at the deadline keeps the healthy window while a render lease is outstanding. The deadline-overlap fixture reuses the X socket's descriptor before close observes retirement and verifies the replacement can still send and receive. The default TSan suite runs these fixtures plus a real X input sender racing UI polling and close. |
 | 6. X11 target | The separate fixture connection resolves the window, visual, screen and drawable depth and observes the window preserved by its lease. X11 native arm and poll return UNSUPPORTED, and native readiness is -1. Explicit Wayland, AUTO selection and clipboard refusal are covered. |
 
 The initial release fixture builds exited 2 with undefined platform calls.
@@ -62,7 +62,7 @@ and embedded fixtures, which supplied the committed smoke seeds.
 |---|---|---|
 | PE1 history | Before the errata the two-change probes showed that the intervening key arrived as `a` after the server superseded `z`, and the click saw 96 DPI after 144 was superseded. With the new assertions the keymap sequence already passed. The DPI case exited 1 because both unchanged-value notifications were suppressed. | The default live suite sees one ordered observation for every relevant notification. Two changes yield the server's final map and DPI. A single change followed by a key or click through a saturated queue yields the changed map or DPI. Click coordinates stay unchanged. |
 | PE2 bounded close | The stopped-property fixture exited 1 with close still BUSY. A test binary wrapping `os_socket_abort` as a no-op exited 1 with the stopped-keymap loader. | Both default fixtures reach OK before resuming the Xvfb PID, in release and TSan. The closing call at or after the one-second deadline shuts down the connection once through OS. |
-| PE2 descriptor reuse | A test binary with the owner's socket withdrawal removed exited 1 because shutdown reached the replacement socket and its send failed. | The owner withdraws the descriptor before calling XCB disconnect. The closer wins shutdown only from the open state and keeps the lock through the OS call. The default fixture closes the owner FD, reuses that number and tests exactly the deadline using an injected clock. The replacement round-trips a byte. |
+| PE2 descriptor reuse | A test binary with the owner's socket withdrawal removed exited 1 because shutdown reached the replacement socket and its send failed. The healthy-lease case exited 1 when withdrawal followed the lease wait. | The owner withdraws the descriptor after leaving native I/O and before waiting on a lease. The closer wins shutdown only from the open state and keeps the lock through the OS call. The default fixture closes the owner FD, reuses that number and tests exactly the deadline using an injected clock. The replacement round-trips a byte. |
 | SIGPIPE | `os_test` exited 141 when an OS-created thread wrote to a pipe without readers under the default SIGPIPE disposition. | The OS trampoline blocks SIGPIPE before entering the callback. The same write returns EPIPE, and the suite exits 0. |
 | PE3 factory | The prefix fixture exited 1 for the valid `plat_factory/plat_open` combination before the exception. | The sole exemption associates `plat_open` with `plat_factory`. The lint fixtures reject `plat_window` in the factory, reject `plat_open` in x11, and forbid a factory-private include from L5. |
 | C heap release grant | The symbol audit rejected `free` in all three XCB consumers. | The x11 scope can free XCB-owned replies, errors and events. The audit passes with the existing allocator restrictions. |
@@ -74,10 +74,21 @@ last suite. It exited 2 with the new decoder tests listed after it under
 X11 and Xcursor names. Moving the decoder suites to `tests/plat_*` kept
 the suites in the default lanes and preserved the fixture's test shape.
 
+## Final gates
+
+With `CONTRACT_CHECK_DISPLAYS=:190-:195`, `make -j4 check`,
+`make -j4 check-tsan` and `make -j4 fuzz-smoke` each exited 0.
+The combined check passed 14 dependency fixtures, the factory exception
+fixture, 31 lane fixtures, 6 isolated layer links, 40 sanitizer binaries,
+12 release allocation-guard suites and 64 contract harness outcomes.
+TSan passed 17 threaded suites, including both stopped-server paths and
+the descriptor-reuse and healthy-lease cases. Fuzz smoke replayed 21
+committed corpora.
+
 ## Latency
 
 M, AC online and BAT0 Not charging, starting load 2.91/4.13/5.17.
-Each scenario uses 100 samples (E, 99th rank leaves one sample above it).
+The idle sampling overlapped build and test activity. Each scenario uses 100 samples (E, 99th rank leaves one sample above it).
 Values are in microseconds. The split uses a measured socket-ready timestamp
 and an event-publication attempt timestamp, both recorded by bench-only
 link wraps. Every sample had a socket wake in the measured interval.
@@ -108,7 +119,7 @@ payload under `build/` (P, one ≤256 B cursor and one short inheritance line).
 
 The final platform implementation has 2,199 comment-free nonblank production
 lines (M, C and header files only), including 552 in plat, 1,622 in x11 and
-25 in plat_factory. It has 2,436 physical lines in the same perimeter.
+25 in plat_factory. It has 2,438 physical lines in the same perimeter.
 The 199 lines above the signed estimate cover bounded cursor lookup, glyph
 fallback, Render visual verification, per-command credit retirement and
 the PE2 socket lifetime and PE3 factory. OS adds 22 source and header lines

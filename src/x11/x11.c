@@ -632,6 +632,11 @@ static void x11_owner(plat *p, const plat_startup *cfg)
             plat_owner_event(p, (plat_event){.kind = PLAT_EV_LOST, .t0_ns = os_now_ns(),
                 .u.loss = plat_x11_result(PLAT_IO, error)});
         }
+    }
+    /* The owner has left native I/O. It wins the disconnect state before
+     * waiting on any leases that still need the healthy window. */
+    if (x.c) plat_owner_disconnect(p);
+    if (result.code == PLAT_OK) {
         os_waitset_remove(&ws, fd);
         for (;;) {
             os_wake_drain(wake);
@@ -645,10 +650,7 @@ static void x11_owner(plat *p, const plat_startup *cfg)
     os_waitset_close(&ws);
     x11_input_destroy(&x.input);
     if (x.xkb) xkb_context_unref(x.xkb);
-    if (x.c) {
-        plat_owner_disconnect(p);
-        xcb_disconnect(x.c);
-    }
+    if (x.c) xcb_disconnect(x.c);
 }
 
 plat_result x11_open(plat **out, const plat_config *cfg, const char *display)

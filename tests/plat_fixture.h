@@ -79,6 +79,25 @@ uint64_t __real_os_now_ns(void);
 uint64_t __wrap_os_now_ns(void);
 uint64_t __wrap_os_now_ns(void) { return f_now_override ? f_now_override : __real_os_now_ns(); }
 
+static _Atomic bool f_owner_detached;
+static _Atomic unsigned f_abort_calls;
+
+void __real_os_waitset_remove(os_waitset *, int);
+void __wrap_os_waitset_remove(os_waitset *, int);
+void __wrap_os_waitset_remove(os_waitset *ws, int fd)
+{
+    __real_os_waitset_remove(ws, fd);
+    atomic_store(&f_owner_detached, true);
+}
+
+void __real_os_socket_abort(int fd);
+void __wrap_os_socket_abort(int fd);
+void __wrap_os_socket_abort(int fd)
+{
+    (void)atomic_fetch_add(&f_abort_calls, 1);
+    __real_os_socket_abort(fd);
+}
+
 static _Atomic bool f_reuse_fd, f_reuse_ready, f_disconnect_continue;
 static int f_replacement[2];
 
@@ -197,6 +216,8 @@ static inline void f_init(void)
     REQUIRE(atexit(xvfb_stop) == 0);
     REQUIRE(xvfb_start());
     atomic_store(&f_full_entries, 0);
+    atomic_store(&f_owner_detached, false);
+    atomic_store(&f_abort_calls, 0);
     f_x = xcb_connect(xvfb_display, NULL);
     REQUIRE(!xcb_connection_has_error(f_x));
     f_root = xcb_setup_roots_iterator(xcb_get_setup(f_x)).data->root;

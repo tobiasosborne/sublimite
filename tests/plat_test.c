@@ -2,6 +2,9 @@
 #include <float.h>
 #include <stdio.h>
 
+/* G: PE2's one-second absolute X close handoff. */
+#define F_CLOSE_NS UINT64_C(1000000000)
+
 static void unsupported(void)
 {
     REQUIRE(unsetenv("DISPLAY") == 0 && unsetenv("WAYLAND_SOCKET") == 0 && unsetenv("WAYLAND_DISPLAY") == 0);
@@ -74,7 +77,19 @@ static void surface(void)
     REQUIRE(plat_em_px(0.01, 96, 99) == 1 && plat_em_px(DBL_MAX, DBL_MAX, 99) == 99);
     REQUIRE(plat_em_px(-1, 96, 99) == 0 && plat_em_px(12, 96, 0) == 0);
     REQUIRE(plat_native_bind(p, PLAT_NATIVE_GL33, e.geometry, &b).code == PLAT_OK);
+    uint64_t start = os_now_ns();
+    f_now_override = start;
     REQUIRE(plat_close(&p).code == PLAT_BUSY && p);
+    f_now_override = 0;
+    while (!atomic_load(&f_owner_detached)) {
+        REQUIRE(os_now_ns() < start + F_LIMIT);
+        os_sleep_ns(UINT64_C(1000000));
+    }
+    /* An orderly owner already waiting for presentation retirement keeps
+     * the healthy window alive, including at the X socket deadline. */
+    f_now_override = start + F_CLOSE_NS;
+    REQUIRE(plat_close(&p).code == PLAT_BUSY && p && atomic_load(&f_abort_calls) == 0);
+    f_now_override = 0;
     xcb_get_geometry_reply_t *r = xcb_get_geometry_reply(f_x, xcb_get_geometry(f_x, target.u.x11.window), NULL);
     REQUIRE(r && r->width == 401 && r->depth == target.u.x11.depth);
     free(r);
@@ -303,9 +318,6 @@ static void history(bool keyboard, bool superseded)
     f_fini();
 }
 
-/* G: PE2's one-second absolute X close handoff. */
-#define F_CLOSE_NS UINT64_C(1000000000)
-
 static void stalled_close(f_stall_kind kind)
 {
     f_init();
@@ -338,6 +350,7 @@ static void stalled_close(f_stall_kind kind)
         siginfo_t status;
         REQUIRE(waitid(P_PID, (id_t)xvfb_pid, &status, WSTOPPED | WNOWAIT | WNOHANG) == 0);
         REQUIRE(status.si_pid == xvfb_pid && status.si_code == CLD_STOPPED);
+        REQUIRE(atomic_load(&f_abort_calls) == 1);
     }
     REQUIRE(kill(xvfb_pid, SIGCONT) == 0);
     if (p) f_close(&p);

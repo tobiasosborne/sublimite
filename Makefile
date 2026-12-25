@@ -444,7 +444,7 @@ DEP_DIRS := $(wildcard $(addprefix $(B)/,$(CFGS)))
 -include $(if $(DEP_DIRS),$(shell find $(DEP_DIRS) -name '*.d'))
 
 # Observe the parked owner and inject XI2 wire packets at XCB intake.
-PLAT_FIXTURE_WRAP := -Wl,--wrap=os_waitset_modify,--wrap=xcb_poll_for_event,--wrap=xcb_change_window_attributes,--wrap=xcb_get_property_reply,--wrap=xkb_x11_keymap_new_from_device,--wrap=xcb_disconnect,--wrap=os_now_ns
+PLAT_FIXTURE_WRAP := -Wl,--wrap=os_waitset_modify,--wrap=xcb_poll_for_event,--wrap=xcb_change_window_attributes,--wrap=xcb_get_property_reply,--wrap=xkb_x11_keymap_new_from_device,--wrap=xcb_disconnect,--wrap=os_now_ns,--wrap=os_waitset_remove,--wrap=os_socket_abort
 LDFLAGS_plat_test := $(PLAT_FIXTURE_WRAP)
 LDFLAGS_law2_plat_test := $(REL_GUARD) $(PLAT_FIXTURE_WRAP)
 $(B)/rel/bench/plat_bench: $(B)/rel/bench/plat_bench.o $(call libs_desc,rel)
