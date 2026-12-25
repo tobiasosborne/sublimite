@@ -442,3 +442,6 @@ clean:
 # paths are relative to their fixture roots, so import only our configurations.
 DEP_DIRS := $(wildcard $(addprefix $(B)/,$(CFGS)))
 -include $(if $(DEP_DIRS),$(shell find $(DEP_DIRS) -name '*.d'))
+
+# Layout injects backing-poll outcomes through the standard piece fixtures.
+LDFLAGS_layout_test := -Wl,--wrap=os_vm_reserve,--wrap=os_vm_release,--wrap=os_fault_poll

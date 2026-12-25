@@ -1,5 +1,6 @@
 #include "layout/layout.h"
 #include "utf8/utf8.h"
+#include "piece_harness.h"
 
 #include <assert.h>
 #include <stdio.h>
@@ -220,6 +221,52 @@ static void motion_cases(layout *l, piece_reserve *reserve)
     piece_snapshot_release(snapshot);
 }
 
+static bool validate(void *ctx, const piece_backing *backing)
+{
+    return ctx == backing->ctx;
+}
+
+static void publication_cases(layout *l, piece_reserve *reserve, work_pool *reader)
+{
+    static const uint8_t bytes[] = "one\ntwo\nthree";
+    ph_mapping map;
+    piece_tree *tree;
+    piece_snapshot *snapshot;
+    assert(ph_map_open(&map, bytes, sizeof bytes - 1));
+    assert(piece_open_mapped(reserve, &map.b, &tree) == PIECE_OK);
+    assert(piece_snapshot_take(tree, &snapshot) == PIECE_OK);
+    piece_close(tree);
+    layout_input in = input_for(snapshot, 0, 0);
+    in.source.validate = validate;
+    in.source.ctx = &map;
+    in.intent.key.buffer = 2;
+    viewport_answer answer;
+    layout_view view;
+    assert(layout_begin(l, &in) == LAYOUT_READY);
+    finish(l, 4, &answer, &view);
+    layout_view wrong = view;
+    ++wrong.frame.height_px;
+    assert(!layout_present(l, &wrong));
+    ph_poll_set(PH_POLL_FAULTED);
+    assert(!layout_present(l, &view));
+    ph_poll_set(PH_POLL_REAL);
+    assert(layout_present(l, &view));
+    piece_snapshot_release(snapshot);
+    assert(atomic_load(&map.owners) == 2);
+
+    assert(layout_begin(l, &in) == LAYOUT_READY);
+    finish(l, 4, &answer, &wrong);
+    layout_row row;
+    assert(layout_row_at(&view, 0, &row) && row.cert.byte == 0);
+    assert(layout_row_at(&wrong, 1, &row) && row.cert.byte == 4);
+    layout_cancel(l);
+    assert(!layout_row_at(&wrong, 0, &row) && layout_row_at(&view, 0, &row));
+    while (layout_close(l) == LAYOUT_MORE)
+        work_mailbox_drain(reader, NULL, NULL);
+    assert(atomic_load(&map.owners) == 1);
+    ph_map_unref(&map);
+}
+
 int main(void)
 {
     base_arena arena;
@@ -252,6 +299,7 @@ int main(void)
     compare_flat(l, reserve, text, g, 0, g, 17); /* EOF on a grid. */
     free(text);
     motion_cases(l, reserve);
+    publication_cases(l, reserve, &reader);
     assert(layout_close(l) == LAYOUT_READY);
     piece_reserve_destroy(reserve);
     base_arena_free(&arena);

@@ -1088,14 +1088,21 @@ static layout_result configure(layout *l, const layout_input *in)
 
 static picture *candidate(layout *l) { return &l->pictures[1 - l->active]; }
 
+static void release_picture(picture *p)
+{
+    if (p->source.snapshot)
+        piece_snapshot_release(p->source.snapshot);
+    p->source = (layout_source){0};
+    p->view.serial = 0;
+}
+
 void layout_cancel(layout *l)
 {
     abandon_reader(l);
     if (l->input.source.snapshot)
         piece_snapshot_release(l->input.source.snapshot);
     l->input.source.snapshot = NULL;
-    picture *p = candidate(l);
-    p->view.serial = 0;
+    release_picture(candidate(l));
     l->phase = PH_IDLE;
 }
 
@@ -1143,6 +1150,8 @@ static void seal_picture(layout *l)
     p->view = (layout_view){l, l->answer.key, ++l->serial, l->frame,
                             l->frame.layout_rows, l->input.geometry.cols};
     p->geometry = l->input.geometry;
+    p->source = l->input.source;
+    piece_snapshot_retain(p->source.snapshot);
     p->answer = l->answer;
     p->paint = l->input.paint.serial;
     p->length = l->length;
@@ -1296,6 +1305,9 @@ bool layout_present(layout *l, const layout_view *accepted)
 {
     if (!l || l->phase != PH_CANDIDATE || !view_equal(candidate(l), accepted))
         return false;
+    const piece_view *source = piece_snapshot_view(candidate(l)->source.snapshot);
+    if (!fault_clear(piece_view_backing(source)))
+        return false;
     l->active = 1 - l->active;
     layout_cancel(l);
     return true;
@@ -1306,7 +1318,7 @@ layout_result layout_close(layout *l)
     if (!l || l->closed)
         return LAYOUT_READY;
     layout_cancel(l);
-    l->pictures[l->active].view.serial = 0;
+    release_picture(&l->pictures[l->active]);
     if (l->io == IO_ABANDONED)
         return LAYOUT_MORE;
     l->closed = true;
