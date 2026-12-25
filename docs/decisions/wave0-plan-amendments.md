@@ -546,3 +546,33 @@ af0e95e).
 A31's implementation is base bead v2-ze1. It must land before the first Wave 2 bead whose acceptance runs the guard with
 native traffic, which is the first backend bead (not render's null driver).
 
+## A32. First trial, platforms and in-place save (Tobias, 2026-12-25)
+Tobias's decisions of 2026-12-25. They override older text in this repository.
+- v1 is in cold maintenance. v2 replaces it. No v1 work is planned.
+- The first editor Tobias can try is X11 with CPU presentation (XShm raster). It also has basic find, the key commands
+  needed for daily editing, and a close prompt for unsaved text.
+- GL, Wayland and the minimap come after the first trial. Their signed contracts stand.
+- v2 does not need a Windows build before it replaces v1. The `os.h` / `plat.h` seams stay (CLAUDE.md law 5).
+- A file the user can write but does not own is saved IN PLACE, because a rename would change its owner. The save shows a
+  visible notice that this save was not crash-safe. This settles v2-jh7. It adds one path beside A23's rename protocol
+  and changes nothing in it.
+- Workers and reviewers are Opus and Sol. A review named "Astra" or "Fable" in an older document is done by a fresh Opus
+  or Sol reviewer who did not write the code. Design rulings come from the advisor.
+
+## A33. Contradictions between signed texts, resolved (advisor, 2026-12-25)
+- **savectl.h.** The header in wave1-savectl-spec.md now carries L5 errata 1, 3, 5 and 8. It is the text to implement.
+- **edit.h.** The edit spec and the edit-core brief now carry L5 erratum 8: `edit_maintain` reports `more`, and one edit
+  call issues at most one ready journal record. edit-core's finishing pass implements it.
+- **L2-3.** Its brief expected prepare, finish and cancel calls that the signed runtime does not have. The runtime wins.
+  savectl drives the sequence through `journal_capture`, `journal_append` and `journal_sync`. L2-3 proves the order and
+  the kill cuts at journal level.
+- **`journal_capture`** had no owner. 2b-1 owns it, with `journal_cutoff_release`.
+- **The self-contained size (2b-3): reported back, not changed.** The ruling of today was that A23 and A28 rule 8(iii)
+  win over the 2b-3 brief, so the size would be derived from measured append service. The full text shows a later signed
+  decision. L5 erratum 9, signed 2026-11-25 after A23 and A28 (both 2026-11-24), fixes the constant at v1's
+  whole-text/delta split, reduced only if one framed checkpoint plus a stated margin exceeds the rotation budget. The
+  brief quotes it. The later text also has the better reason: under A28 a checkpoint no longer delays typing, so the
+  append rate does not bound the size, and a constant taken from one machine's rate is not portable. The brief stands
+  until the advisor rules again. 2b-3 still measures and reports the time to durability.
+- **Viewport E10.** One sentence was false (forward segmentation from inside a cluster). It is corrected in
+  wave2-viewport-layout-spec.md with the counter-example. The code did not change.

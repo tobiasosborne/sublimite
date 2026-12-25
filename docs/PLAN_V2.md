@@ -181,6 +181,7 @@ Model the four independent axes explicitly under `-Wswitch-enum`:
   - `make check-tsan` green on `work`, `piece`, `journal`, `savectl`, `app_session`.
 
 ### Wave 2 — Walking Skeleton Vertical Slice #2 (10 GiB Wrapped GUI + Real Presentation)
+- **First trial (amended A32), before the rest of this wave:** X11 with XShm raster, `font` + `font_async`, `viewport`, `layout`, `tabs`, `app_paint`, thin `cmd` keys, basic find and a close prompt, on the Wave 1 save and recovery path. GL, Wayland and `minimap` follow the trial and remain in the exit gate below.
 - Land `L3 libgfx_plat.a` (`src/plat/plat.h` X11 + Wayland EGL-only + relocated DPI helpers, `render` + shared `render_submit_prep`, `raster` XShm, single measured GL 3.3-compatible direct-cell/TBO path, `font_async` keeping baked ASCII cold-start) and core `L4 libui.a` (`viewport`, unified opaque `layout` with incremental wrap relayout & checkpoints, `tabs`, `minimap`, `app_paint`).
 - **Wave 2 Exit Gate (usable GUI editor!):**
   - Open a 10 GiB lazy-mapped file in wrapped mode → cold seek + wrapped Return + typing under G1 & live release malloc guard + occupied-bulk navigation (`editor_large_test:1119` equivalent).

@@ -61,6 +61,11 @@ Scope:
     bookmark, is idempotent, needs no cutoff, and is delivered in the same UI publication that invalidates the saved
     association. INSTALLED only follows a verified durable install, and RELEASED comes once on a definitive
     non-install. The cutoff is retained while a settlement is ambiguous. Each rule is a test.
+  - L5 item 8, now in the edit spec. Implement both parts; the code at dd58ba7 has neither.
+    - edit_maintain takes a final `bool *more`: true when another funded slice can progress on the same idle tree.
+    - Each edit call may issue ONE ready journal record in its service opportunity. Return MORE if another ready record
+      remains. Yield before owner commit if the final needs a later turn. The health check, owner commit and funded
+      final stay indivisible.
   - D1' on edit's failure path: on CONFLICT from undo_commit or any failed undo call, do journal_command_abort, then
     release the candidate snapshot, then undo_abort, in that order and in one dispatch. No undo call closes a
     checkpoint by itself (undo.h, 1.31). Test: abort with a live provisional snapshot dies; the ordered path does not.

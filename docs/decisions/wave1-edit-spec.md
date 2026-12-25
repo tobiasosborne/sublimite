@@ -116,7 +116,11 @@ typedef enum edit_result {
 } edit_result;
 /* OK completes the command, including a no-op. WAIT leaves the request
  * at the FIFO head for admission. MORE gives the admitted command a
- * continuation. NOMEM reports a refused base claim. RANGE reports an
+ * continuation. Each edit call may issue one ready journal record in its
+ * service opportunity and returns MORE if another ready record remains.
+ * It yields before owner commit if final needs a later turn. The health
+ * check, owner commit and funded final remain indivisible (L5 item 8).
+ * NOMEM reports a refused base claim. RANGE reports an
  * invalid byte interval, selection, resulting length or piece height.
  * LIMIT reports exhausted identity, revision or wire arithmetic. CONFLICT
  * reports a source that failed verification before commit. SUSPENDED
@@ -293,13 +297,24 @@ void edit_save_boundary(edit_buffer *b, edit_save_event event);
  * records respectively. Call reclaim, resolve, replenish, undo_maintain
  * in order. After resolve refresh the published snapshot via snapshot_take
  * so readers see newly exact geometry at the same text revision. Keep the
- * previous snapshot if that claim fails and try again next turn. Cost is
+ * previous snapshot if that claim fails. Cost is
  * their bounded walks, the snapshot claim and actual top-up. Attempt all
  * on an eligible turn and return NOMEM if resolve, take or top-up was refused.
  * This is a maintenance observation only. WAIT skips all work during an
- * open command, replay or pending final. The caller must be outside the typing window. */
+ * open command, replay or pending final. The caller must be outside the typing window.
+ *
+ * Set *more when another funded maintenance slice can progress on the
+ * same idle tree. Combine piece_reclaim's remaining work and
+ * piece_lines_resolve's more result. When undo consumed its full positive
+ * budget and remaining work is unknown, schedule a probe slice. WAIT sets
+ * *more false until edit settlement. NOMEM waits for capacity or explicit
+ * retry for the refused action, preserving prior published geometry;
+ * independent ready work still sets *more. Count adoption, snapshot
+ * release and a new edit boundary reschedule eligible idle maintenance.
+ * (Erratum: L5 item 8, signed by the advisor 2026-11-25.) */
 edit_result edit_maintain(edit_buffer *b, size_t reclaim_steps,
-                          size_t resolve_visits, size_t undo_records);
+                          size_t resolve_visits, size_t undo_records,
+                          bool *more);
 #endif
 ```
 

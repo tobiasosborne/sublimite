@@ -10,6 +10,18 @@ Depends on, all landed on v2:
 - L2-2b (single-writer append, checkpoint producers, the inode-specific sync receipt, recovery);
 - L2-1 (file: the temp custody, classified rename results and barrier-only retry this bead consumes).
 
+CORRECTION (advisor ruling, 2026-12-25; amendments A33). This brief was written before the runtime section of journal.h
+was signed. The signed runtime wins:
+- There are NO journal_save_prepare, _finish or _cancel calls, and this bead adds none. savectl (L2-4) drives the
+  sequence with journal_capture, journal_append, journal_sync, journal_request_result, journal_checkpoint_request,
+  journal_cutoff_release and journal_reconcile.
+- journal_capture belongs to 2b-1 and is on v2 when this bead starts.
+- Read PREPARE, FINISH and CANCEL below as the required ORDER of records and barriers. This bead proves that order at
+  journal level: a test-side driver issues the public calls, and the kill campaign and the flat oracle run against it.
+  Production code changes only where a test shows the runtime does not meet its signed contract.
+- "Prepare, finish and cancel each return one of" means the public outcome of each append and sync, read with
+  journal_request_result: definitely absent, possible, visible, durable, continuity loss.
+
 Read first (absolute paths under /home/tobias/Projects/sublimite-v2):
 1. CLAUDE.md. src/journal/journal.h as amended (the SAVE records PREPARED / FINISHED / CANCELLED; GENERATION with
    VALUE_ONLY; checkpoint groups and their optional TARGET), the N2 and L2-2b decision files, and
@@ -20,7 +32,7 @@ Read first (absolute paths under /home/tobias/Projects/sublimite-v2):
    staged TARGET), §2.4 (append-only SAVE reader semantics), §3.4–3.7 (the seams this bead closes or consumes).
 4. docs/decisions/wave1-L2-q2-protocol.md in full (durable state at every step; T1–T5), and
    wave1-L2-q2-crash-consistency.md.
-5. docs/decisions/wave1-savectl-spec.md: the caller's contract. savectl (L2-4) drives this API; it is not yours.
+5. docs/decisions/wave1-savectl-spec.md: the caller's contract. savectl (L2-4) drives the journal calls; it is not yours.
 6. docs/decisions/wave1-L2-L5-harvest.md §2 (v1's journal_save_prepare/finish/cancel and journal_retry).
 7. v1 evidence, read-only: /home/tobias/Projects/sublimite-v1-oracle/src/journal/journal.c :1219-1331 and the save
    tests.

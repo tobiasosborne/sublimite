@@ -95,6 +95,13 @@ journal_err journal_source_key(journal *j, const journal_generation *source,
 
 (Erratum 2's restart sentence is 2b-2's; its rotation sentence is 2b-3's.)
 
+### journal_capture and journal_cutoff_release (advisor ruling, 2026-12-25; amendments A33)
+
+This bead OWNS `journal_capture`, `journal_capture_info` and `journal_cutoff_release`, as signed in the runtime section.
+No brief named an owner before. The bead delivers the capture itself: s, H, the token, the fresh key, the reserved
+closing credits, VALUE_ONLY on the displaced generation from capture on, and refusal that leaves outputs unchanged. The
+SAVE record sequence and its kill campaign stay with L2-3.
+
 ### 8. Runnable service and finish-before-wake
 
 **journal.h runtime.** Add beside `journal_service`.
@@ -120,6 +127,10 @@ Acceptance (each a test, red first):
   The retry writes the same bytes at the same offset (--wrap=os_file_pwrite_once).
 - The sync receipt credits only the submitted watermark on the named inode. A sync failure credits nothing.
 - A grep proof that the deleted wip symbols are gone.
+- Capture: from capture on, a by-reference restore from the displaced generation is refused (journal_range_allowed) for
+  every owner, and stays refused after journal_cutoff_release. A refused capture reserves nothing, installs no embargo
+  and leaves both outputs unchanged. A provisional command that already emitted a reference to that generation can never
+  become visible after capture (savectl finishes it first, or it is aborted and restaged by value): show it.
 - Measurement 1 (A22, Q6's Wave 1 exit number): input-to-submit median and tail with the append, during ordinary typing
   and under heavy writeback from another process, stamped [bat]/[AC] + load. The load generator is a child the bench
   owns and reaps. If the tail fails G1, report it.
