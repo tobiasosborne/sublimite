@@ -32,6 +32,8 @@ typedef enum { PLAT_TEXT_NONE, PLAT_TEXT_INLINE, PLAT_TEXT_TOO_LONG } plat_text;
 typedef struct {
     uint32_t code, keysym; uint16_t mods;
     plat_key_action action; plat_text text; uint8_t len, utf8[PLAT_UTF8_MAX];
+    bool stale;                      /* a PRESS that may only be the repeat of a key already down when
+                                      * the keyboard came or the layout changed; false after its release */
 } plat_key;
 typedef struct {
     int32_t x_px, y_px, dx_q8, dy_q8;

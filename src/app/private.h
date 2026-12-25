@@ -78,8 +78,8 @@ struct app_buffer {
     app_save_state save;        /* the last request's */
     uint64_t saves_ended;       /* two in a row can end alike */
     app_diagnosis save_why;     /* of any end but APP_SAVE_SAVED */
-    file_expectation found;     /* what APP_CONSENT_REPLACE replaces */
-    bool found_any;             /* found holds; until a save succeeds */
+    file_expectation found;     /* what APP_CONSENT_REPLACE replaces; with APP_SAVE_HELD */
+    unsigned needs;             /* the same: app_consent, never empty */
     app_call edit_call;         /* an edit held by the journal, reported */
     count_state counting;
     app_count *count;           /* COUNT_RUNNING */
@@ -117,8 +117,8 @@ typedef struct app_save_job {
     piece_snapshot *text;
     uint64_t content_id;
     file_expectation expect, found;
-    unsigned consent;
-    bool protect;               /* refused for the file's mode; err is then unused */
+    unsigned consent, needs;    /* app_consent */
+    bool held;                  /* needs is why; err is then unused */
     bool bookmarked;            /* edit holds the cutoff */
     int err;                    /* file_err */
     file_save_outcome out;

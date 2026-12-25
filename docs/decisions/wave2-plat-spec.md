@@ -69,6 +69,7 @@ typedef enum { PLAT_TEXT_NONE, PLAT_TEXT_INLINE, PLAT_TEXT_TOO_LONG } plat_text;
 typedef struct {
     uint32_t code, keysym; uint16_t mods;
     plat_key_action action; plat_text text; uint8_t len, utf8[PLAT_UTF8_MAX];
+    bool stale;                      /* added by v2-g1m; docs/decisions/v2-0fv.34.md, Preview */
 } plat_key;
 typedef struct {
     int32_t x_px, y_px, dx_q8, dy_q8;
