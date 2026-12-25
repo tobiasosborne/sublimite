@@ -1107,8 +1107,10 @@ journal_err journal_checkpoint_request(journal *j, uint64_t id, piece_snapshot *
 
 /* ---- barriers ---- */
 
-journal_err journal_sync(journal *j, journal_position through, journal_request **out)
+journal_err journal_sync(journal *j, journal_cutoff *payer, journal_position through,
+                         journal_request **out)
 {
+    (void)payer; /* base branch only: the crediting of A37 comes with v2-0fv.28 */
     ASSERT(j != NULL && out != NULL);
     ASSERT(through.image_epoch == j->end.image_epoch && through.file_end <= j->end.file_end);
     if (j->writeback == WRITEBACK_LOST) return JOURNAL_IO;

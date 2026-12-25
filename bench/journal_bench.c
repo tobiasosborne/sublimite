@@ -178,7 +178,7 @@ static void typing(load kind, unsigned seconds)
             barriers++;
         }
         if (!pending && os_now_ns() >= next_sync && may_write(JOURNAL_PAGE_BYTES)) {
-            REQUIRE(journal_sync(r.j, last, &pending) == JOURNAL_OK);
+            REQUIRE(journal_sync(r.j, NULL, last, &pending) == JOURNAL_OK);
             next_sync = os_now_ns() + SYNC_NS;
             rig_turn(&r);
         }

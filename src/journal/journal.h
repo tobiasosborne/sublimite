@@ -1213,9 +1213,15 @@ journal_err journal_checkpoint_request(journal *j, uint64_t owner,
  * private. It checks the receipt's epoch, inode and submitted end against
  * the outstanding barrier before granting durability. Failed barriers keep the previous durable watermark.
  * New-name durability additionally requires the journal-parent barrier.
+ *
+ * payer (A37): NULL spends free capacity only and may return LIMIT. A
+ * cutoff also spends free capacity first, then its own credits, and those
+ * only from PREPARED on. Its last credit serves only a sync whose through
+ * covers this cutoff's appended FINISHED or CANCELLED. A position that is
+ * already durable spends nothing.
  */
-journal_err journal_sync(journal *j, journal_position through,
-                         journal_request **out);
+journal_err journal_sync(journal *j, journal_cutoff *payer,
+                         journal_position through, journal_request **out);
 
 /* A request carries its producer identity across reuse of worker slots.
  * ABSENT proves the effect did not reach the image, POSSIBLE requires

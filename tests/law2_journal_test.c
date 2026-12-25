@@ -34,7 +34,7 @@ int main(void)
     journal_capture_info info;
     journal_cutoff *cut;
     REQUIRE(journal_capture(r.j, a, 0, 2, &info, &cut) == JOURNAL_OK);
-    REQUIRE(journal_sync(r.j, info.position, &q) == JOURNAL_OK);
+    REQUIRE(journal_sync(r.j, NULL, info.position, &q) == JOURNAL_OK);
     REQUIRE(rig_finish(&r, q).publication == JOURNAL_DURABLE);
     journal_cutoff_release(cut);
     size_t other;

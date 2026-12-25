@@ -428,7 +428,7 @@ static void barrier(void)
         if (got.status == JOURNAL_OK && got.position.file_end > through.file_end) through = got.position;
     }
     journal_request *q = NULL;
-    if (through.file_end && journal_sync(r.j, through, &q) == JOURNAL_OK) keep(q);
+    if (through.file_end && journal_sync(r.j, NULL, through, &q) == JOURNAL_OK) keep(q);
 }
 
 static void mend(void)

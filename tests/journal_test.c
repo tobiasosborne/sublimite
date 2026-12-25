@@ -384,7 +384,7 @@ static void t_failed_checkpoint_records(void)
     REQUIRE(journal_request_result(q).publication == JOURNAL_VISIBLE);
     journal_position end = journal_request_result(q).position;
     journal_request_release(q);
-    REQUIRE(journal_sync(r.j, end, &q) == JOURNAL_OK);
+    REQUIRE(journal_sync(r.j, NULL, end, &q) == JOURNAL_OK);
     next_write = WRITE_SHORT;
     rig_turn(&r); /* the seal */
     REQUIRE(journal_request_result(q).status == JOURNAL_WAIT);
@@ -456,7 +456,7 @@ static void t_fair_service(void)
     /* A barrier is submitted while a checkpoint still has records ready. */
     qa = checkpoint(&r, a, s, (journal_checkpoint_goal){.current_id = 1}, NULL);
     journal_request *k = key(&r, b, keys, 'k'), *y = NULL;
-    REQUIRE(journal_sync(r.j, journal_request_result(k).position, &y) == JOURNAL_OK);
+    REQUIRE(journal_sync(r.j, NULL, journal_request_result(k).position, &y) == JOURNAL_OK);
     journal_request_release(k);
     REQUIRE(rig_finish(&r, y).status == JOURNAL_OK);
     REQUIRE(journal_request_result(qa).status == JOURNAL_WAIT);
@@ -707,7 +707,7 @@ static void t_submission_refused(void)
     REQUIRE(refuse_submits == 0);
     journal_result got = rig_finish(&r, q);
     REQUIRE(got.status == JOURNAL_OK);
-    REQUIRE(journal_sync(r.j, got.position, &q) == JOURNAL_OK && journal_runnable(r.j));
+    REQUIRE(journal_sync(r.j, NULL, got.position, &q) == JOURNAL_OK && journal_runnable(r.j));
     refuse_submits = 1;
     rig_turn(&r);
     REQUIRE(!journal_runnable(r.j) && refuse_submits == 0);
@@ -736,13 +736,13 @@ static void t_sync_watermark(void)
     journal_request *k1 = key(&r, a, 0, 'x'), *y1 = NULL, *y2 = NULL;
     atomic_store(&sync_entered, false);
     atomic_store(&sync_gate, true);
-    REQUIRE(journal_sync(r.j, journal_request_result(k1).position, &y1) == JOURNAL_OK);
+    REQUIRE(journal_sync(r.j, NULL, journal_request_result(k1).position, &y1) == JOURNAL_OK);
     REQUIRE(journal_request_result(y1).status == JOURNAL_WAIT);
     rig_turn(&r);
     while (!atomic_load(&sync_entered)) os_sleep_ns(20000);
     /* Appended on the same descriptor while the barrier runs. */
     journal_request *k2 = key(&r, a, 1, 'y');
-    REQUIRE(journal_sync(r.j, journal_request_result(k2).position, &y2) == JOURNAL_OK);
+    REQUIRE(journal_sync(r.j, NULL, journal_request_result(k2).position, &y2) == JOURNAL_OK);
     REQUIRE(journal_close(r.j) == JOURNAL_WAIT);
     atomic_store(&sync_gate, false);
     while (journal_request_result(y1).status == JOURNAL_WAIT)
@@ -757,7 +757,7 @@ static void t_sync_watermark(void)
     REQUIRE(journal_request_result(k2).publication == JOURNAL_DURABLE);
     /* Already covered: no further barrier. */
     journal_request *y3 = NULL;
-    REQUIRE(journal_sync(r.j, journal_request_result(k2).position, &y3) == JOURNAL_OK);
+    REQUIRE(journal_sync(r.j, NULL, journal_request_result(k2).position, &y3) == JOURNAL_OK);
     REQUIRE(journal_request_result(y3).publication == JOURNAL_DURABLE);
     journal_request *all[] = {k1, k2, y1, y2, y3};
     for (size_t i = 0; i < 5; i++) journal_request_release(all[i]);
@@ -778,7 +778,7 @@ static void t_sealed_once(void)
         rig_open(&r, pool, 0);
         uint64_t a = rig_owner(&r);
         journal_request *k1 = key(&r, a, 0, 'x'), *y = NULL;
-        REQUIRE(journal_sync(r.j, journal_request_result(k1).position, &y) == JOURNAL_OK);
+        REQUIRE(journal_sync(r.j, NULL, journal_request_result(k1).position, &y) == JOURNAL_OK);
         if (torn) next_write = WRITE_SHORT;
         else refuse_submits = 1;
         journal_service(r.j);
@@ -810,7 +810,7 @@ static void t_sync_failure(void)
         piece_tree *t;
         piece_snapshot *s = snapshot_of(big, sizeof big, &t);
         journal_request *k = key(&r, a, 0, 'x'), *y = NULL;
-        REQUIRE(journal_sync(r.j, journal_request_result(k).position, &y) == JOURNAL_OK);
+        REQUIRE(journal_sync(r.j, NULL, journal_request_result(k).position, &y) == JOURNAL_OK);
         journal_request *q = checkpoint(&r, a, s, (journal_checkpoint_goal){.current_id = 1}, NULL);
         atomic_store(other_inode ? &stat_lies : &sync_fails, true);
         journal_result got = rig_finish(&r, y);
@@ -824,7 +824,7 @@ static void t_sync_failure(void)
         REQUIRE(journal_command_begin(r.j, a, (journal_member_claim){0}, JOURNAL_REC_INSERT, 9, &c) ==
                 JOURNAL_IO);
         y = NULL;
-        REQUIRE(journal_sync(r.j, journal_request_result(k).position, &y) == JOURNAL_IO && y == NULL);
+        REQUIRE(journal_sync(r.j, NULL, journal_request_result(k).position, &y) == JOURNAL_IO && y == NULL);
         REQUIRE(journal_reconcile(r.j) == JOURNAL_IO);
         REQUIRE(rig_finish(&r, q).status == JOURNAL_IO);
         journal_request_release(k);
@@ -1073,7 +1073,7 @@ static void t_save_closes(void)
         got = journal_request_result(q);
         REQUIRE(got.status == JOURNAL_OK);
         journal_request_release(q);
-        REQUIRE(journal_sync(r.j, got.position, &y) == JOURNAL_OK);
+        REQUIRE(journal_sync(r.j, NULL, got.position, &y) == JOURNAL_OK);
         REQUIRE(rig_finish(&r, y).publication == JOURNAL_DURABLE);
         journal_cutoff_release(cut);
         REQUIRE(journal_range_allowed(r.j, info.new_key) == !cancel);
