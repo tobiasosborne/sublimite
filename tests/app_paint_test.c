@@ -201,6 +201,36 @@ static void chrome_scroll(void)
     expected_key = (font_key){0};
 }
 
+static void status_fields(void)
+{
+    ap_fixture f;
+    ap_open(&f, COLS, ROWS, 8, "one");
+    static const char exact[] = "Ln 42, Col 7";
+    static const char in_place[] = "Saved in place without crash safety";
+    /* One name cell remains before the modified mark at the boundary.
+     * A two-cell cluster there must be cut as a unit. */
+    size_t cut = COLS - sizeof exact - sizeof in_place - 2;
+    uint8_t title[COLS];
+    memset(title, 'T', cut);
+    memcpy(title + cut, "界", sizeof "界" - 1);
+    assert(tabs_rename(f.tabs, 0, title, cut + sizeof "界" - 1));
+    f.frame.status = (app_paint_status){.caret = 0, .line = 42, .column = 7,
+        .modified = true, .notice = APP_PAINT_SAVED_IN_PLACE};
+    ap_submit(&f);
+    char row[COLS + 1] = {0};
+    for (size_t i = 0; i < COLS; ++i) row[i] = (char)ascii(picture[ROWS - 1][i]);
+    assert(row[cut - 1] == 'T' && row[cut] == ' ' && row[cut + 1] == '*');
+    assert(!(picture[ROWS - 1][cut].attrs & RENDER_ATTR_WIDTH));
+    assert(strstr(row, exact) && strstr(row, in_place));
+
+    f.frame.status.notice = APP_PAINT_DISK_CHANGED;
+    ap_submit(&f);
+    for (size_t i = 0; i < COLS; ++i) row[i] = (char)ascii(picture[ROWS - 1][i]);
+    assert(strstr(row, exact) && strstr(row, "File changed on disk"));
+    assert(last.mode == RENDER_PATCH && last.run_count == 1 && !last.overscan_dirty);
+    ap_close(&f);
+}
+
 static void wrap_and_relabel(void)
 {
     ap_fixture f;
@@ -274,6 +304,11 @@ static void settled_damage(void)
     f.frame.intent.origin.top.subrow_q8 = f.binding.cell_height * RENDER_Q8_ONE / 2;
     ap_submit(&f);
     assert(ascii(picture[1][5]) == ' ');
+    assert(app_paint_begin(f.paint, &f.frame) == LAYOUT_READY);
+    refusal = RENDER_BUSY;
+    assert(ap_step(&f).render == RENDER_BUSY);
+    refusal = RENDER_OK;
+    size_t before = observed;
     font_async_version v = {1, 1};
     uint64_t paint = font_async_paint_serial(f.font, v);
     uint64_t deadline = os_now_ns() + UINT64_C(10000000000);
@@ -286,7 +321,12 @@ static void settled_damage(void)
         if (font_async_paint_serial(f.font, v) != paint) break;
         if (rc == FONT_ASYNC_WAIT) ap_wait(&f, deadline);
     }
-    ap_submit(&f);
+    app_paint_result stale = ap_step(&f);
+    assert(stale.layout == LAYOUT_READY && stale.render == RENDER_STALE && !stale.frame.frame);
+    assert(observed == before && ascii(picture[1][5]) == ' ');
+    app_paint_result repaired = ap_step(&f);
+    assert(repaired.layout == LAYOUT_READY && repaired.render == RENDER_OK && repaired.frame.frame);
+    ap_retire(&f);
     render_counters counts;
     render_stats(f.render, &counts);
     assert(last.mode == RENDER_PATCH && last.run_count == 2 && last.overscan_dirty);
@@ -439,6 +479,7 @@ int main(int argc, char **argv)
 {
     if (argc == 1 || !strcmp(argv[1], "sequence")) sequence();
     if (argc == 1 || !strcmp(argv[1], "chrome-scroll")) chrome_scroll();
+    if (argc == 1 || !strcmp(argv[1], "status-fields")) status_fields();
     if (argc == 1 || !strcmp(argv[1], "wrap-relabel")) wrap_and_relabel();
     if (argc == 1 || !strcmp(argv[1], "pressure")) pressure_and_chrome_keys();
     if (argc == 1 || !strcmp(argv[1], "settlement")) settled_damage();
