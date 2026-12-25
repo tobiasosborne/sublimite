@@ -18,8 +18,8 @@ bool font_index(font_bytes digits, uint32_t *out)
 
 static font_rc explicit_file(font_bytes file, font_match *out)
 {
-    if (!file.data || !file.len || memchr(file.data, 0, file.len)) return FONT_INVALID;
     if (file.len >= sizeof out->path) return FONT_LIMIT;
+    if (!file.data || !file.len || memchr(file.data, 0, file.len)) return FONT_INVALID;
     size_t len = file.len;
     for (size_t i = len; i > 0; --i) {
         if (file.data[i - 1] != '#') continue;
@@ -52,7 +52,7 @@ static bool same_contents(os_file *fd, font_bytes resident, work_ctx *worker)
 
 static font_rc font_load_file(base_arena *bank, const font_family *family,
                               const font_match *match, work_ctx *worker,
-                              font_bytes *out, bool *duplicate)
+                              font_bytes *out, bool *resident)
 {
     if (worker && work_should_stop(worker)) return FONT_CANCELLED;
     char copy[OS_PATH_MAX];
@@ -75,9 +75,9 @@ static font_rc font_load_file(base_arena *bank, const font_family *family,
     if (os_file_stat(&fd, &st) != OS_OK || st.kind != OS_KIND_FILE || !st.size) goto done;
     for (size_t i = 0; i < family->count; ++i) {
         const font_face *face = family->faces + i;
-        if (face->index == match->index && face->bytes.len == st.size &&
-            same_contents(&fd, face->bytes, worker)) {
-            *duplicate = true;
+        if (face->bytes.len == st.size && same_contents(&fd, face->bytes, worker)) {
+            *out = face->bytes;
+            *resident = true;
             rc = FONT_OK;
             goto done;
         }
@@ -208,12 +208,18 @@ static font_rc font_add(base_arena *bank, font_family *family, const font_match 
     size_t entry = base_arena_mark(bank);
     font_bytes bytes = font_embedded_data();
     font_rc rc = FONT_OK;
-    if (match) {
-        bool duplicate = false;
-        rc = font_load_file(bank, family, match, worker, &bytes, &duplicate);
-        if (rc != FONT_OK || duplicate) return rc;
-    }
+    bool resident = false;
     uint32_t index = match ? match->index : 0;
+    if (match) {
+        rc = font_load_file(bank, family, match, worker, &bytes, &resident);
+        if (rc != FONT_OK) return rc;
+        if (resident) {
+            for (size_t i = 0; i < family->count; ++i)
+                if (family->faces[i].bytes.data == bytes.data && family->faces[i].index == index)
+                    return FONT_OK;
+            if (family->count == family->limits.faces) return FONT_CAPACITY;
+        }
+    }
     font_face face;
     if (rc == FONT_OK) rc = font_face_validate(&face, bytes, index, worker);
     if (rc == FONT_OK) rc = font_face_size(&face, px, family->sizing);
@@ -225,7 +231,7 @@ static font_rc font_add(base_arena *bank, font_family *family, const font_match 
     }
     if (rc == FONT_OK) {
         family->faces[family->count++] = face;
-        if (match) family->bytes += bytes.len;
+        if (match && !resident) family->bytes += bytes.len;
     } else {
         base_arena_reset_to_mark(bank, entry);
     }
@@ -242,6 +248,9 @@ font_rc font_prepare(base_arena *bank, const font_request *req, const font_limit
         (req->fallback_chain.len && !req->fallback_chain.data) ||
         (req->sizing != FONT_PIXEL_HEIGHT && req->sizing != FONT_EM_PIXELS))
         return FONT_INVALID;
+    /* The v1 settings record stored each selection string and the joined
+     * fallback chain in a 4096-byte buffer including its terminator. */
+    if (req->fallback_chain.len >= OS_PATH_MAX) return FONT_LIMIT;
     if (worker && work_should_stop(worker)) return FONT_CANCELLED;
     size_t entry = base_arena_mark(bank);
     font_bank *owner = base_arena_alloc(bank, sizeof *owner, _Alignof(font_bank));
@@ -305,25 +314,6 @@ const font_sheet *font_ascii(const font_family *family)
     return family ? &family->sheet : NULL;
 }
 
-static font_rc font_match_scalar(uint32_t cp, font_presentation presentation,
-                                 work_ctx *worker, font_match *match)
-{
-    static const char prefix[] = ":charset=";
-    static const char suffix[] = ":color=false:lang=und-zsye";
-    static const char hex[] = "0123456789abcdef";
-    /* Unicode scalars use at most six hexadecimal digits. */
-    char pattern[sizeof prefix - 1 + 6 + sizeof suffix];
-    size_t n = sizeof prefix - 1;
-    memcpy(pattern, prefix, n);
-    for (unsigned shift = 20; ; shift -= 4) {
-        pattern[n++] = hex[(cp >> shift) & 15u];
-        if (!shift) break;
-    }
-    size_t suffix_size = presentation == FONT_EMOJI ? sizeof suffix : sizeof ":color=false";
-    memcpy(pattern + n, suffix, suffix_size - 1);
-    pattern[n + suffix_size - 1] = 0;
-    return font_match_pattern(pattern, (font_bytes){0}, worker, match);
-}
 
 font_rc font_resolve(base_arena *bank, const font_family *loaded, font_key key,
                      work_ctx *bulk, const font_family **extended)

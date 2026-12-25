@@ -24,6 +24,7 @@ static void font_stb_assert_fail(void);
 struct font_stb_ctx {
     base_arena *arena;
     font_draw_budget *budget;
+    size_t point_capacity;
     jmp_buf fail;
 };
 
@@ -168,37 +169,39 @@ static bool cmap_validate(font_bytes table, uint32_t glyphs, font_bytes *chosen)
     if (table.len < 4 || rd16(p, 0) != 0) return false;
     uint32_t n = rd16(p, 2);
     if (!in_buf(table.len, 4, 8u * n)) return false;
+    uint32_t fmt = 0;
     for (uint32_t i = 0; i < n; ++i) {
         const uint8_t *r = p + 4 + 8u * i;
         uint32_t platform = rd16(r, 0), enc = rd16(r, 2), at = rd32(r, 4);
         if (!in_buf(table.len, at, 2)) return false;
         if (platform != 0 && !(platform == 3 && (enc == 1 || enc == 10))) continue;
         const uint8_t *s = p + at;
-        uint32_t fmt = rd16(s, 0);
-        bool short_len = fmt == 0 || fmt == 4 || fmt == 6;
-        if (!short_len && fmt != 12 && fmt != 13) continue;
+        uint32_t format = rd16(s, 0);
+        bool short_len = format == 0 || format == 4 || format == 6;
+        if (!short_len && format != 12 && format != 13) continue;
         if (!in_buf(table.len, at, short_len ? 4 : 8)) return false;
         uint32_t len = short_len ? rd16(s, 2) : rd32(s, 4);
         if (len < (short_len ? 4u : 8u) || !in_buf(table.len, at, len)) return false;
-        font_bytes map = {s, len};
-        /* Select in donor order, validating only once if adjacent encoding
-         * records alias the same subtable. */
-        if (chosen->data == s) continue;
-        if (fmt == 4 && !cmap_format4(map, glyphs)) return false;
-        if ((fmt == 12 || fmt == 13) && !cmap_groups(map, fmt, glyphs)) return false;
-        if (fmt == 0) {
-            if (len < 6u + 256u) return false; /* single-byte encoding */
-            for (size_t j = 0; j < 256; ++j)
-                if (s[6 + j] >= glyphs) return false;
-        }
-        if (fmt == 6) {
-            if (len < 10 || !in_buf(len, 10, 2u * rd16(s, 8))) return false;
-            for (uint32_t j = 0; j < rd16(s, 8); ++j)
-                if (rd16(s, 10u + 2u * j) >= glyphs) return false;
-        }
-        *chosen = map;
+        *chosen = (font_bytes){s, len};
+        fmt = format;
     }
-    return chosen->data != NULL;
+    /* Only the selected map can be queried. Walking its entries once avoids
+     * charging repeated validation to arbitrarily aliased encoding records. */
+    const uint8_t *s = chosen->data;
+    size_t len = chosen->len;
+    if (!s) return false;
+    if (fmt == 4) return cmap_format4(*chosen, glyphs);
+    if (fmt == 12 || fmt == 13) return cmap_groups(*chosen, fmt, glyphs);
+    if (fmt == 0) {
+        if (len < 6u + 256u) return false; /* Single-byte encoding. */
+        for (size_t j = 0; j < 256; ++j)
+            if (s[6 + j] >= glyphs) return false;
+    } else {
+        if (len < 10 || !in_buf(len, 10, 2u * rd16(s, 8))) return false;
+        for (uint32_t j = 0; j < rd16(s, 8); ++j)
+            if (rd16(s, 10u + 2u * j) >= glyphs) return false;
+    }
+    return true;
 }
 
 uint32_t font_face_glyph(const font_face *f, uint32_t cp)
@@ -389,7 +392,8 @@ font_rc font_face_validate(font_face *out, font_bytes b, uint32_t index, work_ct
             if (!tt_tree(info, g, 0, &visits)) return FONT_LIMIT;
         }
     } else {
-        if (!cff_validate(info, cff.data, cff.len, ng)) return FONT_INVALID;
+        if (!cff_validate(info, cff.data, cff.len, ng, worker))
+            return worker && work_should_stop(worker) ? FONT_CANCELLED : FONT_INVALID;
         for (uint32_t g = 0; g < ng; ++g) {
             if (worker && work_should_stop(worker)) return FONT_CANCELLED;
             font_rc rc = cff_program(info, g);
@@ -588,6 +592,7 @@ static void font_draw(const font_face *f, uint32_t gid, const font_cell *cell,
         if (vertices[i].type == STBTT_vmove) ++contours;
     if (!contours) return;
     int *lengths = font_stb_alloc((size_t)contours * sizeof *lengths, ctx);
+    ctx->point_capacity = (ctx->arena->size - ctx->arena->used) / sizeof(stbtt__point);
     float flatness = 0.35f / f->scale; /* Signed bakes use the donor's 0.35 px. */
     int points = font_flatten_pass(vertices, count, flatness * flatness, NULL, lengths);
     stbtt__point *flat = font_stb_alloc((size_t)points * sizeof *flat, ctx);

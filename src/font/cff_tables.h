@@ -1,6 +1,17 @@
 /* CFF INDEX, DICT and FDSelect validation adapted from the v1 font donor. */
-typedef struct cff_view { const unsigned char *d; uint64_t n; } cff_view;
+typedef struct cff_view {
+    const unsigned char *d;
+    uint64_t n, remaining;
+    work_ctx *worker;
+} cff_view;
 #define CFF_MAX_LEN UINT64_C(0x1fffffff)
+
+static bool cff_pay(cff_view *c, uint64_t bytes)
+{
+    if (bytes > c->remaining || (c->worker && work_should_stop(c->worker))) return false;
+    c->remaining -= bytes;
+    return true;
+}
 
 static uint64_t cff_rdn(const cff_view *c, uint64_t o, uint32_t n)
 {
@@ -10,7 +21,7 @@ static uint64_t cff_rdn(const cff_view *c, uint64_t o, uint32_t n)
 }
 
 /* Validate an INDEX at pos: header, monotone offsets from 1, data inside the table. */
-static int cff_index(const cff_view *c, uint64_t pos, uint64_t *end, uint32_t *count)
+static int cff_index(cff_view *c, uint64_t pos, uint64_t *end, uint32_t *count)
 {
     if (!in_buf(c->n, pos, 2)) return 0;
     uint32_t cnt = rd16(c->d, pos);
@@ -20,7 +31,7 @@ static int cff_index(const cff_view *c, uint64_t pos, uint64_t *end, uint32_t *c
     uint32_t os = c->d[pos + 2];
     if (os < 1u || os > 4u) return 0;
     uint64_t offs = pos + 3, tab = (uint64_t)(cnt + 1u) * os;
-    if (!in_buf(c->n, offs, tab)) return 0;
+    if (!in_buf(c->n, offs, tab) || !cff_pay(c, tab)) return 0;
     uint64_t prev = 1;
     for (uint32_t i = 0; i <= cnt; i++) {
         uint64_t v = cff_rdn(c, offs + (uint64_t)i * os, os);
@@ -44,13 +55,14 @@ static void cff_item(const cff_view *c, uint64_t pos, uint32_t i, uint64_t *a, u
 /* Walk DICT [a,b) strictly (no reserved operand bytes, no truncation). If `key`
  * is present, the first nout operands (integers only, as stb reads them) are
  * stored in out[]; *got is how many operands the first match had. */
-static int cff_dict(const cff_view *c, uint64_t a, uint64_t b, uint32_t key, uint32_t nout,
+static int cff_dict(cff_view *c, uint64_t a, uint64_t b, uint32_t key, uint32_t nout,
                     uint32_t *out, uint32_t *got)
 {
     const unsigned char *d = c->d;
     int found = 0;
     uint64_t p = a;
     *got = 0;
+    if (!cff_pay(c, b - a)) return 0;
     while (p < b) {
         uint32_t vals[2] = { 0, 0 }, k = 0;
         int isi[2] = { 1, 1 };
@@ -108,7 +120,7 @@ static stbtt__buf cff_buffer(const cff_view *c, uint64_t begin, uint64_t end)
     return stbtt__new_buf(c->d + begin, (size_t)(end - begin));
 }
 
-static int cff_private(const cff_view *c, uint64_t a, uint64_t b, stbtt__buf *subrs)
+static int cff_private(cff_view *c, uint64_t a, uint64_t b, stbtt__buf *subrs)
 {
     uint32_t loc[2] = { 0, 0 }, got = 0, so = 0;
     if (!cff_dict(c, a, b, 18, 2, loc, &got)) return 0;
@@ -123,33 +135,36 @@ static int cff_private(const cff_view *c, uint64_t a, uint64_t b, stbtt__buf *su
     return 1;
 }
 
-static int cff_fdselect(const cff_view *c, uint64_t at, uint32_t nfd, uint32_t ng)
+static int cff_fdselect(cff_view *c, uint64_t at, uint32_t nfd, uint32_t ng)
 {
     if (at >= c->n || nfd == 0) return 0;
     uint32_t fmt = c->d[at];
     if (fmt == 0) {
-        if (!in_buf(c->n, at + 1, ng)) return 0;
+        if (!in_buf(c->n, at + 1, ng) || !cff_pay(c, ng)) return 0;
         for (uint32_t i = 0; i < ng; i++) if (c->d[at + 1 + i] >= nfd) return 0;
         return 1;
     }
     if (fmt != 3 || !in_buf(c->n, at + 1, 2)) return 0;
     uint32_t nr = rd16(c->d, at + 1);
-    if (nr == 0 || !in_buf(c->n, at + 3, UINT64_C(3) * nr + 2)) return 0;
+    uint64_t bytes = 3u * (uint64_t)nr + 2;
+    if (nr == 0 || !in_buf(c->n, at + 3, bytes) || !cff_pay(c, bytes)) return 0;
     uint32_t start = rd16(c->d, at + 3);
     if (start != 0) return 0;
     for (uint32_t r = 0; r < nr; r++) {
         uint64_t q = at + 3 + UINT64_C(3) * r;
         uint32_t fd = c->d[q + 2], end = rd16(c->d, q + 3);
-        if (fd >= nfd || end < start) return 0;
+        if (fd >= nfd || end <= start) return 0;
         start = end;
     }
-    return start >= ng;
+    return start == ng;
 }
 
-static int cff_validate(stbtt_fontinfo *info, const unsigned char *cff, uint64_t n, uint32_t ng)
+static int cff_validate(stbtt_fontinfo *info, const unsigned char *cff, uint64_t n, uint32_t ng, work_ctx *worker)
 {
     if (n < 4 || n > CFF_MAX_LEN || cff[0] != 1) return 0;
-    cff_view c = { cff, n };
+    /* The top DICT can be walked five times; ordinary non-overlapping
+     * INDEX, FD, Private and FDSelect ranges fit the remaining allowance. */
+    cff_view c = { .d = cff, .n = n, .remaining = 8 * n, .worker = worker };
     uint64_t p = cff[2], e;
     uint32_t cnt, got;
     if (p < 4 || p > n) return 0;

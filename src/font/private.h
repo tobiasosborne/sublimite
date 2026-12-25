@@ -4,7 +4,7 @@
 #include "font/font.h"
 #include "font/gsub.h"
 #include "os/os.h"
-#include "../../vendor/stb_truetype.h"
+#include "font/stb_truetype.h"
 
 enum { FONT_ASCII_FIRST = 0x20, FONT_ASCII_COUNT = 0x7e - 0x20 + 1 };
 
@@ -50,7 +50,7 @@ typedef struct font_match {
 } font_match;
 
 font_rc font_match_family(font_bytes name, work_ctx *, font_match *);
-font_rc font_match_pattern(const char *pattern, font_bytes exact, work_ctx *, font_match *);
+font_rc font_match_scalar(uint32_t cp, font_presentation, work_ctx *, font_match *);
 bool font_index(font_bytes decimal, uint32_t *);
 
 typedef struct font_art {

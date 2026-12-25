@@ -6,7 +6,8 @@ static void font_work(void)
 
 static void font_add_point(stbtt__point *points, int n, float x, float y)
 {
-    if ((size_t)n >= font_stb_current->budget->edges) font_stb_fail(FONT_LIMIT);
+    if ((size_t)n >= font_stb_current->budget->edges || n >= INT_MAX - 1) font_stb_fail(FONT_LIMIT);
+    if ((size_t)n >= font_stb_current->point_capacity) font_stb_fail(FONT_CAPACITY);
     if (points) points[n] = (stbtt__point){x, y};
 }
 

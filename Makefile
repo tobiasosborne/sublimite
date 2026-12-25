@@ -444,8 +444,8 @@ DEP_DIRS := $(wildcard $(addprefix $(B)/,$(CFGS)))
 -include $(if $(DEP_DIRS),$(shell find $(DEP_DIRS) -name '*.d'))
 
 # W2 font: check every byte of the signed bakes independently of runtime raster.
-$(B)/atlasbake: tools/atlasbake.c $(B)/rel/src/font/embedded.o
-	$(CC_RELEASE) $(WARN) $(REL_F) $(INC) -isystem vendor -Wno-unused-function $^ $(LDLIBS) -o $@
+$(B)/atlasbake: tools/atlasbake.c $(B)/rel/src/font/embedded.o src/font/identity.h vendor/stb_truetype.h
+	$(CC_RELEASE) $(WARN) $(REL_F) $(INC) -isystem vendor -Wno-unused-function $(filter %.c %.o,$^) $(LDLIBS) -o $@
 .PHONY: check-font-bakes
 check-font-bakes: $(B)/atlasbake
 	$(B)/atlasbake
@@ -453,3 +453,6 @@ check-lints: check-font-bakes
 
 # Font discovery tests disable the helper at the process boundary.
 LDFLAGS_font_system_test := -Wl,--wrap=posix_spawn
+
+$(B)/rel/bench/font_bench: $(B)/rel/bench/font_bench.o $(call libs_of,rel,L3 L1 L0)
+	$(CC_RELEASE) $(REL_F) -pthread $^ $(LDLIBS) -o $@

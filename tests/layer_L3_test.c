@@ -1,5 +1,6 @@
 /* check-layers L3: exercise the shipped factory through the UI front door. */
 #include "render_fixture.h"
+#include "font/font.h"
 
 static bool public_null_progress(void)
 {
@@ -28,5 +29,7 @@ static bool public_null_progress(void)
 
 int main(void)
 {
+    const font_sheet *cold = font_bootstrap(15);
+    if (!cold || !cold->marker_r8[0].len || !font_embedded_data().len) return 1;
     return public_null_progress() ? 0 : 1;
 }

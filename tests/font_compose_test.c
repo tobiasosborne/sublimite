@@ -48,6 +48,12 @@ static void test_caps(base_arena *scratch, font_family *family)
     assert(font_compose(scratch, family, key, pixels, width, width * h - 1) == FONT_CAPACITY);
     assert(font_compose(scratch, family, (font_key){{NULL, FONT_KEY_MAX_BYTES + 1}, 1, FONT_TEXT},
                         pixels, width, extent) == FONT_LIMIT);
+    uint8_t exact[FONT_KEY_MAX_BYTES];
+    size_t n = utf8_encode(0x1e900, exact); /* Adlam starter and supplementary non-starters. */
+    while (n < sizeof exact) n += utf8_encode(0x1e944, exact + n);
+    assert(n == sizeof exact);
+    assert(font_compose(scratch, family, (font_key){{exact, n}, 1, FONT_TEXT},
+                        pixels, width, extent) == FONT_NEED_FACE);
     assert(base_arena_mark(scratch) == before);
 
     /* A base and a known combining mark require two drawable outlines. */
@@ -75,6 +81,11 @@ static void test_presentation(base_arena *scratch, font_family *family)
     const font_cell c = font_ascii(family)->cell;
     size_t stride = 2 * c.width, len = stride * c.height;
     uint8_t text[2 * 16 * 30], emoji[sizeof text], expected[sizeof text];
+    font_key copyright = {BYTES("©"), 1, FONT_TEXT};
+    assert(font_compose(scratch, family, copyright, text, c.width, len) == FONT_OK);
+    copyright.cluster = (font_bytes)BYTES("©︎");
+    assert(font_compose(scratch, family, copyright, emoji, c.width, len) == FONT_OK);
+    assert(!memcmp(text, emoji, (size_t)c.width * c.height));
     /* Use the registered pinned Unicode property source. One byte per scalar
      * distinguishes the two properties without hand-picked exclusions. */
     uint8_t *props = calloc(0x110000u, 1);

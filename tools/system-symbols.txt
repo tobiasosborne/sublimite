@@ -149,9 +149,9 @@ __libc_realloc base # glibc allocation beneath the Law-2 interposer
 __cpu_indicator_init base # compiler runtime CPU capability initialization (process-global)
 __cpu_model base # compiler runtime CPU feature bits (process-global)
 # font: bounded outline unwinding and the isolated WORK_BULK fontconfig child.
-__errno_location font # distinguish transient reads from a failed helper
+__errno_location font # distinguish an interrupted waitpid from a failed reap
 __longjmp_chk font # fortified unwind to the current thread's outline boundary
-__read_chk font # fortified nonblocking child stdout read
+__memmove_chk font # fortified GSUB lookup and glyph-array shifts
 _setjmp font # establish the outline boundary
 close font # close both ends of the child pipe on every outcome
 environ font # inherit the user's fontconfig environment for fc-match
