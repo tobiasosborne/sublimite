@@ -677,6 +677,647 @@ static void t_threads(void)
     free(b);
 }
 
+/* ---- checkpoint abort under refusal, with a concurrent reader (v2-0fv.38) ---
+ *
+ * PLAN 4.1: an abort keeps every byte a live snapshot can reach. Each case
+ * names one call and the base requests it makes, in order and in pages (P).
+ * For every request k a reader thread walks a held snapshot while the UI
+ * opens a checkpoint, mutates, has base grant exactly the requests before k
+ * and refuse k, aborts, and compares; then does it again with the refusal
+ * followed by the same call granted exactly its list. The refused request
+ * and the abort each wait for one whole walk of the reader, so a walk always
+ * overlaps them. The reader's progress counter is relaxed: waiting on it
+ * orders nothing, so TSan still sees every unordered write. */
+
+typedef enum ab_kind { AB_BEGIN, AB_TAKE, AB_REPLACE, AB_SPANS, AB_CAPTURE, AB_RESOLVE } ab_kind;
+
+/* What the call returns when its request is refused. A resolve that already
+ * attached a copy keeps it and returns OK (piece.h Lines). */
+typedef enum ab_refusal { AB_NOMEM, AB_PARTIAL } ab_refusal;
+
+#define AB_REQUESTS 6u
+typedef struct ab_case {
+    const char *name;
+    ab_kind kind;
+    uint64_t off, del;  /* AB_CAPTURE: the text [off, off + del) */
+    size_t n;           /* AB_REPLACE: bytes; AB_SPANS: one-byte spans */
+    size_t free_slots;  /* slots the call finds without base */
+    ab_refusal refusal;
+    unsigned pages[AB_REQUESTS]; /* its base requests; 0 ends the list */
+} ab_case;
+
+typedef struct ab_fixture {
+    const char *name;
+    size_t original, add; /* bytes; the ADD mark every checkpoint restores is add + AB_LATER */
+    bool mapped;
+    const ab_case *cases;
+    size_t count;
+} ab_fixture;
+
+/* The truth of one held snapshot, from the model, fixed before a reader starts. */
+typedef struct ab_truth {
+    ph_lines_truth text;
+    const uint8_t *add;
+    uint64_t add_n;
+    ph_spans spans;
+    bool exact; /* private storage: every line answer is exact */
+} ab_truth;
+
+enum { AB_BAD_BYTES = 1, AB_BAD_SPANS = 2, AB_BAD_LINES = 4, AB_BAD_ADD = 8 };
+
+typedef struct ab_reader {
+    piece_snapshot *s; /* owned by the thread, which releases it */
+    const ab_truth *want;
+    os_thread thread;
+    atomic_uint walks, bad;
+    atomic_bool stop;
+    uint8_t slice[PIECE_CHUNK];
+} ab_reader;
+
+static unsigned ab_walk(const ab_reader *r, const piece_view *v, uint8_t *slice, uint64_t *seed)
+{
+    const ab_truth *w = r->want;
+    const uint64_t n = w->text.n;
+    unsigned bad = piece_length(v) == n ? 0u : AB_BAD_BYTES;
+    piece_iter it;
+    piece_iter_init(&it, v, 0);
+    const uint8_t *p;
+    uint64_t at = 0;
+    for (size_t k; (k = piece_iter_next(&it, &p)) != 0; at += k)
+        if (at + k > n || memcmp(p, w->text.bytes + at, k) != 0) return bad | AB_BAD_BYTES;
+    if (at != n) bad |= AB_BAD_BYTES;
+
+    piece_span sp;
+    size_t i = 0;
+    piece_iter_init(&it, v, 0);
+    for (; piece_iter_next_span(&it, n, &sp, NULL); i++)
+        if (i >= w->spans.n || !ph_span_eq(sp, w->spans.s[i])) return bad | AB_BAD_SPANS;
+    if (i != w->spans.n) bad |= AB_BAD_SPANS;
+
+    for (unsigned j = 0; j < 8u; j++) {
+        uint64_t off = j ? ph_rand(seed) % (n + 1u) : n, count = 0, start = 0, before = 0;
+        uint64_t rank = ph_truth_rank(&w->text, off);
+        bool exact = piece_lines_before(v, off, &count);
+        if (exact ? count != rank : w->exact || count > rank) bad |= AB_BAD_LINES;
+        uint64_t line = ph_rand(seed) % (w->text.total + 1u);
+        exact = piece_lines_start(v, line, &start, &before);
+        if (exact ? start != ph_truth_start(&w->text, line) || before != line : w->exact) bad |= AB_BAD_LINES;
+    }
+
+    /* The whole readable ADD prefix, bytes absent from the text included. */
+    piece_span add = SPAN(ADD(0), w->add_n);
+    for (uint64_t skip = 0; skip < add.len;) {
+        size_t k = 0;
+        if (piece_snapshot_read_span(r->s, add, skip, slice, PIECE_CHUNK, &k, NULL, NULL) != PIECE_READ_OK ||
+            k == 0 || memcmp(slice, w->add + skip, k) != 0) return bad | AB_BAD_ADD;
+        skip += k;
+    }
+    return bad;
+}
+
+static void ab_reader_run(void *arg)
+{
+    ab_reader *r = arg;
+    uint64_t seed = 0x51u;
+    while (!atomic_load_explicit(&r->stop, memory_order_relaxed)) {
+        unsigned bad = ab_walk(r, piece_snapshot_view(r->s), r->slice, &seed);
+        if (bad) atomic_fetch_or_explicit(&r->bad, bad, memory_order_relaxed);
+        atomic_fetch_add_explicit(&r->walks, 1, memory_order_relaxed);
+    }
+    piece_snapshot_release(r->s);
+}
+
+/* Returns after a walk that began after the call and ended before the return. */
+static void ab_overlap(const ab_reader *r)
+{
+    unsigned from = atomic_load_explicit(&r->walks, memory_order_relaxed);
+    while (atomic_load_explicit(&r->walks, memory_order_relaxed) - from < 2u) (void)sched_yield();
+}
+
+static ab_reader ab_rd;
+static unsigned ab_refusals; /* refused requests that met a walking reader */
+static void ab_in_refusal(void)
+{
+    ab_overlap(&ab_rd);
+    ab_refusals++;
+}
+
+/* Bytes base has lent the tree under test: the model reserves through the
+ * same seam, so only what a call on the tree moves is counted. */
+static size_t ab_bytes;
+#define AB_IUT(call) do { size_t was_ = atomic_load(&ph_live_bytes); call; \
+    ab_bytes += atomic_load(&ph_live_bytes) - was_; } while (0)
+
+#define AB_LATER 8u  /* bytes committed after the older snapshot */
+#define AB_INSIDE 40u /* bytes written past the mark inside a checkpoint */
+#define AB_BATCH 440u
+
+typedef struct ab_run {
+    ph_state st;
+    const ab_fixture *fx;
+    size_t fixed; /* bytes of the reserve, core, tree and ORIGINAL objects */
+    uint8_t *bytes; /* 2 chunks */
+    piece_span spans[AB_BATCH], captured;
+    unsigned serial;
+} ab_run;
+
+/* Everything a refused call must leave as it was, retained memory included. */
+typedef struct ab_state {
+    uint64_t length, add, revision, owners;
+    size_t slots, chunks, dirs, extents, free_extents, bytes;
+} ab_state;
+
+static ab_state ab_measure(const ab_run *run)
+{
+    piece_test_stats s = piece_test_measure(run->st.t);
+    return (ab_state){ piece_length(piece_tree_view(run->st.t)), piece_add_length(run->st.t), s.revision,
+                       s.core_owners, s.live_slots, s.add_chunks, s.add_dirs, s.extents, s.free_extents, ab_bytes };
+}
+
+static void ab_check_state(ab_state got, ab_state want, const char *tag, const char *when)
+{
+    CHECK(got.length == want.length && got.add == want.add && got.revision == want.revision &&
+          got.owners == want.owners, "%s: %s: length %llu, ADD %llu, revision %llu, owners %llu; want %llu, %llu, %llu, %llu",
+          tag, when, PH_U(got.length), PH_U(got.add), PH_U(got.revision), PH_U(got.owners), PH_U(want.length),
+          PH_U(want.add), PH_U(want.revision), PH_U(want.owners));
+    CHECK(got.slots == want.slots && got.chunks == want.chunks && got.dirs == want.dirs &&
+          got.extents == want.extents && got.free_extents == want.free_extents && got.bytes == want.bytes,
+          "%s: %s: retained %zu slots, %zu chunks, %zu dirs, %zu + %zu extents, %zu bytes; want %zu, %zu, %zu, %zu + %zu, %zu",
+          tag, when, got.slots, got.chunks, got.dirs, got.extents, got.free_extents, got.bytes, want.slots,
+          want.chunks, want.dirs, want.extents, want.free_extents, want.bytes);
+}
+
+/* The tree against the model: text, description, lines, and retained memory.
+ * With nothing queued and every live version sharing one ADD directory, the
+ * model's ADD length fixes the chunks and the 64-way directory over them,
+ * and every byte base lent is one of the objects the tree counts. */
+static void ab_check_tree(ab_run *run, bool settled, const char *tag)
+{
+    ph_state *st = &run->st;
+    ph_check_tree(st, 1, tag);
+    ph_check_lines(piece_tree_view(st->t), pm_tree_view(st->m), ph_rand(&st->seed), 4, !run->fx->mapped, tag);
+    piece_test_stats s = piece_test_measure(st->t);
+    size_t pages = s.extents + s.free_extents + s.inbox_extents + s.add_chunks * s.chunk_pages + s.add_dirs * s.dir_pages;
+    CHECK(ab_bytes == run->fixed + pages * s.page, "%s: base lent %zu bytes, the tree counts %zu", tag, ab_bytes,
+          run->fixed + pages * s.page);
+    if (!settled) return;
+    size_t chunks = (size_t)((pm_add_length(st->m) + PIECE_CHUNK - 1u) / PIECE_CHUNK), dirs = 0;
+    for (size_t level = chunks; level > 1u; dirs += level) level = (level + 63u) / 64u;
+    CHECK(s.add_chunks == chunks && s.add_dirs == dirs, "%s: %zu chunks and %zu directory nodes, model %zu and %zu",
+          tag, s.add_chunks, s.add_dirs, chunks, dirs);
+}
+
+/* The case's call on the tree. */
+static piece_err ab_call_tree(ab_run *run, const ab_case *c, piece_snapshot **in)
+{
+    piece_tree *t = run->st.t;
+    piece_err e = PIECE_OK;
+    bool more;
+    switch (c->kind) {
+    case AB_BEGIN: AB_IUT(e = piece_checkpoint_begin(t)); break;
+    case AB_TAKE: AB_IUT(e = piece_snapshot_take(t, in)); break;
+    case AB_REPLACE: AB_IUT(e = piece_replace(t, c->off, c->del, run->bytes, c->n)); break;
+    case AB_SPANS: AB_IUT(e = piece_replace_spans(t, c->off, c->del, run->spans, NULL, c->n)); break;
+    case AB_CAPTURE: AB_IUT(e = piece_capture(t, c->off, c->del, &run->captured)); break;
+    case AB_RESOLVE: AB_IUT(e = piece_lines_resolve(t, SIZE_MAX, &more)); break;
+    }
+    return e;
+}
+
+/* The same call on the model, after the tree's succeeded. */
+static void ab_call_model(ab_run *run, const ab_case *c, pm_snap **min)
+{
+    pm_tree *m = run->st.m;
+    piece_err e = PIECE_OK;
+    piece_span want = {0, 0};
+    switch (c->kind) {
+    case AB_BEGIN: e = pm_checkpoint_begin(m); break;
+    case AB_TAKE: e = pm_snapshot_take(m, min); break;
+    case AB_REPLACE: e = pm_replace(m, c->off, c->del, run->bytes, c->n); break;
+    case AB_SPANS: e = pm_replace_spans(m, c->off, c->del, run->spans, NULL, c->n); break;
+    case AB_CAPTURE:
+        e = pm_capture(m, c->off, c->del, &want);
+        CHECK(ph_span_eq(run->captured, want), "%s: captured {%llx, %llu}", c->name, PH_U(run->captured.src),
+              PH_U(run->captured.len));
+        break;
+    case AB_RESOLVE: break; /* no text, no storage */
+    }
+    CHECK(e == PIECE_OK, "%s: model", c->name);
+}
+
+static piece_err ab_call(ab_run *run, const ab_case *c, piece_snapshot **in, pm_snap **min)
+{
+    piece_err e = ab_call_tree(run, c, in);
+    if (e == PIECE_OK) ab_call_model(run, c, min);
+    return e;
+}
+
+static size_t ab_case_requests(const ab_case *c)
+{
+    size_t n = 0;
+    while (n < AB_REQUESTS && c->pages[n]) n++;
+    return n;
+}
+
+/* The call with base granting exactly its first `grant` requests: with fewer
+ * than all, base has one page less than request `grant` needs besides. */
+static piece_err ab_call_granted(ab_run *run, const ab_case *c, size_t grant, piece_snapshot **in, pm_snap **min,
+                                 const char *tag)
+{
+    size_t total = ab_case_requests(c), pages = 0, page = os_page_size();
+    for (size_t i = 0; i < grant; i++) pages += c->pages[i];
+    bool refuse = grant < total;
+    if (refuse) pages += c->pages[grant] - 1u;
+    unsigned met = ab_refusals;
+    size_t calls = ph_calls();
+    ph_cap_at_live_plus(pages * page);
+    ph_on_refusal = refuse ? ab_in_refusal : NULL;
+    piece_err e = ab_call_tree(run, c, in);
+    calls = ph_calls() - calls;
+    ph_on_refusal = NULL;
+    ph_uncap();
+    if (e == PIECE_OK) ab_call_model(run, c, min);
+    CHECK(calls == (refuse ? grant + 1u : total) && ab_refusals - met == (refuse ? 1u : 0u),
+          "%s: %zu base requests and %u refusals, want %zu and %s", tag, calls, ab_refusals - met,
+          refuse ? grant + 1u : total, refuse ? "the last refused" : "none");
+    if (c->kind == AB_TAKE) CHECK((e == PIECE_OK) == (*in != NULL), "%s: take returned %d with *out %p", tag, (int)e, (void *)*in);
+    return e;
+}
+
+static size_t ab_hold(ab_run *run, size_t left)
+{
+    ph_state *st = &run->st;
+    AB_IUT((void)piece_reclaim(st->t, SIZE_MAX));
+    size_t free_slots = piece_test_measure(st->t).available_slots;
+    if (free_slots < left) {
+        AB_IUT(CHECK(piece_test_fund_slots(st->t, left), "fund %zu slots", left));
+        free_slots = piece_test_measure(st->t).available_slots;
+    }
+    for (size_t i = left; i < free_slots; i++) piece_test_hold_slot(st->t);
+    return free_slots - left;
+}
+
+static void ab_unhold(ab_run *run, size_t held)
+{
+    AB_IUT(while (held--) piece_test_release_slot(run->st.t));
+}
+
+/* AB_INSIDE bytes past the mark, different every time, so bytes left by an
+ * earlier checkpoint at the same coordinates cannot pass for these. */
+static void ab_write_inside(ab_run *run, const char *tag)
+{
+    uint8_t b[AB_INSIDE];
+    run->serial++;
+    for (size_t i = 0; i < sizeof b; i++) b[i] = i % (2u + run->serial % 7u) ? (uint8_t)('A' + run->serial % 26u) : '\n';
+    piece_err e;
+    AB_IUT(e = piece_replace(run->st.t, 3, 0, b, sizeof b));
+    CHECK(e == PIECE_OK && pm_replace(run->st.m, 3, 0, b, sizeof b) == PIECE_OK, "%s: the edit inside", tag);
+}
+
+typedef enum ab_after { AB_ABORT_REFUSED, AB_ABORT_GRANTED } ab_after;
+
+/* One checkpoint: begin, mutate, refuse request k of the call, for
+ * AB_ABORT_GRANTED make the call again with its whole list granted, abort.
+ * `edited`: text and ADD tail were changed first and a provisional snapshot
+ * pins the result; otherwise the call is the checkpoint's first. */
+static void ab_checkpoint(ab_run *run, const ab_case *c, size_t k, bool edited, ab_after after, ab_state base,
+                          const char *tag)
+{
+    ph_state *st = &run->st;
+    piece_snapshot *in = NULL;
+    pm_snap *min = NULL;
+    piece_err e;
+    size_t held = 0;
+    static const ab_case begin = { .name = "begin", .kind = AB_BEGIN };
+    if (c->kind == AB_BEGIN) {
+        held = ab_hold(run, c->free_slots);
+        ab_state was = ab_measure(run);
+        e = ab_call_granted(run, c, k, &in, &min, tag);
+        CHECK(e == PIECE_ERR_NOMEM, "%s: refused begin returned %d", tag, (int)e);
+        ab_check_state(ab_measure(run), was, tag, "after the refusal");
+        ab_check_tree(run, false, tag);
+        /* No checkpoint is open: the next begin is the granted one. */
+        e = ab_call_granted(run, c, ab_case_requests(c), &in, &min, tag);
+        CHECK(e == PIECE_OK, "%s: granted begin returned %d", tag, (int)e);
+        if (e != PIECE_OK) { ab_unhold(run, held); return; }
+        ab_unhold(run, held);
+        held = 0;
+        ab_write_inside(run, tag);
+    } else {
+        e = ab_call(run, &begin, &in, &min);
+        CHECK(e == PIECE_OK, "%s: begin returned %d", tag, (int)e);
+        if (e != PIECE_OK) return;
+        if (edited) ab_write_inside(run, tag);
+        if (edited && c->kind != AB_TAKE) {
+            AB_IUT(e = piece_snapshot_take(st->t, &in));
+            CHECK(e == PIECE_OK && pm_snapshot_take(st->m, &min) == PIECE_OK, "%s: provisional take", tag);
+        }
+        held = ab_hold(run, c->free_slots);
+        ab_state was = ab_measure(run);
+        e = ab_call_granted(run, c, k, &in, &min, tag);
+        switch (c->refusal) {
+        case AB_NOMEM:
+            CHECK(e == PIECE_ERR_NOMEM, "%s: the refused call returned %d", tag, (int)e);
+            ab_check_state(ab_measure(run), was, tag, "after the refusal");
+            if (in) { /* the refused call kept the cache: a hit, no slot, no base */
+                piece_snapshot *hit;
+                AB_IUT(e = piece_snapshot_take(st->t, &hit));
+                CHECK(e == PIECE_OK && hit == in, "%s: the refused call ended the cache", tag);
+                if (hit) piece_snapshot_release(hit);
+            }
+            break;
+        case AB_PARTIAL:
+            CHECK(e == PIECE_OK, "%s: the partial call returned %d", tag, (int)e);
+            break;
+        }
+        ab_check_tree(run, false, tag);
+        if (in) ph_check_view(piece_snapshot_view(in), pm_snapshot_view(min), 7, 1, false, tag);
+        if (after == AB_ABORT_GRANTED) {
+            e = ab_call_granted(run, c, ab_case_requests(c), &in, &min, tag);
+            CHECK(e == PIECE_OK, "%s: the same call, granted, returned %d", tag, (int)e);
+            ab_check_tree(run, false, tag);
+        }
+        if (in) {
+            AB_IUT(piece_snapshot_release(in));
+            pm_snapshot_release(min);
+        }
+    }
+    /* Abort with no slot free and base refusing everything. */
+    size_t calls = ph_calls();
+    ph_refuse(true);
+    AB_IUT(piece_checkpoint_abort(st->t));
+    ph_refuse(false);
+    CHECK(ph_calls() == calls, "%s: abort asked base", tag);
+    pm_checkpoint_abort(st->m);
+    ab_overlap(&ab_rd);
+    ab_check_tree(run, false, tag);
+    ab_unhold(run, held);
+    AB_IUT((void)piece_reclaim(st->t, SIZE_MAX));
+    ab_overlap(&ab_rd); /* what the checkpoint held is gone; the reader's storage is not */
+    AB_IUT(e = piece_replenish(st->t));
+    CHECK(e == PIECE_OK, "%s: replenish", tag);
+    ab_check_tree(run, true, tag);
+    base.revision = piece_test_measure(st->t).revision; /* an abort ends the live revision */
+    ab_check_state(ab_measure(run), base, tag, "after the abort");
+}
+
+static void ab_truth_init(ab_truth *w, const pm_snap *ms, bool exact)
+{
+    const pm_view *v = pm_snapshot_view(ms);
+    *w = (ab_truth){ .add = ms->add, .add_n = ms->add_len, .exact = exact };
+    ph_truth_init(&w->text, v);
+    ph_describe_model(v, 0, pm_length(v), &w->spans);
+}
+
+static void ab_truth_free(ab_truth *w)
+{
+    ph_truth_free(&w->text);
+    ph_spans_free(&w->spans);
+}
+
+static bool ab_reader_start(piece_snapshot *s, const ab_truth *want)
+{
+    ab_rd.s = piece_snapshot_retain(s);
+    ab_rd.want = want;
+    atomic_store(&ab_rd.walks, 0);
+    atomic_store(&ab_rd.bad, 0);
+    atomic_store(&ab_rd.stop, false);
+    bool ok = os_thread_start(&ab_rd.thread, ab_reader_run, &ab_rd) == OS_OK;
+    CHECK(ok, "reader thread");
+    if (!ok) piece_snapshot_release(ab_rd.s);
+    return ok;
+}
+
+static void ab_reader_join(const char *tag)
+{
+    atomic_store_explicit(&ab_rd.stop, true, memory_order_relaxed);
+    CHECK(os_thread_join(&ab_rd.thread) == OS_OK, "%s: join", tag);
+    CHECK(atomic_load(&ab_rd.bad) == 0, "%s: the reader saw other bytes, spans, lines or ADD (mask %u)", tag,
+          atomic_load(&ab_rd.bad));
+}
+
+static bool ab_open(ab_run *run, const ab_fixture *fx, ph_mapping *map)
+{
+    ph_state *st = &run->st;
+    memset(st, 0, sizeof *st);
+    st->seed = 0x9e3779b97f4a7c15u;
+    run->fx = fx;
+    ab_bytes = 0;
+    uint8_t *text = malloc(fx->original);
+    ASSERT(text != NULL);
+    ph_fill(text, fx->original, 38);
+    piece_err e;
+    AB_IUT(e = piece_reserve_create(&st->r));
+    if (e == PIECE_OK && fx->mapped) {
+        if (ph_map_open(map, text, fx->original)) st->map = map;
+        ASSERT(st->map != NULL && pm_reserve_create(&st->mr) == PIECE_OK);
+        AB_IUT(e = piece_open_mapped(st->r, &map->b, &st->t));
+        ASSERT(pm_open_mapped(st->mr, &map->b, &st->m) == PIECE_OK);
+        st->mapped_sides = 2;
+    } else if (e == PIECE_OK) {
+        ASSERT(pm_reserve_create(&st->mr) == PIECE_OK);
+        AB_IUT(e = piece_open_copy(st->r, text, fx->original, &st->t));
+        ASSERT(pm_open_copy(st->mr, text, fx->original, &st->m) == PIECE_OK);
+    }
+    free(text);
+    CHECK(e == PIECE_OK, "%s: open", fx->name);
+    if (e != PIECE_OK) return false;
+    piece_test_stats s = piece_test_measure(st->t);
+    run->fixed = ab_bytes - (s.extents + s.free_extents) * s.page;
+    return true;
+}
+
+static bool ab_edit(ab_run *run, uint64_t off, uint64_t del, const uint8_t *b, size_t n)
+{
+    piece_err e;
+    AB_IUT(e = piece_replace(run->st.t, off, del, b, n));
+    return e == PIECE_OK && pm_replace(run->st.m, off, del, b, n) == PIECE_OK;
+}
+
+/* Fills ADD to fx->add bytes, keeps the text near one chunk (the rest stays
+ * readable through a snapshot's ADD prefix), and scatters 40 of the bytes so
+ * the tree has a branch level (P, over 24 entries). */
+static bool ab_fill(ab_run *run)
+{
+    enum { SCATTER = 40 };
+    size_t bulk = run->fx->add - SCATTER;
+    uint8_t *b = malloc(bulk);
+    ASSERT(b != NULL);
+    ph_fill(b, bulk, 83);
+    bool ok = ab_edit(run, 100, 0, b, bulk);
+    free(b);
+    if (bulk > 2000u) ok = ok && ab_edit(run, 1100, bulk - 2000u, NULL, 0);
+    for (size_t i = 0; i < SCATTER; i++) ok = ok && ab_edit(run, 200u + 61u * i, 0, str(i % 3 ? "s" : "\n"), 1);
+    CHECK(ok && piece_add_length(run->st.t) == run->fx->add && piece_test_measure(run->st.t).height == 1,
+          "%s: fixture", run->fx->name);
+    return ok;
+}
+
+/* The call committed, with the older snapshot's reader still walking. The
+ * chunk that held the mark is read back through its newline total, which
+ * every abort had to restore. */
+static void ab_commit(ab_run *run, const ab_case *c)
+{
+    ph_state *st = &run->st;
+    static const ab_case begin = { .name = "begin", .kind = AB_BEGIN };
+    piece_snapshot *in = NULL;
+    pm_snap *min = NULL;
+    uint64_t chunk = piece_add_length(st->t) / PIECE_CHUNK * PIECE_CHUNK;
+    if (ab_call(run, &begin, &in, &min) != PIECE_OK) { CHECK(0, "%s: begin to commit", c->name); return; }
+    ab_write_inside(run, c->name);
+    CHECK(ab_call(run, c, &in, &min) == PIECE_OK, "%s: committed call", c->name);
+    size_t calls = ph_calls();
+    ph_refuse(true);
+    AB_IUT(piece_checkpoint_commit(st->t));
+    ph_refuse(false);
+    CHECK(ph_calls() == calls, "%s: commit asked base", c->name);
+    pm_checkpoint_commit(st->m);
+    ab_overlap(&ab_rd);
+    if (piece_add_length(st->t) >= chunk + PIECE_CHUNK) {
+        piece_span whole = SPAN(ADD(chunk), PIECE_CHUNK);
+        piece_err e;
+        AB_IUT(e = piece_replace_spans(st->t, 0, 0, &whole, NULL, 1));
+        CHECK(e == PIECE_OK && pm_replace_spans(st->m, 0, 0, &whole, NULL, 1) == PIECE_OK, "%s: the mark's chunk", c->name);
+    }
+    ab_check_tree(run, false, c->name);
+}
+
+static void ab_fixture_run(const ab_fixture *fx)
+{
+    static ab_run run;
+    ph_mapping map;
+    ph_state *st = &run.st;
+    run.bytes = malloc(2u * PIECE_CHUNK);
+    ASSERT(run.bytes != NULL);
+    ph_fill(run.bytes, 2u * PIECE_CHUNK, 5);
+    for (size_t i = 0; i < AB_BATCH; i++) run.spans[i] = SPAN(2u * i, 1);
+    unsigned points = 0;
+    if (!ab_open(&run, fx, &map) || !ab_fill(&run)) goto out;
+    if (fx->mapped) { /* the counts are known; no tree entry has them yet */
+        uint32_t counts[64];
+        size_t n = (fx->original + PIECE_CHUNK - 1u) / PIECE_CHUNK;
+        ASSERT(n <= 64u);
+        CHECK(piece_lines_count(&map.b, 0, counts, n) && piece_lines_adopt(st->t, map.b.fault, 0, counts, n), "adopt");
+    }
+
+    /* `older` predates a committed edit, so begin finds no cached header and
+     * its restore view is another version than the reader's. */
+    piece_snapshot *older;
+    pm_snap *molder;
+    ab_truth old, now;
+    AB_IUT(CHECK(piece_snapshot_take(st->t, &older) == PIECE_OK, "take older"));
+    ASSERT(pm_snapshot_take(st->m, &molder) == PIECE_OK);
+    ab_truth_init(&old, molder, !fx->mapped);
+    CHECK(ab_edit(&run, 3, 0, str("\nlater\n\n"), AB_LATER), "a committed edit");
+    pm_snap *mnow;
+    ASSERT(pm_snapshot_take(st->m, &mnow) == PIECE_OK);
+    ab_truth_init(&now, mnow, !fx->mapped);
+
+    for (size_t i = 0; i < fx->count; i++) {
+        const ab_case *c = &fx->cases[i];
+        for (size_t k = 0; k < ab_case_requests(c); k++) {
+            points++;
+            for (unsigned mode = 0; mode < 2u; mode++) {
+                /* The reader holds the very header begin restores from, or the
+                 * older one. A begin that can be refused has no cached header.
+                 * The opposite pairing misses a refusal that rewrites a shared
+                 * ADD byte (docs/reviews/wave1-checkpoint-abort-oom-opus.md). */
+                bool restore = mode == 0, edited = !restore;
+                if (c->kind == AB_BEGIN && restore) continue;
+                char tag[128];
+                snprintf(tag, sizeof tag, "%s, %s, request %zu, reader on the %s, %s", fx->name, c->name, k + 1u,
+                         restore ? "restore view" : "older snapshot", edited ? "after an edit" : "first call");
+                int fails = ph_failures;
+                piece_snapshot *held = older;
+                if (restore) AB_IUT(CHECK(piece_snapshot_take(st->t, &held) == PIECE_OK, "%s: take", tag));
+                AB_IUT((void)piece_reclaim(st->t, SIZE_MAX));
+                AB_IUT(CHECK(piece_replenish(st->t) == PIECE_OK, "%s: replenish", tag));
+                ab_state base = ab_measure(&run);
+                if (ab_reader_start(held, restore ? &now : &old)) {
+                    ab_checkpoint(&run, c, k, edited, AB_ABORT_REFUSED, base, tag);
+                    if (ph_failures == fails) ab_checkpoint(&run, c, k, edited, AB_ABORT_GRANTED, base, tag);
+                    ab_reader_join(tag);
+                }
+                if (restore) AB_IUT(piece_snapshot_release(held));
+                if (ph_failures != fails) goto done; /* one report per fault */
+            }
+        }
+    }
+    /* Commit the last case, then let the reader outlive the tree. */
+    if (ab_reader_start(older, &old)) {
+        ab_commit(&run, &fx->cases[fx->count - 1u]);
+        AB_IUT(piece_snapshot_release(older));
+        older = NULL;
+        size_t live = atomic_load(&ph_live_bytes);
+        piece_close(st->t);
+        ab_overlap(&ab_rd);
+        ab_reader_join(fx->name);
+        piece_reserve_destroy(st->r);
+        ab_bytes += atomic_load(&ph_live_bytes) - live;
+        CHECK(ab_bytes == 0, "%s: %zu bytes not returned to base", fx->name, ab_bytes);
+        st->t = NULL;
+        st->r = NULL;
+    }
+done:
+    if (older) piece_snapshot_release(older);
+    ab_truth_free(&old);
+    ab_truth_free(&now);
+    pm_snapshot_release(molder);
+    pm_snapshot_release(mnow);
+out:
+    printf("abort under refusal: %s, %u refused requests\n", fx->name, points);
+    ph_close(st);
+    free(run.bytes);
+}
+
+static void t_abort_refused(void)
+{
+    CHECK(os_page_size() == 4096u, "the request lists below are for 4,096 B pages");
+    /* Request sizes (P): an extent is 1 page; a chunk 24 + 4 + 256 + 65,536 =
+     * 65,820 B, 17 pages; a directory node 24 + 64 x 8 = 536 B, 1 page. Every
+     * edit meets a tree of height 1 shared with a snapshot and no free slot,
+     * and needs 1 to 10 slots, one extent, unless noted. */
+
+    /* The mark is inside chunk 0, which is its own directory. A second chunk
+     * adds a level-1 root; a third, in the same call, goes into that still
+     * private root in place. 440 spans are 20 batches of 22 (P): 2 path
+     * copies, 18 to 20 leaf siblings and 1 to 3 branches are 21 to 25 slots,
+     * three extents. */
+    static const ab_case first[] = {
+        { "begin", AB_BEGIN, 0, 0, 0, 0, AB_NOMEM, {1} },
+        { "inside take", AB_TAKE, 0, 0, 0, 0, AB_NOMEM, {1} },
+        { "delete", AB_REPLACE, 500, 900, 0, 0, AB_NOMEM, {1} },
+        { "span batch", AB_SPANS, 700, 0, AB_BATCH, 0, AB_NOMEM, {1, 1, 1} },
+        { "capture into chunk 2", AB_CAPTURE, 50, PIECE_CHUNK, 0, 0, AB_NOMEM, {17, 1} },
+        { "replace into chunk 2", AB_REPLACE, 500, 900, PIECE_CHUNK, 0, AB_NOMEM, {1, 17, 1} },
+        { "insert into chunks 2 and 3", AB_REPLACE, 900, 0, 2u * PIECE_CHUNK, 0, AB_NOMEM, {1, 17, 1, 17} },
+    };
+    /* The 65th chunk: a level-1 right edge, then a level-2 root over both. */
+    static const ab_case grow[] = {
+        { "insert into chunks 65 and 66", AB_REPLACE, 900, 0, 2u * PIECE_CHUNK, 0, AB_NOMEM, {1, 17, 1, 1, 17} },
+    };
+    /* The 67th chunk under two shared levels: a copy of each. */
+    static const ab_case copy[] = {
+        { "insert into chunk 67", AB_REPLACE, 900, 0, PIECE_CHUNK, 0, AB_NOMEM, {1, 17, 1, 1} },
+    };
+    /* 30 mapped chunks whose counts are known and not yet in the tree. A
+     * sweep copies the first leaf, then the root, then the other leaves:
+     * refused at the first copy; at the root's, which discards the leaf's;
+     * and at the next leaf's, which keeps the two before it. */
+    static const ab_case resolve[] = {
+        { "resolve, the leaf copy", AB_RESOLVE, 0, 0, 0, 0, AB_NOMEM, {1} },
+        { "resolve, the root copy", AB_RESOLVE, 0, 0, 0, 1, AB_NOMEM, {1} },
+        { "resolve, a later leaf", AB_RESOLVE, 0, 0, 0, 2, AB_PARTIAL, {1} },
+    };
+    static const ab_fixture fixtures[] = {
+        { "one chunk", PIECE_CHUNK + 500u, 700, false, first, sizeof first / sizeof first[0] },
+        { "64 chunks", PIECE_CHUNK + 500u, 64u * PIECE_CHUNK - 300u, false, grow, 1 },
+        { "66 chunks", PIECE_CHUNK + 500u, 65u * PIECE_CHUNK + 200u, false, copy, 1 },
+        { "mapped", 30u * PIECE_CHUNK, 700, true, resolve, sizeof resolve / sizeof resolve[0] },
+    };
+    for (size_t i = 0; i < sizeof fixtures / sizeof fixtures[0]; i++) ab_fixture_run(&fixtures[i]);
+}
+
 /* ---- indent over a piece view (indent.h's indent_text) ------------------- */
 
 static void pt_seek(void *it, uint64_t off) { piece_iter_seek(it, off); }
@@ -1780,6 +2421,7 @@ int main(void)
     t_mapped();
     t_indent();
     t_threads();
+    t_abort_refused();
     t_random();
     /* Lines (draft section) */
     t_lines_join();
