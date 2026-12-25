@@ -1,19 +1,22 @@
 /* Private to the journal (v2-0fv.30): the worker's half of an image switch.
- * A worker writes and syncs a complete private image beside the named one; the
- * UI half in writer.c compares, renames and routes. Nothing here renames. */
+ * A worker writes and syncs a complete private image, beside the named one or
+ * in memory (v2-a9c); the UI half in writer.c compares, renames and routes.
+ * Nothing here renames. */
 #ifndef JOURNAL_ROTATE_H
 #define JOURNAL_ROTATE_H
 
 #include "journal/writer.h"
 
+typedef enum image_place { IMAGE_ON_DISK, IMAGE_IN_MEMORY } image_place;
 typedef struct candidate {
     base_arena memory;              /* this struct and window */
     journal *j;                     /* whom the message is for */
     job_phase phase;
     /* what to write: the image through end, borrowed from the writer */
+    image_place to;
     os_file from;
     const os_dir *dir;
-    const char *leaf;               /* of the named image */
+    const char *leaf;               /* of the named image; dir and leaf serve IMAGE_ON_DISK only */
     journal_position end;           /* last sequence and length of from */
     const uint8_t *held;            /* the frame from may miss, already counted in end; NULL: none */
     size_t held_length;
@@ -34,8 +37,8 @@ void journal_candidate_name(const char *leaf, char out[OS_NAME_MAX]);
  * ever written with one value, so a record that decodes in its place is the one
  * that was written there; an image that does not read back is refused. */
 void journal_candidate_copy(candidate *c);
-/* Closes a candidate that will not get the name, and removes its file: on a
- * full disk it would keep the last free bytes. Nothing to do without a file. */
+/* Closes a candidate that will not serve, and removes its file: on a full
+ * disk it would keep the last free bytes. Nothing to do without a file. */
 void journal_candidate_discard(candidate *c);
 
 #endif

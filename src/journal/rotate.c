@@ -87,18 +87,29 @@ void journal_candidate_discard(candidate *c)
     char name[OS_NAME_MAX];
     if (!os_file_is_open(&c->file)) return;
     os_file_close(&c->file);
+    if (c->to == IMAGE_IN_MEMORY) return;
     journal_candidate_name(c->leaf, name);
     (void)os_unlink_at(c->dir, name); /* if not, the next candidate or start does it */
 }
 
-void journal_candidate_copy(candidate *c)
+static os_err create(candidate *c)
 {
     char name[OS_NAME_MAX];
-    os_stat st = {0};
+    switch (c->to) {
+    case IMAGE_IN_MEMORY: return os_file_memory(&c->file);
+    case IMAGE_ON_DISK: break;
+    }
     journal_candidate_name(c->leaf, name);
+    return os_file_open_at(&c->file, c->dir, name,
+                           OS_OPEN_RDWR | OS_OPEN_CREATE | OS_OPEN_TRUNC | OS_OPEN_NOFOLLOW);
+}
+
+void journal_candidate_copy(candidate *c)
+{
+    os_stat st = {0};
     c->file = (os_file)OS_FILE_INIT;
     c->file_end = 0;
-    c->err = os_file_open_at(&c->file, c->dir, name, OS_OPEN_RDWR | OS_OPEN_CREATE | OS_OPEN_TRUNC | OS_OPEN_NOFOLLOW);
+    c->err = create(c);
     if (c->err == OS_OK) c->err = copy_records(c);
     if (c->err == OS_OK) c->err = seal(c);
     if (c->err == OS_OK) c->err = os_file_sync(&c->file);

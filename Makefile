@@ -241,6 +241,9 @@ LDFLAGS_journal_save_test := $(LDFLAGS_journal_kill_test)
 # journal image switches (v2-0fv.30): each disk step, reservation and submission
 # of a switch can be refused, and a rename can lie.
 LDFLAGS_journal_rotate_test := -Wl,--wrap=os_file_pwrite,--wrap=os_file_pwrite_once,--wrap=os_file_pread,--wrap=os_file_sync,--wrap=os_file_sync_data,--wrap=os_dir_sync,--wrap=os_rename_at,--wrap=os_stat_at,--wrap=base_arena_init,--wrap=work_submit
+# the journal's image in memory (v2-a9c): files with a name refuse, the one
+# without does not.
+LDFLAGS_journal_memory_test := $(LDFLAGS_journal_rotate_test),--wrap=os_file_memory
 # journal recovery (v2-0fv.29): refused disk steps and reservations, a full
 # pool, and a source replaced between its proof and its use.
 LDFLAGS_journal_recover_model_test := -Wl,--wrap=os_file_sync,--wrap=os_dir_sync

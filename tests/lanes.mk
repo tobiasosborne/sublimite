@@ -76,6 +76,7 @@ tests/isolation_test.c := san
 tests/journal_codec_test.c := san tsan
 tests/journal_kill_test.c := san
 tests/journal_ledger_test.c := san tsan
+tests/journal_memory_test.c := san tsan
 tests/journal_recover_model_test.c := san tsan
 tests/journal_recover_test.c := san tsan
 tests/journal_rotate_test.c := san tsan

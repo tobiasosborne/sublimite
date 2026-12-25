@@ -160,7 +160,8 @@ typedef enum append_state { APPEND_CLEAR, APPEND_HELD } append_state;
 typedef enum writeback_state { WRITEBACK_INTACT, WRITEBACK_LOST } writeback_state;
 /* The one image switch there is: a worker builds journal.candidate, the UI
  * renames it over the named image and routes to it, a worker syncs the
- * directory. From BUILT on this order is fixed; before it all can be dropped. */
+ * directory. From BUILT on this order is fixed; before it all can be dropped.
+ * A candidate in memory has no name: it serves from BUILT on, and that is all. */
 typedef enum switch_state {
     SWITCH_IDLE,
     SWITCH_BUILDING,        /* a worker holds the candidate */
@@ -190,7 +191,9 @@ struct journal {
     os_dir dir;                     /* closed: the image has no name, so no other can take its place */
     char leaf[OS_NAME_MAX];
     switch_state switching;
+    image_place place;              /* of image */
     candidate *candidate;           /* BUILDING to NAME_UNKNOWN */
+    switch_state fallback;          /* where a failed candidate leaves this: IDLE, or PARENT still owed */
     parent_barrier parent;
     journal_recovery *recovery;     /* until its request has a result */
     journal_request *recovery_request;
@@ -644,7 +647,7 @@ static void candidate_drop(journal *j)
 }
 
 /* Lends the image as it stands, with the frame it may miss, to a worker. */
-static journal_err switch_begin(journal *j)
+static journal_err switch_begin(journal *j, image_place to)
 {
     base_arena memory = {0};
     if (base_arena_init(&memory, sizeof(candidate) + CANDIDATE_WINDOW)) return JOURNAL_NOMEM;
@@ -652,6 +655,7 @@ static journal_err switch_begin(journal *j)
     c->memory = memory;
     c->j = j;
     c->phase = JOB_RUN;
+    c->to = to;
     c->from = j->image;
     c->dir = &j->dir;
     c->leaf = j->leaf;
@@ -665,14 +669,24 @@ static journal_err switch_begin(journal *j)
     j->switching = SWITCH_BUILDING;
     if (!submit(j, build_candidate, c)) {
         candidate_drop(j);
-        j->switching = SWITCH_IDLE;
+        j->switching = j->fallback;
     }
     return JOURNAL_WAIT;
 }
 
 static void publish(journal *j);
+static void serve_syncs(journal *j, os_err err);
 
-/* The candidate has the name: everything from here on goes to it. */
+/* The image was whole and sealed before it served, and nothing can take it
+ * away now: every record in it counts. */
+static void switch_settled(journal *j)
+{
+    j->switching = j->fallback = SWITCH_IDLE;
+    j->durable = j->end;
+    serve_syncs(j, OS_OK);
+}
+
+/* The candidate has the name, or needs none: everything goes to it now. */
 static void switch_route(journal *j)
 {
     candidate *c = j->candidate;
@@ -696,8 +710,15 @@ static void switch_route(journal *j)
         j->effect.at = carried(j, j->effect.at);
         publish(j);
     }
+    /* A sealed end that never went out was one of the image before. */
+    ASSERT(j->barrier_state != BARRIER_RUNNING);
+    j->barrier_state = BARRIER_IDLE;
+    j->place = c->to;
     candidate_drop(j);
-    j->switching = SWITCH_PARENT;
+    switch (j->place) {
+    case IMAGE_ON_DISK: j->switching = SWITCH_PARENT; return;
+    case IMAGE_IN_MEMORY: switch_settled(j); return;
+    }
 }
 
 /* After a rename that reported an error: which image has the name? */
@@ -712,6 +733,10 @@ static void switch_look(journal *j)
 static void switch_rename(journal *j)
 {
     char name[OS_NAME_MAX];
+    if (j->candidate->to == IMAGE_IN_MEMORY) {
+        switch_route(j);
+        return;
+    }
     journal_candidate_name(j->leaf, name);
     if (os_rename_at(&j->dir, name, &j->dir, j->leaf, OS_RENAME_REPLACE) == OS_OK) switch_route(j);
     else switch_look(j);
@@ -735,15 +760,22 @@ static void switch_step(journal *j)
     }
 }
 
+static journal_err switch_failed(journal *j)
+{
+    const candidate *c = j->candidate;
+    /* A machine that counts its memory strictly answers a write there NOSPC. */
+    bool memory = c->to == IMAGE_IN_MEMORY && (c->err == OS_E_NOMEM || c->err == OS_E_NOSPC);
+    candidate_drop(j);
+    j->switching = j->fallback;
+    return memory ? JOURNAL_NOMEM : JOURNAL_IO;
+}
+
 /* What a failed attempt reports it reports once; the next call tries again. */
 static journal_err switch_drive(journal *j)
 {
     switch (j->switching) {
-    case SWITCH_IDLE: return switch_begin(j);
-    case SWITCH_FAILED:
-        candidate_drop(j);
-        j->switching = SWITCH_IDLE;
-        return JOURNAL_IO;
+    case SWITCH_IDLE: return switch_begin(j, j->place); /* a repair stays where the image is */
+    case SWITCH_FAILED: return switch_failed(j);
     case SWITCH_NAME_UNKNOWN:
         switch_look(j);
         return j->switching == SWITCH_NAME_UNKNOWN ? JOURNAL_IO : JOURNAL_WAIT;
@@ -759,11 +791,12 @@ static journal_err switch_drive(journal *j)
 }
 
 /* The image is at its limit and cannot be replaced by a smaller one now: what
- * is open pins it, or rotation just said that a buffer cannot be carried. The
+ * is open pins it, it is in memory, or rotation just said that a buffer cannot
+ * be carried. The
  * limit is only a number, so it gives way by the claim it refused. */
 static journal_err make_room(journal *j)
 {
-    if (!j->refused || !(j->live_cutoffs || j->live_commands)) return JOURNAL_OK;
+    if (!j->refused || !(j->live_cutoffs || j->live_commands || j->place == IMAGE_IN_MEMORY)) return JOURNAL_OK;
     uint64_t taken = j->end.file_end + j->reserved.bytes;
     if (j->refused > (uint64_t)INT64_MAX - taken) return JOURNAL_LIMIT;
     if (j->byte_limit < taken + j->refused) j->byte_limit = taken + j->refused;
@@ -774,8 +807,8 @@ static journal_err make_room(journal *j)
 journal_err journal_reconcile(journal *j)
 {
     ASSERT(j != NULL);
-    if ((j->writeback == WRITEBACK_LOST && os_dir_is_open(&j->dir)) || j->switching != SWITCH_IDLE)
-        return switch_drive(j);
+    bool replaceable = j->place == IMAGE_IN_MEMORY || os_dir_is_open(&j->dir);
+    if ((j->writeback == WRITEBACK_LOST && replaceable) || j->switching != SWITCH_IDLE) return switch_drive(j);
     if (j->append == APPEND_HELD) {
         if (!write_frame(j)) return JOURNAL_WAIT;
         j->append = APPEND_CLEAR;
@@ -783,6 +816,40 @@ journal_err journal_reconcile(journal *j)
     }
     journal_err e = admission(j);
     return e == JOURNAL_OK ? make_room(j) : e;
+}
+
+bool journal_in_memory(const journal *j)
+{
+    ASSERT(j != NULL);
+    return j->place == IMAGE_IN_MEMORY;
+}
+
+journal_err journal_to_memory(journal *j)
+{
+    ASSERT(j != NULL);
+    if (j->image_state == IMAGE_PENDING) return JOURNAL_WAIT;
+    switch (j->switching) {
+    case SWITCH_IDLE: break;
+    case SWITCH_FAILED:
+        if (j->candidate->to == IMAGE_IN_MEMORY) return switch_failed(j);
+        candidate_drop(j);
+        break;
+    case SWITCH_NAME_UNKNOWN:
+        /* Either image under the name is a true earlier state. If this move
+         * fails, the one that serves cannot be trusted to be the named one. */
+        candidate_drop(j);
+        j->writeback = WRITEBACK_LOST;
+        break;
+    case SWITCH_PARENT:
+    case SWITCH_PARENT_FAILED: j->fallback = SWITCH_PARENT; break;
+    case SWITCH_BUILDING:
+    case SWITCH_BUILT:
+    case SWITCH_PARENT_RUNNING: return JOURNAL_WAIT;
+    }
+    j->switching = j->fallback; /* what was found above is given up, or owed again after a failure */
+    if (j->place == IMAGE_IN_MEMORY && j->writeback == WRITEBACK_INTACT) return JOURNAL_OK;
+    if (j->barrier_state == BARRIER_RUNNING) return JOURNAL_WAIT;
+    return switch_begin(j, IMAGE_IN_MEMORY);
 }
 
 journal_append_cost journal_writer_append_cost(const journal *j) { return j->cost; }
@@ -1498,8 +1565,7 @@ static void serve_syncs(journal *j, os_err err)
     }
 }
 
-/* The directory is synced: the image has its name for good, and it was whole
- * and sealed on the disk before it got it. */
+/* The directory is synced: the image has its name for good. */
 static void parent_received(journal *j)
 {
     ASSERT(j->switching == SWITCH_PARENT_RUNNING);
@@ -1507,9 +1573,7 @@ static void parent_received(journal *j)
         j->switching = SWITCH_PARENT_FAILED;
         return;
     }
-    j->switching = SWITCH_IDLE;
-    j->durable = j->end;
-    serve_syncs(j, OS_OK);
+    switch_settled(j);
 }
 
 static void barrier_received(journal *j)

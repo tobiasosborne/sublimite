@@ -211,6 +211,10 @@ typedef enum os_lock { OS_LOCK_SHARED = 1, OS_LOCK_EXCLUSIVE = 2 } os_lock;
 os_err os_file_try_lock(os_file *f, os_lock kind);
 void os_file_unlock(os_file *f);
 os_file os_file_from_fd(int fd);  /* Adopts it with its existing flags. */
+/* An empty file without a name whose bytes are memory of this machine, open
+ * for reading and writing. Every call on a file works on it; a sync has
+ * nothing to do. It goes with its last descriptor, or with the process. */
+os_err os_file_memory(os_file *out);
 
 /* A pinned directory. Renaming the directory leaves the handle on the same
  * object. The *_at calls take one name component ("." names the directory). */

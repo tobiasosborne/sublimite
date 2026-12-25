@@ -432,6 +432,12 @@ os_err os_file_set_size(os_file *f, uint64_t size)
     RETRY(rc, ftruncate(f->fd, (off_t)size));
     return rc ? fail() : OS_OK;
 }
+os_err os_file_memory(os_file *out)
+{
+    *out = (os_file){memfd_create(EDIT_APP_ID "-file", MFD_CLOEXEC)};
+    return out->fd < 0 ? fail() : OS_OK;
+}
+
 os_err os_file_sync(os_file *f)
 {
     int rc;

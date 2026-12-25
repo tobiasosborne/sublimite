@@ -1385,6 +1385,24 @@ typedef enum journal_condition {
 journal_condition journal_state(const journal *j);
 journal_err journal_reconcile(journal *j);
 
+/* The disk refuses the image: go on without it (A40, v2-a9c). A worker copies
+ * the image, with the frame it may miss, into memory, and the writer serves
+ * from there, healthy. Positions, tokens, commands and requests go on; the
+ * held record is published once and every waiting barrier is answered.
+ *
+ * The file under the journal's name stays as it is, not one byte written. It
+ * is a true earlier state of every text, and what a kill leaves. So while
+ * journal_in_memory is true, DURABLE means only that the record is in memory.
+ *
+ * Call it again like reconcile until it says OK: the image is in memory. WAIT:
+ * under way, or a worker still has the named image, or recovery is not over.
+ * NOMEM, IO (the image does not read back): reported once, the journal is as it
+ * was, and the next call tries again. In memory journal_reconcile repairs in
+ * memory, and a LIMIT gives way with nothing open too, since no rotation comes.
+ */
+journal_err journal_to_memory(journal *j);
+bool journal_in_memory(const journal *j);
+
 /* The shared dispatcher routes immutable messages here, including stale
  * ones requiring retirement. Each turn serves input first, then advances
  * at least one ready record of each producer class in rotation, rotating
@@ -1423,7 +1441,8 @@ bool journal_runnable(const journal *j);
  * credits its sealed position after the parent barrier. WAIT at admission
  * leaves the compaction with the session to retry. Reconciliation of writeback loss
  * while ACKs are suspended is exceptional recovery. A routine save,
- * cancellation, Keep or conflict never requests an image switch.
+ * cancellation, Keep or conflict never requests an image switch. While the
+ * image is in memory there is nothing to compact on the disk: SUPERSEDED.
  */
 journal_err journal_rotate(journal *j, journal_request **out);
 

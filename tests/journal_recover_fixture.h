@@ -225,11 +225,15 @@ static inline journal_generation generation_of(const char *path, uint64_t key)
                                 .location = (const uint8_t *)path, .location_len = strlen(path)};
 }
 
+/* What a suite does when a record of submit is held; NULL: that is a failure. */
+static void (*submit_held)(rig *r);
+
 static inline journal_result submit(rig *r, journal_record_type type, uint64_t owner, const uint8_t *p, size_t n)
 {
     journal_request *q = NULL;
     journal_record rec = {.type = type, .owner = owner, .payload = p, .payload_len = n};
     REQUIRE(journal_append(r->j, &rec, &q) == JOURNAL_OK);
+    if (submit_held && journal_request_result(q).status == JOURNAL_WAIT) submit_held(r);
     journal_result got = journal_request_result(q);
     REQUIRE(got.status == JOURNAL_OK);
     journal_request_release(q);
