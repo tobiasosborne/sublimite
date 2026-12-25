@@ -12,7 +12,8 @@ typedef struct builder {
     journal_recovery *old;
     size_t fill;            /* of c->window, not yet in the file */
     uint64_t sequence;
-    bool *declared, *kept;  /* by index in old->proofs */
+    bool *declared, *kept;  /* by index in old->proofs, and so is */
+    uint64_t *copied;       /* one buffer's newest command that copies from the file */
 } builder;
 
 /* The first failure stays. */
@@ -171,27 +172,115 @@ static void emit_file(builder *b, const lost_buffer *who, proof *p, uint64_t id)
         }
         at += part;
     }
-    if (p->state != PROOF_GOOD || crc != p->content_crc) stop(b, JOURNAL_SUPERSEDED, OS_OK); /* it changed meanwhile */
+    if (p->state != PROOF_GOOD || (p->attested && crc != p->content_crc)) stop(b, JOURNAL_SUPERSEDED, OS_OK); /* it changed meanwhile */
     emit(b, JOURNAL_REC_CHECKPOINT_COMMIT, who->id, NULL, 0);
 }
 
-/* Does the old image hold the whole text by value, whatever becomes of any
- * file? Then the session counts on that, and the new one must too. */
-static bool stands_alone(const builder *b, const lost_buffer *who)
+/* ---- what a carried text rests on ----
+ * The rule: a text needs no file after a rotation that it did not need before.
+ * Every origin that serves now is a way to have the text, and it needs its own
+ * file, if it has one, and each file that a command after it copies from. The
+ * text needs a file if every way does. So the new image gets a way whose files
+ * all the others need too. */
+typedef struct way {
+    const journal_origin *origin;   /* NULL: the empty text */
+    const proof *file;              /* its own, NULL: none */
+    uint64_t covered;
+    bool by_value;                  /* the file's text is written out, so it is not needed */
+} way;
+
+static way way_of(const builder *b, const journal_origin *o)
 {
-    uint64_t from = who->base;
-    bool found = !who->base || !who->control[CONTROL_BASE_SOURCE];
+    way a = {.origin = o, .covered = o ? o->covered : 0};
+    if (o && o->test == JOURNAL_VERIFIED_BASE) a.file = proof_of(b, o->source->frames->declaration);
+    if (o && o->test == JOURNAL_INSTALLED_WITNESS) a.file = proof_of(b, o->source->declaration);
+    return a;
+}
+
+static bool needs(const builder *b, const way *a, size_t i)
+{
+    return (a->file == &b->old->proofs[i] && !a->by_value) || b->copied[i] > a->covered;
+}
+
+static bool needs_no_more(const builder *b, const way *a, const way *than)
+{
+    for (size_t i = 0; i < b->old->proof_count; i++)
+        if (needs(b, a, i) && !needs(b, than, i)) return false;
+    return true;
+}
+
+/* The newest command that copies from each file. */
+static void note_copies(builder *b, const lost_buffer *who)
+{
+    for (size_t i = 0; i < b->old->proof_count; i++) b->copied[i] = 0;
+    for (const journal_operation *op = journal_recovery_suffix(who, 0); op; op = op->next_owner_command)
+        for (const journal_frame_ref *m = op->frames; m; m = m->next) {
+            const proof *p = range(journal_frame_at(b->old->image, m->offset).type) ? proof_of(b, m->declaration) : NULL;
+            if (p) b->copied[p - b->old->proofs] = op->final_sequence;
+        }
+}
+
+/* Of the ways without a file of their own the one that covers most needs
+ * least. False: none serves. */
+static bool way_by_value(const builder *b, const lost_buffer *who, work_ctx *w, way *out)
+{
+    bool found = false;
+    *out = way_of(b, NULL);
     for (const journal_origin *o = who->plan->origins; o; o = o->older) {
-        if (o->test != JOURNAL_INDEPENDENT_TEXT || o->covered < from) continue;
-        from = o->covered;
+        way a = way_of(b, o);
+        bool own = o->test == JOURNAL_VERIFIED_BASE || o->test == JOURNAL_INDEPENDENT_TEXT;
+        if (!own || a.file || o->covered < who->base || (found && o->covered <= out->covered)) continue;
+        *out = a;
         found = true;
     }
-    for (const journal_operation *op = journal_recovery_suffix(who, from); found && op; op = op->next_owner_command) {
-        found = op->use == JOURNAL_ELIGIBLE;
-        for (const journal_frame_ref *m = op->frames; found && m; m = m->next)
-            found = !range(journal_frame_at(b->old->image, m->offset).type);
+    proof *over;
+    /* The empty text only if nothing says more: a rotated image's checkpoint
+     * covers no command, either. */
+    return (found || !who->base) && journal_recovery_serves(b->old, who, out->origin, w, &over);
+}
+
+/* In this order: the newest way, for it leaves least to carry and keeps the
+ * saved mark; the same with its file written out, which must cost no more than
+ * the image held of the text already, or than a small text; the best without a
+ * file; another file's. A file that does not prove itself now may be away and
+ * come back, so it counts as a way too, as long as one of the first three
+ * satisfies it; one whose place the newest way's file has was replaced by a
+ * save and is gone. If two ways need different files and neither may be written
+ * out, the newest stays: the one exception.
+ * Nothing covers more than a newest way without a file: a save that ends
+ * revokes an older checkpoint (writer.c, restatement_stale). */
+static way way_to_carry(builder *b, const lost_buffer *who, work_ctx *w)
+{
+    way first = way_of(b, who->origin), alone;
+    if (!first.file) return first;
+    note_copies(b, who);
+    way whole = first;
+    whole.by_value = true;
+    bool held = way_by_value(b, who, w, &alone);
+    bool small = first.file->identity.size <= JOURNAL_SELF_CONTAINED_LIMIT;
+    const way pick[] = {first, whole, alone};
+    enum { PICKS = sizeof pick / sizeof *pick };
+    bool now[PICKS] = {!held || needs_no_more(b, &first, &alone),
+                       held ? needs_no_more(b, &whole, &alone) : small, held}, ever[PICKS];
+    memcpy(ever, now, sizeof ever);
+    way other = first;
+    for (const journal_origin *o = who->plan->origins; o; o = o->older) {
+        proof *over;
+        way a = way_of(b, o);
+        if (!a.file || o->covered < who->base) continue;
+        bool serves = journal_recovery_serves(b->old, who, o, w, &over);
+        if (!serves && a.file->path_len == first.file->path_len &&
+            memcmp(a.file->path, first.file->path, a.file->path_len) == 0) continue;
+        for (size_t i = 0; i < PICKS; i++) {
+            bool fits = needs_no_more(b, &pick[i], &a);
+            ever[i] = ever[i] && fits;
+            now[i] = now[i] && (fits || !serves);
+        }
+        if (serves && needs_no_more(b, &a, &other)) other = a;
     }
-    return found;
+    for (size_t i = 0; i < PICKS; i++) if (ever[i]) return pick[i];
+    for (size_t i = 0; i < PICKS; i++) if (now[i]) return pick[i];
+    return other;
 }
 
 /* The file whose absence leaves the text unresolved: the newest one it was
@@ -226,36 +315,38 @@ static void emit_binding(builder *b, const lost_buffer *who, const proof *under)
     emit(b, JOURNAL_REC_TARGET, who->id, payload, n);
 }
 
-static void emit_buffer(builder *b, const lost_buffer *who)
+static void emit_buffer(builder *b, const lost_buffer *who, work_ctx *w)
 {
     if (!who->plan) return; /* TABS names it, and that is all */
     if (who->prepared || who->verdict != JOURNAL_OK) {
         block(b, who, who->prepared ? who->prepared : missing_file(b, who));
         return;
     }
-    const journal_origin *o = who->origin;
-    proof *under = NULL;
+    const way chosen = way_to_carry(b, who, w);
+    const journal_origin *o = chosen.origin;
+    const proof *under = chosen.file;
+    uint64_t id = 0;
     if (o && o->test == JOURNAL_VERIFIED_BASE) {
         journal_frame f = journal_frame_at(b->old->image, o->source->final);
         journal_base base;
         journal_codec_err err = journal_base_decode(&f, &base);
         ASSERT(err == JOURNAL_CODEC_OK);
-        under = proof_of(b, o->source->frames->declaration);
+        id = base.content_id;
         if (under) declare(b, under);
-        emit_base(b, who, base.generation_key, base.content_id);
+        emit_base(b, who, base.generation_key, id);
     } else if (o && o->test == JOURNAL_INSTALLED_WITNESS) {
         journal_frame f = journal_frame_at(b->old->image, o->source->final);
         journal_save s;
         journal_codec_err err = journal_save_decode(&f, &s);
         ASSERT(err == JOURNAL_CODEC_OK && s.phase == JOURNAL_SAVE_FINISHED); /* no PREPARED is open */
-        under = proof_of(b, o->source->declaration);
+        id = s.finished.saved_content_id;
         declare(b, under);
-        emit_base(b, who, under->key, s.finished.saved_content_id);
-        if (stands_alone(b, who)) emit_file(b, who, under, s.finished.saved_content_id);
+        emit_base(b, who, under->key, id);
     } else if (o) {
         emit_checkpoint(b, who, o->source);
     }
-    emit_commands(b, who, o ? o->covered : 0);
+    if (chosen.by_value) emit_file(b, who, &b->old->proofs[under - b->old->proofs], id);
+    emit_commands(b, who, chosen.covered);
     emit_binding(b, who, under);
     if (who->control[CONTROL_VIEW]) emit_again(b, who->control[CONTROL_VIEW]);
 }
@@ -291,7 +382,7 @@ static void keep_keys(builder *b)
 
 /* TABS counts a buffer it leaves out as closed unless a later record speaks for
  * it, so the ones it lists come before it and the others after. */
-static void emit_session(builder *b, journal_tabs_entry *entries, uint32_t cap)
+static void emit_session(builder *b, journal_tabs_entry *entries, uint32_t cap, work_ctx *w)
 {
     journal_recovery *old = b->old;
     uint32_t count = 0, active = 0;
@@ -305,7 +396,7 @@ static void emit_session(builder *b, journal_tabs_entry *entries, uint32_t cap)
         for (size_t i = 0; i < old->delivered_count; i++) {
             const lost_buffer *who = old->delivered[i];
             bool listed = journal_find(entries, count, sizeof *entries, who->id) != NULL;
-            if (listed != (after != 0)) emit_buffer(b, who);
+            if (listed != (after != 0)) emit_buffer(b, who, w);
         }
         if (!after && old->tabs) emit_again(b, old->tabs);
     }
@@ -362,7 +453,8 @@ void journal_candidate_compact(candidate *c, work_ctx *w)
     base_arena tables = {0};
     size_t entries = old->tabs ? (journal_frame_at(old->image, old->tabs).payload_len - 8) / JOURNAL_TABS_ENTRY_BYTES : 0;
     size_t align = _Alignof(max_align_t);
-    if (base_arena_init(&tables, 2 * old->proof_count * sizeof(bool) + entries * sizeof(journal_tabs_entry) + 3 * align)) {
+    if (base_arena_init(&tables, old->proof_count * (2 * sizeof(bool) + sizeof(uint64_t)) + entries * sizeof(journal_tabs_entry) +
+                                      4 * align)) {
         c->verdict = JOURNAL_NOMEM;
         journal_recovery_free(old);
         return;
@@ -370,11 +462,12 @@ void journal_candidate_compact(candidate *c, work_ctx *w)
     builder b = {.c = c, .old = old};
     b.declared = base_arena_alloc(&tables, old->proof_count * sizeof(bool), align); /* fresh, so zero */
     b.kept = base_arena_alloc(&tables, old->proof_count * sizeof(bool), align);
+    b.copied = base_arena_alloc(&tables, old->proof_count * sizeof(uint64_t), align);
     os_err e = journal_candidate_create(c);
     if (e != OS_OK) stop(&b, JOURNAL_IO, e);
     journal_preamble_encode(c->window, c->generation_high_water, c->buffer_high_water);
     b.fill = JOURNAL_PREAMBLE_BYTES;
-    emit_session(&b, base_arena_alloc(&tables, entries * sizeof(journal_tabs_entry), align), (uint32_t)entries);
+    emit_session(&b, base_arena_alloc(&tables, entries * sizeof(journal_tabs_entry), align), (uint32_t)entries, w);
     flush(&b);
     if (c->verdict == JOURNAL_OK) {
         c->fresh = plan_of(c, &c->file, c->file_end, w);

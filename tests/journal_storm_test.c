@@ -72,6 +72,7 @@ typedef struct world {
 static world *W;
 static char dir[160], journal_path[200], user_path[FILES][200];
 static bool trace;
+static uint32_t unattended;     /* the start found a save of theirs open, and the driver will not end it */
 
 enum { SEEN_START, SEEN_KILL, SEEN_LOSS, SEEN_QUIT, SEEN_ROTATED, SEEN_SUPERSEDED, SEEN_BLOCKED, SEEN_ROTATE_IO, SEEN_COPY,
        SEEN_UNRESOLVED, SEEN_SAVE, SEEN_CANCEL, SEEN_RANGE, SEEN_CHECKPOINT, SEEN_LIMIT, SEEN_TORN, SEEN_PARENT,
@@ -895,8 +896,9 @@ static void rotation_seen(void)
         W->seen[SEEN_BLOCKED]++;
         bool gone, may = false;
         const state *s = truth((int)why.owner - 1, W->entries, &gone);
-        CHECK(s, "blocked by owner %llu", (unsigned long long)why.owner);
-        may = gone || may_be_lost(s); /* it may have been closed since */
+        may = unattended >> (why.owner - 1) & 1u; /* its save stays open */
+        CHECK(s || may, "blocked by owner %llu", (unsigned long long)why.owner);
+        may = may || gone || may_be_lost(s); /* it may have been closed since */
         for (uint32_t e = rotating_from; e < W->entries; e++) may = may || W->log[e].owner == (int)why.owner - 1; /* or moved on */
         for (int f = 0; f < FILES; f++) may = may || rotating_changes[f] != W->changes[f];
         if (!may) keep_image();
@@ -1408,11 +1410,15 @@ static void start_session(work_pool *pool)
     W->durable = 0; /* a recovered tail may be page cache only */
     W->base = W->entries;
     for (int i = 0; i < LIVE; i++) L[i] = (live){.o = -1};
+    unattended = 0;
     int n = 0;
     for (size_t i = 0; i < S.buffers; i++) {
         found_buffer *b = &S.buffer[i];
         int o = (int)b->owner - 1;
-        if (!have[o] || away[o]) { if (b->pending) { journal_cutoff_release(b->pending); b->pending = NULL; } continue; }
+        if (!have[o] || away[o]) {
+            if (b->pending) { journal_cutoff_release(b->pending); b->pending = NULL; unattended |= 1u << o; }
+            continue;
+        }
         CHECK(n < LIVE, "driver: too many live");
         live *l = &L[n++];
         l->o = o;

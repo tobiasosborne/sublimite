@@ -60,18 +60,65 @@ image serves on; only the switch itself, from the rename to the directory sync, 
   start would. So rotation cannot differ from recovery without both being wrong.
 - **When it is refused or given up.** WAIT while a save, command, checkpoint or barrier is open. SUPERSEDED if anything was
   admitted while the worker wrote: the end of the image, both high-waters and every open thing are compared before the rename.
-- **What each origin becomes.** A file it was opened from, or a finished save: GENERATION and BASE, then the later commands. A
-  checkpoint: the same text by value, then the later commands. A text that stood by value although it was saved keeps doing
-  so: the proven file is read once more into a checkpoint.
-- **A saved text's mark from a checkpoint is dropped.** To carry it, the image would need a BASE of another text at the same
-  boundary, and the next PREPARED would then be unresolved. Unknown costs a prompt.
+- **What a text rests on.** After a rotation no text needs a file that it did not need before (below).
+- **A saved text's mark is dropped where a checkpoint is carried.** To carry it, the image would need a BASE of another text
+  at the same boundary, and the next PREPARED would then be unresolved. Unknown costs a prompt.
 - **What is left behind.** Finished and cancelled saves, buffers the newest TABS leaves out, keys nothing refers to. The
   header says what SOURCE means afterwards.
 - **Positions.** Whatever a position named before the rotation is in the prefix the rotation wrote, so it maps to the end of
-  that prefix. What was durable stays durable during the switch, since both images hold it.
-- **Quitting.** `journal_close` waits for a rotation under way, but not for one whose name or directory never answers: both
-  images hold every record.
+  that prefix. What was durable stays durable during the switch, since both images hold it. What was not durable before is
+  durable only after the directory sync (`rotate_durable`).
+- **What a caller may still hold.** A rotation tells its caller nothing about what it read, so nothing from before it is an
+  ASSERT afterwards. A position, read before or after the rotation: any checkpoint covers it, so as `goal.minimum` it asks for
+  nothing. A key: carried, or forgotten and then SOURCE. A declaration: a redeclaration must name the same file, prefix and
+  location, but may bring the old mtime and ctime. The journal writes the times that its image has, since the reader refuses
+  two identities under one key. `rotate_held` tries every call that takes one of the three, also after a second rotation and
+  after a lost writeback.
+- **Quitting.** `journal_close` waits for a rotation under way. It does not wait where the name or the directory never
+  answers: both images hold every record. That goes for the rotation's own request and for barriers asked for since the rename,
+  as long as only the journal holds them. A request that the caller still holds makes it wait, as always.
 - **The limit** counts from the end of the new image, as at a start.
+
+**What a carried text rests on.** Every origin that serves is one way to have the text. A way needs its own file, if it has
+one, and each file that a command after it copies from. A text needs a file if all its ways do. The rotation carries one way, so
+it takes one whose files every other way needs too. In this order:
+
+1. The newest, as a start would. It leaves least to carry and keeps the saved mark.
+2. The same with its file written out as a checkpoint. Allowed up to 1 MiB (`JOURNAL_SELF_CONTAINED_LIMIT`), or if the image
+   holds a way without a file of its own, for then it held the text by value already.
+3. The way without a file that covers most, with the commands after it.
+4. Another file's way.
+
+A file that does not prove itself during the rotation counts as a way as well: it may be on a disk that comes back. So 1 to 3
+are first tried against every way, then against those that serve now. A file whose place the newest way's file has does not
+count. The buffer's own save replaced it, and no rename away kept it.
+
+How each origin meets the rule:
+
+| Newest origin | Carried as | Why no file is added |
+|---|---|---|
+| the empty text, a checkpoint, a BASE without a key | the text by value, then the later commands | it has no file, and no way covers more: a save that ends revokes an older checkpoint |
+| an opened file (BASE with a key), nothing older by value | GENERATION and BASE | the only way, needed before |
+| an opened file or a finished save, and a way without a file | the file as a checkpoint; or the other way, if it covers more and the commands in between copy from a file (a save ends long after its snapshot, `by_value`) | a checkpoint needs no file, and the later commands belong to the other way too |
+| a finished save, and an older file elsewhere | the saved file as a checkpoint up to 1 MiB; above that see the exception | as above |
+| an expected binding | never carried as an origin | the older origins speak for it |
+
+The empty text counts only if no origin stands without a file. The checkpoint a rotation writes covers sequence 0, as the empty
+text does, and must win (`rotate_rests`; the reviewer's driver found this in my first repair).
+
+**The one exception.** A text whose newest file is above 1 MiB, that two different files could each restore, and that no
+checkpoint holds: opened from F1, saved to F2. Either file sufficed before. Afterwards F2 must be there, or F1 if F2 was away
+during the rotation. Writing out a file of
+any size at a rotation would be the alternative, and v2-1ph is the bead for it. `rotate_rests` holds the exception to exactly
+this case (`osif`, `osify`). A large text on a checkpoint and ranges of F1, then saved to F2 (the review's third MINOR), is no exception:
+the image held it without F2, so F2 is written out by value (`ocrsf`).
+
+**An empty buffer whose save was cancelled** (found by the driver, seeds 6398 and 6500; the delivered version had it too). After
+a restart the save counted as a text of the buffer. The rotation did not carry it, so the writer took the text for forgotten
+and refused every later record with SOURCE. Now only a record that says the text counts (`says_text`, test `rotate_empty`).
+
+**Redundant checks.** The review lists five that could go. All stay: for none of them did I prove that another one covers it on
+every path, and a storm that stays clean is no proof.
 
 The advisor's rulings of 2026-12-25 on this section (they complete A40):
 

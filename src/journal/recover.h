@@ -184,6 +184,10 @@ journal_err journal_recovery_index(journal_recovery *r);
 void journal_recovery_choose(journal_recovery *r, lost_buffer *b, work_ctx *w);
 /* Reads n bytes at offset of p's file into window, or refuses the proof. */
 void journal_recovery_fetch(journal_recovery *r, proof *p, uint64_t offset, size_t n);
+/* Whether o, a buffer's origin (NULL: the empty text), and every command after
+ * it can be had now. *over: the file its tree is opened over, or NULL. */
+bool journal_recovery_serves(journal_recovery *r, const lost_buffer *b, const journal_origin *o, work_ctx *w,
+                             proof **over);
 /* The proof made of that GENERATION; NULL: none. */
 proof *journal_recovery_proof(const journal_recovery *r, uint64_t frame);
 /* The first command after covered. */

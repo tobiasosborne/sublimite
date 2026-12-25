@@ -409,13 +409,18 @@ static void source_describe(journal *j, source *s, const journal_generation *g)
     s->decl.location = path;
 }
 
-static bool source_same(const journal_generation *a, const journal_generation *b)
+static bool source_same_file(const journal_generation *a, const journal_generation *b)
 {
     return a->identity.volume == b->identity.volume && a->identity.index_low == b->identity.index_low &&
            a->identity.index_high == b->identity.index_high && a->identity.size == b->identity.size &&
-           a->identity.mtime_ns == b->identity.mtime_ns && a->identity.ctime_ns == b->identity.ctime_ns &&
            a->prefix_len == b->prefix_len && a->prefix_crc32c == b->prefix_crc32c &&
            a->location_len == b->location_len && memcmp(a->location, b->location, a->location_len) == 0;
+}
+
+static bool source_same(const journal_generation *a, const journal_generation *b)
+{
+    return source_same_file(a, b) && a->identity.mtime_ns == b->identity.mtime_ns &&
+           a->identity.ctime_ns == b->identity.ctime_ns;
 }
 
 bool journal_range_allowed(const journal *j, uint64_t generation)
@@ -1035,8 +1040,10 @@ journal_err journal_append(journal *j, const journal_record *r, journal_request 
             source_describe(j, s, &g);
             break;
         }
-        /* Strict identity, monotone flags (section 5). */
-        ASSERT(source_same(&s->decl, &g) && (s->decl.flags & ~g.flags) == 0);
+        /* Strict identity, monotone flags (section 5). A rotation may have
+         * taken newer times into the image, which its caller cannot know. */
+        ASSERT(j->compacted.image_epoch ? source_same_file(&s->decl, &g) : source_same(&s->decl, &g));
+        ASSERT((s->decl.flags & ~g.flags) == 0);
         if (s->decl.flags != g.flags && provisional_reference(j, g.key)) return JOURNAL_WAIT;
         redeclared = s;
         break;
@@ -1082,8 +1089,12 @@ journal_err journal_append(journal *j, const journal_record *r, journal_request 
     else if (!claim_take(j, &own, (claim){JOURNAL_HEADER_BYTES + r->payload_len, 1, 1}))
         return JOURNAL_LIMIT;
     if (cut) cut->phase = step;
-    if (redeclared) redeclared->decl.flags = g.flags;
     *out = request_new(j, from);
+    if (redeclared) { /* as the image has it, or the reader would refuse it */
+        redeclared->decl.flags = g.flags;
+        issue_source(j, from, redeclared, *out);
+        return JOURNAL_OK;
+    }
     issue(j, from, r->type, r->payload, r->payload_len, (effect){.who = who, .request = *out});
     if (cut && step == CUTOFF_TERMINAL) cut->terminal_end = j->end.file_end;
     return JOURNAL_OK;
@@ -1450,8 +1461,11 @@ journal_err journal_checkpoint_request(journal *j, uint64_t id, piece_snapshot *
     owner *who = owner_find(j, id);
     const piece_view *v = piece_snapshot_view(text);
     ASSERT(who != NULL && (validate != NULL || !piece_view_backing(v)));
-    if (goal.minimum.image_epoch < j->compacted.image_epoch) goal.minimum = (journal_position){0}; /* any covers it */
     goal.minimum = carried(j, goal.minimum);
+    /* What a rotation wrote is older than every checkpoint there is or will
+     * be. The position may lie past this buffer's own boundary: it is the end
+     * of that prefix, whoever read it, and whenever. */
+    if (goal.minimum.sequence <= j->compacted.sequence) goal.minimum = (journal_position){0};
     ASSERT(goal.minimum.sequence == 0 || (goal.minimum.image_epoch == j->end.image_epoch &&
                                           goal.minimum.sequence <= who->boundary.sequence));
     size_t target_len = 0;
@@ -1933,14 +1947,20 @@ journal_recovery *journal_request_recovery(const journal_request *q) { return q-
 journal_err journal_close(journal *j)
 {
     ASSERT(j != NULL);
-    /* A rotation that waits for the name or the directory may wait for ever.
-     * Whichever image the name shows holds every record. */
+    /* A rotation that waits for the name or the directory may wait for ever, and
+     * every barrier with it. Whichever image the name shows holds every record. */
     bool stuck = j->switching == SWITCH_NAME_UNKNOWN || j->switching == SWITCH_PARENT_FAILED;
-    uint32_t ours = stuck && j->rotation && j->rotation->refs == 1;
+    uint32_t ours = 0; /* requests that nobody else holds */
+    if (stuck && j->rotation) ours += j->rotation->refs == 1;
+    if (stuck) for (const journal_request *q = j->syncs; q; q = q->next) ours += q->refs == 1;
     if (j->requests.live > ours || j->commands.live || j->checkpoints.live || j->cutoffs.live ||
         j->barrier_state == BARRIER_RUNNING || j->switching == SWITCH_BUILDING ||
         j->switching == SWITCH_PARENT_RUNNING) return JOURNAL_WAIT;
-    if (ours) request_drop(j->rotation);
+    if (ours && j->rotation) request_drop(j->rotation);
+    for (journal_request *q = j->syncs, *next; ours && q; q = next) {
+        next = q->next;
+        request_drop(q);
+    }
     candidate_drop(j);
     os_file_close(&j->image);
     os_dir_close(&j->dir);
