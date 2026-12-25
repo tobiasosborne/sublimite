@@ -9,17 +9,18 @@ static bool test_guard_active(void) {
     void *(*volatile allocate)(size_t) = malloc;
     base_malloc_guard_begin();
     void *p = allocate(1);
-    size_t count = base_malloc_guard_end();
+    size_t other;
+    size_t count = base_malloc_guard_end(&other);
     bool active = base_malloc_guard_active();
     bool allocated = p != NULL;
     free(p);
-    printf("trace guard positive control: active=%d count=%zu\n", (int)active, count);
+    printf("trace guard positive control: active=%d count=%zu other=%zu\n", (int)active, count, other);
     return active && allocated && count == 1;
 }
 
-static bool report_window(const char *name, size_t count) {
+static bool report_window(const char *name, size_t count, size_t other) {
     bool active = base_malloc_guard_active();
-    printf("trace %s Law-2 window: active=%d count=%zu\n", name, (int)active, count);
+    printf("trace %s Law-2 window: active=%d count=%zu other=%zu\n", name, (int)active, count, other);
     return active && count == 0;
 }
 
@@ -29,7 +30,8 @@ int main(void) {
     base_malloc_guard_begin();
     trace_record(TRACE_STARTUP_PROCESS_START, 0);
     trace_record(TRACE_T1_DEQUEUE, 1);
-    size_t cold = base_malloc_guard_end();
+    size_t cold_other;
+    size_t cold = base_malloc_guard_end(&cold_other);
 
     base_malloc_guard_begin();
     trace_record(TRACE_STARTUP_PROCESS_START, 0);
@@ -47,11 +49,12 @@ int main(void) {
     trace_input_focus(last, 1);
     trace_input_clipboard(last, 1, 0);
     trace_input_filechange(last, 1, 0);
-    size_t wrapped = base_malloc_guard_end();
+    size_t wrapped_other;
+    size_t wrapped = base_malloc_guard_end(&wrapped_other);
     trace_thread_release();
 
-    bool cold_ok = report_window("cold record", cold);
-    bool wrapped_ok = report_window("wrapped records and input", wrapped);
+    bool cold_ok = report_window("cold record", cold, cold_other);
+    bool wrapped_ok = report_window("wrapped records and input", wrapped, wrapped_other);
     if (!cold_ok || !wrapped_ok) return EXIT_FAILURE;
 
     puts("law2_trace_test: PASS");

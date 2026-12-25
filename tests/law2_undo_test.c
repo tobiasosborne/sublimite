@@ -58,11 +58,12 @@ int main(void)
     edit(u, 0, len - 1, NULL, 0, false);
     replay(u, UNDO_REPLAY_UNDO, 2 * cuts + 1);
     replay(u, UNDO_REPLAY_REDO, 0);
-    size_t calls = base_malloc_guard_end();
+    size_t other;
+    size_t calls = base_malloc_guard_end(&other);
 
     ASSERT(undo_get_stats(u).span_payload_bytes != 0);
     bool active = base_malloc_guard_active();
-    printf("law2_undo_test: active=%d count=%zu\n", (int)active, calls);
+    printf("law2_undo_test: active=%d count=%zu other=%zu\n", (int)active, calls, other);
     undo_destroy(u);
     piece_close(t);
     piece_reserve_destroy(r);

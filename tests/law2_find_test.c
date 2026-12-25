@@ -59,9 +59,10 @@ int main(void)
     bool done=false;
     while (!done) ASSERT(find_regex_stream_step(scratch,NULL,&visit,&done)==FIND_OK);
     ASSERT(visit.total==1);
-    size_t allocations=base_malloc_guard_end();
+    size_t other;
+    size_t allocations=base_malloc_guard_end(&other);
 
     find_fixture_release(f);
-    printf("find allocation guard: active=%d count=%zu\n",active,allocations);
+    printf("find allocation guard: active=%d count=%zu other=%zu\n",active,allocations,other);
     return allocations!=0;
 }

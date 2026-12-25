@@ -97,7 +97,7 @@ static int decoding(base_arena *arena)
     dnd_counts counts;
     base_malloc_guard_begin();
     dnd_result result = dnd_parse_uri_list(BYTES(input), NULL, arena, &request, &counts);
-    size_t mallocs = base_malloc_guard_end();
+    size_t mallocs = base_malloc_guard_end(NULL);
     T(result == DND_OK && mallocs == 0);
     T(paths_equal(&request, want, sizeof want / sizeof want[0]) == 0);
     T(counts.skipped == 0 && counts.overflow == 0);

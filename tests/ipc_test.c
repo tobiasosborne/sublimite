@@ -109,7 +109,7 @@ static void drain_ready(ipc_server *s, capture *c)
     struct pollfd p={ipc_server_fd(s),POLLIN,0}; ASSERT(poll(&p,1,CLIENT_TIMEOUT_MS)>0);
     base_malloc_guard_begin();
     ASSERT(ipc_server_drain(s,opened,c)==IPC_OK);
-    size_t allocations=base_malloc_guard_end();
+    size_t allocations=base_malloc_guard_end(NULL);
     if(base_malloc_guard_active()) ASSERT(allocations==0);
 }
 static void fragmented(const char *dir)

@@ -449,3 +449,28 @@ clean:
 # paths are relative to their fixture roots, so import only our configurations.
 DEP_DIRS := $(wildcard $(addprefix $(B)/,$(CFGS)))
 -include $(if $(DEP_DIRS),$(shell find $(DEP_DIRS) -name '*.d'))
+
+# W2 font: check every byte of the signed bakes independently of runtime raster.
+$(B)/atlasbake: tools/atlasbake.c $(B)/rel/src/font/embedded.o src/font/identity.h vendor/stb_truetype.h
+	$(CC_RELEASE) $(WARN) $(REL_F) $(INC) -isystem vendor -Wno-unused-function $(filter %.c %.o,$^) $(LDLIBS) -o $@
+.PHONY: check-font-bakes
+check-font-bakes: $(B)/atlasbake
+	$(B)/atlasbake
+check-lints: check-font-bakes
+
+# Font discovery tests disable the helper at the process boundary.
+LDFLAGS_font_system_test := -Wl,--wrap=posix_spawn
+
+$(B)/rel/bench/font_bench: $(B)/rel/bench/font_bench.o $(call libs_of,rel,L3 L1 L0)
+	$(CC_RELEASE) $(REL_F) -pthread $^ $(LDLIBS) -o $@
+# Layout injects backing-poll outcomes through the standard piece fixtures.
+LDFLAGS_layout_test := -Wl,--wrap=os_vm_reserve,--wrap=os_vm_release,--wrap=os_fault_poll
+
+LDFLAGS_law2_layout_test := $(REL_GUARD)
+$(B)/rel/bench/layout_bench: $(B)/rel/bench/layout_bench.o $(call libs_of,rel,L4 L1 L0)
+	$(CC_RELEASE) $(REL_F) -pthread $^ $(LDLIBS) -o $@
+check-lints: check-layout-exports
+.PHONY: check-layout-exports
+check-layout-exports: $(call libs_desc,rel) $(B)/rel/src/main.o
+	python3 -B tools/check_exports.py $(symbol_inputs) --module layout
+$(foreach c,rel san tsan,$(eval $(B)/$(c)/tests/layout_test: $(B)/$(c)/src/layout/layout_test_hooks.o))

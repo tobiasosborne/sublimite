@@ -120,3 +120,20 @@ viewport_pixel_row wave2-viewport-layout-spec # Layout inverts the accepted text
 viewport_plan wave2-viewport-layout-spec # Layout computes clip rows and the Q8 origin.
 viewport_rebase wave2-viewport-layout-spec # L5 transports anchors through committed replacements.
 viewport_wrap_default wave2-viewport-layout-spec # L5 chooses wrap behavior from the file name.
+
+# W2 font implements the signed front door for the following service bead.
+font_embedded_data wave2-font-spec # Immutable vendored face bytes.
+font_bootstrap wave2-font-spec # Paint from the verified bakes before discovery.
+font_prepare wave2-font-spec # Prepare the sized replacement generation on BULK.
+font_ascii wave2-font-spec # Borrow a prepared sheet and its markers for render bind.
+font_resolve wave2-font-spec # Extend the supplied resident snapshot on BULK.
+font_compose wave2-font-spec # Produce one placed R8 tile on FOREGROUND.
+# Wave 2 layout publication and hit testing.
+layout_begin wave2-viewport-layout-spec # Bind an immutable text and intent.
+layout_cancel wave2-viewport-layout-spec # Discard private layout work.
+layout_close wave2-viewport-layout-spec # Retire read leases and the publication.
+layout_hit_at wave2-viewport-layout-spec # Invert an accepted picture's cells.
+layout_open wave2-viewport-layout-spec # Prepay stages, directories and cells.
+layout_present wave2-viewport-layout-spec # Install a matching picture.
+layout_row_at wave2-viewport-layout-spec # Borrow a certified row for paint.
+layout_step wave2-viewport-layout-spec # Advance an intent using shared credits.

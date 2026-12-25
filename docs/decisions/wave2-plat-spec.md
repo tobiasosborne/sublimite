@@ -289,3 +289,34 @@ New lines buy backpressure at a listener boundary, independent transfer ownershi
 **Evidence.** PLAN §§2 and 4.6, CLAUDE laws 2/4/5, the Wave 2 L3/L4 harvest, Wave 1 app intake, signed viewport/layout, signed render and font at af0e95e (A30), and the advisor’s wave2-render-errata R-A through R-C. The matching font/render revision is available as refs/remotes/origin/t3/wave2-font-render-r2. Lower contracts are src/os/os.h, src/work/work.h, src/dnd/dnd.h, src/ipc/ipc.h and LF-1-dnd. Donor evidence is the pinned X11/Wayland implementation, display_size.c and named witness functions above.
 
 **Advisor signature** ____________________   **Date** ____________________
+
+## Errata (coordinator, 2026-12-25, accepted by the advisor; from the X11 window bead; evidence docs/decisions/v2-4tr.3.md)
+
+PE1 (what an X notification can prove). "A keymap change orders its snapshot before translation resumes", and the surface
+rule for changes of DPI alone, assumed that the owner can read the state as it was at the notification. It cannot.
+MapNotify and PropertyNotify carry no value, so the owner reads the value the server has now. Counter-example (run): the
+FIFO is full, the server's map changes A to Z, the key is pressed, the map changes back to A, then credits return. The
+owner reads A for the first notification, and no client can know that Z was in force. The same holds for Xft.dpi
+96, 144, 96. The rule is therefore:
+- The owner reads the value when it processes the notification, before it translates any later packet.
+- Every notification still gives one ordered event, and the last value read is the server's last value.
+- A value that the server replaced before the owner could read it is not reported. That needs a stalled consumer and two
+  changes. A click keeps its pixel position, and hits resolve against the displayed picture, so nothing goes to a wrong
+  place.
+Resize is not affected: ConfigureNotify carries its size.
+
+PE2 (close against a stopped server). plat_close never blocks. The first call notes the time. A later call, one second or
+more after it (G, the exit handoff bound of "Timeouts"), shuts down the window connection's socket from the calling
+thread, once. That frees an owner blocked inside libxcb or the xkbcommon map loader; it then fails out, releases its
+resources and retires. The caller waits on the reply readiness with that deadline and calls again. plat_open is cold
+setup and may wait for the server.
+The owner and the closer agree on the descriptor through one state under the lock: open to shut down, or open to owner
+disconnecting. The owner takes it before xcb_disconnect, and the closer shuts down only if it wins it, so a late shutdown
+never reaches a reused descriptor number. The owner never holds the lock inside libxcb. (Advisor, 2026-12-25.)
+
+PE3 (the factory). `plat_open` chooses a backend, so it stands above x11 and wayland, not in plat, which is below them. It
+lives alone in the module `plat_factory`. `tools/check_symbols.py` names this one symbol as the exception to the prefix
+rule, as it does for the allocator hook.
+
+PE4 (XWayland scale). v1's EDIT_DISPLAY_SCALE is not carried. XWayland without Xft.dpi uses 96 DPI until the Wayland work
+gives the platform a real source for the desktop scale.

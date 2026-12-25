@@ -481,8 +481,10 @@ void piece_checkpoint_abort(piece_tree *t);
  * W(0) = 10, W(31) = 194). Then returns whole free extents above that
  * target to base. Call
  * after every submitted command, after open, and on switching the active
- * tree. PIECE_ERR_NOMEM when base refused: nothing else changed, and no
- * command is refused because of it, since every command admits itself. */
+ * tree. PIECE_ERR_NOMEM when base refused: extents already bought stay in
+ * the reserve, below the target, and retired storage is reclaimed. The text,
+ * snapshots and checkpoint are unchanged, and no command is refused because
+ * of it, since every command admits itself. */
 piece_err piece_replenish(piece_tree *t);
 /* Physical retirement. A snapshot whose last owner let go while t is open
  * leaves its exclusive storage queued on t. Performs at most budget steps,

@@ -19,11 +19,12 @@ static bool guard_live(void)
     void *(*volatile allocate)(size_t) = malloc;
     base_malloc_guard_begin();
     void *p = allocate(1);
-    size_t count = base_malloc_guard_end();
+    size_t other;
+    size_t count = base_malloc_guard_end(&other);
     bool allocated = p != NULL;
     free(p);
     bool active = base_malloc_guard_active();
-    printf("guard positive control: active=%d count=%zu\n", (int)active, count);
+    printf("guard positive control: active=%d count=%zu other=%zu\n", (int)active, count, other);
     return active && allocated && count > 0;
 }
 
@@ -68,11 +69,12 @@ static bool fault_window(void)
     ok = ok && os_fault_register(&second, &top) == OS_OK && top.gen == UINT64_MAX;
     ok = ok && os_fault_register(&third, &none) == OS_E_NOSPC && none.gen == 0;
     if (ok) os_fault_retire(top);
-    size_t count = base_malloc_guard_end();
+    size_t other;
+    size_t count = base_malloc_guard_end(&other);
 
     bool active = base_malloc_guard_active();
-    printf("fault service Law-2 window: active=%d count=%zu ok=%d epochs %llu->%llu\n",
-           (int)active, count, (int)ok, (unsigned long long)before, (unsigned long long)after);
+    printf("fault service Law-2 window: active=%d count=%zu other=%zu ok=%d epochs %llu->%llu\n",
+           (int)active, count, other, (int)ok, (unsigned long long)before, (unsigned long long)after);
     /* A failed step may have left a registration over the view: never unmap
      * it then; the process exits. */
     if (!ok) return false;

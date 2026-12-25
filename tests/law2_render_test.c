@@ -9,7 +9,8 @@ int main(void)
     ASSERT(os_wake_init(&f.wake) == OS_OK);
     ASSERT(render_open(&f.arena, &f.setup, &f.r) == RENDER_OK);
     ASSERT(render_bind(f.r, &f.binding, &f.sheet, NULL) == RENDER_OK);
-    ASSERT(base_malloc_guard_active());
+    bool active = base_malloc_guard_active();
+    ASSERT(active);
 
     rf_notify(&f, 0, 63);
     rf_wide(&f, 0, f.tiles[0].image);
@@ -20,7 +21,10 @@ int main(void)
     render_frame_id id;
     base_malloc_guard_begin();
     render_rc rc = rf_submit(&f, &id, NULL);
-    size_t allocations = base_malloc_guard_end();
+    size_t other;
+    size_t allocations = base_malloc_guard_end(&other);
+    printf("render full submit Law-2 window: active=%d count=%zu other=%zu\n",
+           (int)active, allocations, other);
     ASSERT(rc == RENDER_OK && allocations == 0);
     ASSERT(rf_finish_public(&f));
 
@@ -29,7 +33,9 @@ int main(void)
     f.runs[0] = (render_strip){0, 1};
     base_malloc_guard_begin();
     rc = rf_submit(&f, &id, NULL);
-    allocations = base_malloc_guard_end();
+    allocations = base_malloc_guard_end(&other);
+    printf("render patch submit Law-2 window: active=%d count=%zu other=%zu\n",
+           (int)active, allocations, other);
     ASSERT(rc == RENDER_OK && allocations == 0);
     ASSERT(rf_finish_public(&f));
 

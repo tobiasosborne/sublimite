@@ -37,12 +37,13 @@ int main(void)
     REQUIRE(journal_sync(r.j, info.position, &q) == JOURNAL_OK);
     REQUIRE(rig_finish(&r, q).publication == JOURNAL_DURABLE);
     journal_cutoff_release(cut);
-    size_t count = base_malloc_guard_end();
+    size_t other;
+    size_t count = base_malloc_guard_end(&other);
     REQUIRE(base_malloc_guard_active() && count == 0);
 
     piece_snapshot_release(s);
     piece_close(t);
     rig_close(&r);
-    printf("law2_journal: guard active, 0 allocations\n");
+    printf("law2_journal: guard active, 0 allocations here, %zu on other threads\n", other);
     return 0;
 }
