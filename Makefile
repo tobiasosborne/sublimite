@@ -547,3 +547,9 @@ check-lints: check-cmd-exports
 .PHONY: check-cmd-exports
 check-cmd-exports: $(call libs_desc,rel) $(B)/rel/src/main.o
 	python3 -B tools/check_exports.py $(symbol_inputs) --module cmd
+
+# App paint observes the actual offer before/after null-render acceptance.
+LDFLAGS_app_paint_test := -Wl,--wrap=render_submit,--wrap=font_async_lookup,--wrap=layout_begin
+LDFLAGS_law2_app_paint_test := $(REL_GUARD)
+$(B)/rel/bench/app_paint_bench: $(B)/rel/bench/app_paint_bench.o $(call libs_desc,rel)
+	$(CC_RELEASE) $(REL_F) -pthread $^ $(LDLIBS) -o $@

@@ -4,6 +4,7 @@
 # Lanes: layers san law2 tsan fuzz. The Makefile derives each lane's list from
 # these lines; tools/check_layout.py rejects anything else in this file.
 fuzz/app_command_fuzz.c := fuzz
+fuzz/app_paint_fuzz.c := fuzz
 fuzz/app_stream_fuzz.c := fuzz
 fuzz/base_fuzz.c := fuzz
 fuzz/cmd_edits_fuzz.c := fuzz
@@ -36,6 +37,7 @@ fuzz/x11_input_fuzz.c := fuzz
 fuzz/xcursor_fuzz.c := fuzz
 tests/app_caret_test.c := san
 tests/app_conn_test.c := san
+tests/app_paint_test.c := san tsan
 tests/app_stream_test.c := san
 tests/app_test.c := san tsan
 tests/base_test.c := san tsan
@@ -68,6 +70,7 @@ tests/isolation_test.c := san
 tests/journal_codec_test.c := san tsan
 tests/journal_ledger_test.c := san tsan
 tests/journal_test.c := san tsan
+tests/law2_app_paint_test.c := law2
 tests/law2_app_test.c := law2
 tests/law2_base_test.c := law2
 tests/law2_edit_test.c := law2
