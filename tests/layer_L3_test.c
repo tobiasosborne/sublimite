@@ -1,6 +1,7 @@
 /* check-layers L3: exercise the shipped factory through the UI front door. */
 #include "render_fixture.h"
 #include "font/font.h"
+#include "font/font_async.h"
 
 static bool public_null_progress(void)
 {
@@ -31,5 +32,9 @@ int main(void)
 {
     const font_sheet *cold = font_bootstrap(15);
     if (!cold || !cold->marker_r8[0].len || !font_embedded_data().len) return 1;
+    /* One slot, one cell, and the landed font bench grants. */
+    font_async_caps caps = {{1, 0, 1u << 16, 8, 512, 32768, 16, 30}, 1, 1};
+    font_async_size extent;
+    if (font_async_measure(&caps, &extent) != FONT_ASYNC_OK || extent.bank_bytes == 0) return 1;
     return public_null_progress() ? 0 : 1;
 }

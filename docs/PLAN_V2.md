@@ -162,43 +162,40 @@ Model the four independent axes explicitly under `-Wswitch-enum`:
 
 ---
 
-## 6. Vertical-Slice Execution Waves (Runnable Editor by Wave 1)
+## 6. Order of work
 
-### Wave 0 — Full Isolation, Verified DAG & Executable v1 Behavioral Contract
+### Wave 0 (done) — Full Isolation, Verified DAG & Executable v1 Behavioral Contract
 - Create clean `v2` branch/worktree; implement and **grep-audit** `sublimite-v2` namespace isolation across `OS_APP_DATA`, `OS_APP_CONFIG`, `config/runtime.c`, and `ipc_posix.c` (abstract + filesystem leaf).
 - Stand up 5-layer GNU Make (`mk/layers.mk`, `mk/grammars.mk`), `--whole-archive` per-layer link checks, per-module include-DAG checker, `#include "*.c"` ban, and tiered `make check` skeleton.
 - **Build & run the Executable v1 Behavioral Contract Suite** under a **disposable isolated v1 profile/IPC dir** (`XDG_DATA_HOME`, `XDG_CONFIG_HOME`, `XDG_RUNTIME_DIR`, `ipc_isolation.h:56`) using v1's existing tools (`keyinject`, `journal_replay`, `replay`, save-kill hook, Wayland clipboard fixture, plus a tiny headless cell inspector if needed):
   - Covers session 16–27 daily-use regressions (wrapped Return, Ctrl+S with Find Results open, over-capacity restore prioritizing unsaved tabs, PDF blank-glyph, occupied-bulk large navigation) **GREEN on v1**.
   - Records explicit expected-failure specs for known v1 bugs that v2 must pass (post-rename save conflict, `LINEIDX_EDIT_MAX_CHUNKS` >32 MiB delete+undo). Wayland clipboard copy is green on v1 since `73beeb4` (mock-verified; real check in Wave 2); the 17-leaf `piece` root collapse is not reproduced (docs/decisions/wave0-plan-amendments.md).
 
-### Wave 1 — Walking Skeleton Vertical Slice #1 (Headless Crash-Safe Editor)
-- **Order (amended A10):** `L0`/`L1` harvest beads start once the Wave 0 scaffold blockers are closed; `L2`, minimal `L5` and the Wave 1 exit wait for the Wave 0 gate (docs/decisions/wave0-plan-amendments.md A10).
-- Land `L0 libcore.a` (including generation-validated `os_fault` ids & namespaced `ipc`), `L1 libtext.a` (`scan`, `utf8`, `indent`, `piece`, `undo`, `lineidx`), `L2 libpersist.a` (`file`, `journal`, orthogonal `savectl`, and the real **`edit`** kernel), and minimal non-reentrant `L5 src/app/` (`app_loop`, `app_buffers`, `app_save`, `app_session`).
-- **Wave 1 Exit Gate (real running headless editor!):**
-  - Open file → edit via production `L2 edit` under **live release malloc guard** (`active && count == 0`) → save while typing continues → post-rename foreign-file conflict test → `SIGKILL` at every save step + failed fsync/dirsync → restart and verify exact pre-ack/post-ack recovery oracle.
-  - Failing-then-passing regression tests for concurrent-snapshot checkpoint abort under OOM.
-  - **(amended A13)** Delete and undo of a mapped range of any length copy at most min(length, 16 × spans) ORIGINAL bytes and complete with O(spans) inverse storage (ORIGINAL bytes copied into private inverse storage counted across the pair); fixtures include a one-byte literal and a one-span large range. For a one-span delete and its undo on a mapped range the UI thread reads at most the two partial boundary chunks of ORIGINAL, ≤ 2 × 65,536 = 131,072 B (P), tested by counting mapped bytes read, not by timing. The independent `lineidx` regression stays: the 513-chunk fixture crosses the 512-chunk incremental limit, enters degraded mode, regrows past reserved capacity off path, and adopts only the current revision/epoch. Spec: docs/decisions/wave1-piece-pool.md.
-  - `make check-tsan` green on `work`, `piece`, `journal`, `savectl`, `app_session`.
+### The steps from here on (Tobias, 2026-12-25; they replace Waves 1 to 4)
 
-### Wave 2 — Walking Skeleton Vertical Slice #2 (10 GiB Wrapped GUI + Real Presentation)
-- **First trial (amended A32), before the rest of this wave:** X11 with XShm raster, `font` + `font_async`, `viewport`, `layout`, `tabs`, `app_paint`, thin `cmd` keys, basic find and a close prompt, on the Wave 1 save and recovery path. GL, Wayland and `minimap` follow the trial and remain in the exit gate below.
-- Land `L3 libgfx_plat.a` (`src/plat/plat.h` X11 + Wayland EGL-only + relocated DPI helpers, `render` + shared `render_submit_prep`, `raster` XShm, single measured GL 3.3-compatible direct-cell/TBO path, `font_async` keeping baked ASCII cold-start) and core `L4 libui.a` (`viewport`, unified opaque `layout` with incremental wrap relayout & checkpoints, `tabs`, `minimap`, `app_paint`).
-- **Wave 2 Exit Gate (usable GUI editor!):**
-  - Open a 10 GiB lazy-mapped file in wrapped mode → cold seek + wrapped Return + typing under G1 & live release malloc guard + occupied-bulk navigation (`editor_large_test:1119` equivalent).
-  - Real X11 (GL + XShm raster) and Wayland (EGL) rendering + Wayland clipboard copy/paste + Wayland frame-discard resilience.
+v2 always runs: each step ends in an editor Tobias can try, and no landing breaks it. The gates of the old waves are checks
+inside the step that needs them.
 
-### Wave 3 — Parallel Feature Verticals (Against Proven Wave 1–2 Contracts)
-- Fan out against stabilized Wave 1–2 headers (respecting intra-L4 order `cmd < config`, `find_session < find_panel`):
-  - Unified `find` + `find_session` / `find_panel` / `replace_txn`
-  - `fif` (harvested + O(1) hash dedup + shared meter)
-  - Opaque `hl_session` (budgeted `hl_query_run` + pinned predicates)
-  - `cmd` (`keys`/`menu`/`palette`/`actions.inc`), `config` (parser harvest + settings glue), `dnd`, `app_modal`, `app_status`, full session restore/recovery UI.
+**Step 1, preview.** Open, type, undo, scroll, save and quit in a real X11 window (CPU presentation). No crash recovery, and
+the title says so. Checks: the scripted run of the shipped binary; Law 2 live from key to submit; saved bytes compared.
 
-### Wave 4 — Full Parity, Torture, Migration Drill & Cutover
-- Run **100% of the Wave 0 Behavioral Contract Suite** + `modal_matrix_test` + `dataloss_test` + wrapped randomized torture + `make check-tsan` + `make fuzz-smoke` + `tools/design_shots.sh` visual parity check.
-- A/B measurements vs v1 (`(M)` stamped with power/load): G1 p50/p99, RSS, binary size, cold start, `make check` duration.
-- **One-way v1→v2 journal import & rollback drill** on a copy of Tobias's live profile (verifying unsaved tabs survive and v1 backup stays untouched).
-- Switch `~/.local/bin/sublimite` to v2 only on Tobias's explicit sign-off after live trial use.
+**Step 2, crash recovery.** Kill the running editor in the middle of edits and saves; the text comes back.
+- Beads: 2b-2 recovery, the edit kernel on the real journal, L2-3, savectl, the rest of minimal L5.
+- `SIGKILL` at every save step, failed fsync and dirsync, then restart and compare with the oracle: before the
+  acknowledgement the old or the whole new text, after it the whole new text. The conflict test after the rename.
+- Checkpoint abort under OOM with a reader on an older snapshot. Delete and undo of a mapped range copy at most
+  min(length, 16 x spans) bytes (A13, [piece pool](decisions/wave1-piece-pool.md)). `make check-tsan` on journal, savectl
+  and session.
+
+**Step 3, daily use.** Find, clipboard, close prompt, file conflicts, saving in place when the user does not own the file
+(with a visible notice), and journal rotation. Checks: the v1 behavioural contract cases for these; wrapped Return, cold
+seek and typing in a 10 GiB file under G1 while bulk work is held; the diagnostic inspector and the import of v1's
+journal are written when a check needs them.
+
+**Step 4, the rest.** Highlighting, minimap, find in files, replace, menus and palette, settings, drag and drop, session UI,
+GL 3.3, Wayland with its clipboard and frame discard. Then full v1 parity, torture runs, an A/B against v1 (G1, RSS, binary
+size, cold start), the one-way journal import and its rollback on a copy of Tobias's profile. `~/.local/bin/sublimite`
+switches to v2 only on Tobias's explicit sign-off.
 
 ## Product contract: external replacement during an unsaved session (A23)
 
