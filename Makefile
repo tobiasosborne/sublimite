@@ -252,6 +252,20 @@ $(foreach c,san tsan fuzz,$(eval $(B)/$(c)/src/render/render.o $(B)/$(c)/src/ren
 LDFLAGS_file_test := -Wl,--wrap=os_file_sync,--wrap=os_dir_sync,--wrap=os_fault_register,--wrap=os_rename_at,--wrap=os_fault_poll,--wrap=os_fault_retire,--wrap=os_unmap,--wrap=os_stat_at,--wrap=os_file_pread,--wrap=openat
 $(foreach c,rel san tsan,$(eval $(B)/$(c)/tests/file_test: $(B)/$(c)/src/file/file_test_hooks.o))
 $(foreach c,rel san tsan,$(eval $(B)/$(c)/tests/find_bench_test: $(B)/$(c)/bench/find_bench))
+# savectl (v2-0fv.32): faults at the os and work seams and the file step hooks.
+# Its flat journal double must come ahead of the archives, so it is built as a
+# hooks object, which the link rules place there. savectl_writer_test runs the
+# same scenarios on the landed writer.
+SAVECTL_WRAPS := -Wl,--wrap=os_dir_sync,--wrap=os_file_sync,--wrap=os_stat_path,--wrap=os_rename_at,--wrap=os_file_pread,--wrap=work_submit,--wrap=os_vm_reserve
+savectl_double = $(B)/$(1)/tests/support/savectl_journal_double_test_hooks.o $(B)/$(1)/src/file/file_test_hooks.o
+$(foreach c,rel san tsan,$(eval $(B)/$(c)/tests/savectl_test: $(call savectl_double,$(c))))
+$(foreach c,rel san tsan,$(eval $(B)/$(c)/tests/savectl_writer_test: $(B)/$(c)/src/file/file_test_hooks.o))
+$(B)/rel/tests/law2_savectl_test: $(B)/rel/src/file/file_test_hooks.o
+$(B)/fuzz/savectl_fuzz: $(call savectl_double,fuzz)
+LDFLAGS_savectl_test := $(SAVECTL_WRAPS)
+LDFLAGS_savectl_writer_test := $(SAVECTL_WRAPS),--wrap=os_file_pwrite_once,--wrap=os_file_sync_data
+LDFLAGS_law2_savectl_test := $(LDFLAGS_savectl_writer_test)
+$(B)/fuzz/savectl_fuzz: private LDLIBS += $(SAVECTL_WRAPS)
 # Undo (v2-0fv.8) runs on the real tree (v2-0fv.17). Its suite observes the
 # span/count arrays offered to the batch planner and can refuse a replay step;
 # it shares piece_harness.h, so it links the piece hooks object too.
@@ -353,6 +367,9 @@ $(B)/rel/bench/file_bench: $(B)/rel/bench/file_bench.o $(call libs_of,rel,L2 L1 
 
 $(B)/rel/bench/journal_bench: $(B)/rel/bench/journal_bench.o $(call libs_of,rel,L2 L1 L0)
 	$(CC_RELEASE) $(REL_F) -pthread $^ $(LDLIBS) -o $@
+
+$(B)/rel/bench/savectl_bench: $(B)/rel/bench/savectl_bench.o $(B)/rel/src/file/file_test_hooks.o $(call libs_of,rel,L2 L1 L0)
+	$(CC_RELEASE) $(REL_F) -pthread $^ $(LDFLAGS_savectl_writer_test) $(LDLIBS) -o $@
 
 $(B)/rel/bench/journal_recover_bench: $(B)/rel/bench/journal_recover_bench.o $(call libs_of,rel,L2 L1 L0)
 	$(CC_RELEASE) $(REL_F) -pthread $^ $(LDLIBS) -o $@

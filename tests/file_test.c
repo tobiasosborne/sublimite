@@ -80,7 +80,7 @@ os_err __wrap_os_fault_register(const os_map *v, os_fault_id *o)
 /* EIO / EISDIR: nothing renamed. AWAY: the temp moves to UNCERTAIN_AWAY
  * and EIO is returned, so neither name proves anything (a true
  * uncertain outcome). */
-enum { RENAME_PASS = 0, RENAME_EIO, RENAME_EISDIR, RENAME_AWAY, RENAME_AWAY_BLOCK,
+enum { RENAME_PASS = 0, RENAME_EIO, RENAME_EISDIR, RENAME_AWAY,
        RENAME_FOREIGN, RENAME_BACK, RENAME_EACCES, RENAME_DONE_EIO, RENAME_SWAP,
        RENAME_LINK, RENAME_MUTATE };
 /* v2-4xk: RENAME_LINK hard-links the temp onto the destination (both
@@ -94,7 +94,6 @@ static char rename_tmp_path[4096];
 static _Atomic int rename_inject;
 static _Atomic unsigned calls_rename;
 static char rename_foreign_path[4096];
-static int rename_gate_r = -1;
 static void put_file(const char *path, const void *bytes, size_t n);
 os_err __real_os_rename_at(const os_dir *a, const char *b, const os_dir *c,
                            const char *d, os_rename_mode m);
@@ -144,12 +143,6 @@ os_err __wrap_os_rename_at(const os_dir *a, const char *b, const os_dir *c,
         os_err e = __real_os_rename_at(a, b, c, d, m);
         return e != OS_OK ? e : OS_E_IO;
     }
-    case RENAME_AWAY_BLOCK: {
-        char g;
-        ssize_t n = read(rename_gate_r, &g, 1);
-        (void)n;
-    }
-    /* fall through */
     case RENAME_AWAY:
         (void)__real_os_rename_at(a, b, c, UNCERTAIN_AWAY, OS_RENAME_REPLACE);
         return OS_E_IO;
@@ -320,13 +313,6 @@ static void pump_until(work_pool *p, bool (*cond)(void *), void *ud, const char 
 }
 #define PUMP_UNTIL(p, cond, ud) pump_until((p), (cond), (ud), #cond, __LINE__)
 static bool open_settled(void *ud) { file *f = ud; return file_open_ready(f) || last_msg.kind == FILE_MSG_OPEN_FAILED; }
-static bool prepared_or_done(void *ud)
-{
-    file *f = ud;
-    file_save_phase ph = file_save_phase_of(f);
-    return ph == FILE_SAVE_PREPARED || (ph == FILE_SAVE_IDLE && !file_save_busy(f));
-}
-static bool not_busy(void *ud) { return !file_save_busy((file *)ud); }
 static bool reload_settled(void *ud)
 { (void)ud; return last_msg.kind == FILE_MSG_RELOAD_READY || last_msg.kind == FILE_MSG_RELOAD_FAILED; }
 
@@ -366,6 +352,23 @@ static piece_snapshot *snap_of(piece_tree *t)
     piece_snapshot *s;
     CHECK(piece_snapshot_take(t, &s) == PIECE_OK);
     return s;
+}
+/* One save's file half, on this thread; sv keeps its custody. The jobs
+ * and their hand-overs are savectl's (tests/savectl_test.c). */
+static struct { file_temp tmp; file_save_outcome out; int rc; } sv;
+static void save_prepare(piece_snapshot *s, const char *dest,
+                         const file_expectation *exp, unsigned flags)
+{
+    memset(&sv, 0, sizeof sv);
+    sv.rc = file_temp_prepare(&sv.tmp, dest, s, exp, flags, &sv.out.oserr);
+}
+static void save_publish(void) { sv.rc = file_temp_publish(&sv.tmp, &sv.out); }
+static void save_now(piece_snapshot *s, const char *dest,
+                     const file_expectation *exp, unsigned flags)
+{
+    save_prepare(s, dest, exp, flags);
+    CHECK(sv.rc == FILE_OK);
+    save_publish();
 }
 static void view_eq(const piece_view *v, const char *text)
 {
@@ -699,7 +702,7 @@ static void t_save_sync(void)
     CHECK(file_expectation_observe_path(path, &exp, &oe) == FILE_OK);
     piece_tree *t = text_tree("after the save");
     piece_snapshot *s = snap_of(t);
-    file_test_set_step_hook(NULL, record_step, NULL);
+    file_test_set_step_hook(record_step, NULL);
     memset(steps_seen, 0, sizeof steps_seen);
     /* Typing on the live tree after the snapshot is not in the save. */
     CHECK(piece_replace(t, 0, 0, (const uint8_t *)"XX", 2) == PIECE_OK);
@@ -736,7 +739,7 @@ static void t_save_absent_race(void)
     piece_snapshot *s = snap_of(t);
     file_temp tmp;
     memset(&tmp, 0, sizeof tmp);
-    file_test_set_step_hook(NULL, NULL, NULL);
+    file_test_set_step_hook(NULL, NULL);
     CHECK(file_temp_prepare(&tmp, path, s, &exp, 0, &oe) == FILE_OK);
     CHECK(tmp.state == FILE_TEMP_SYNCED);
     put_file(path, "foreign", 7); /* created between check and rename */
@@ -862,11 +865,11 @@ static void t_save_foreign_after_rename(void)
     file_temp tmp;
     memset(&tmp, 0, sizeof tmp);
     CHECK(file_temp_prepare(&tmp, path, s, &exp, 0, &oe) == FILE_OK);
-    file_test_set_step_hook(NULL, foreign_after_rename, (void *)path);
+    file_test_set_step_hook(foreign_after_rename, (void *)path);
     file_save_outcome out;
     CHECK(file_temp_publish(&tmp, &out) == FILE_ERR_CONFLICT);
     CHECK(out.pub == FILE_PUB_CONFLICT);
-    file_test_set_step_hook(NULL, NULL, NULL);
+    file_test_set_step_hook(NULL, NULL);
     CHECK(file_eq(path, "foreign!", 8)); /* foreign file left alone */
     piece_snapshot_release(s);
     piece_close(t);
@@ -936,113 +939,23 @@ static void t_save_symlink(void)
     CHECK(file_open_tree(&f1, reserve, &t) == FILE_OK);
     CHECK(piece_replace(t, 8, 0, (const uint8_t *)"!", 1) == PIECE_OK);
     piece_snapshot *s = snap_of(t);
-    memset(&last_msg, 0, sizeof last_msg);
-    CHECK(file_save_begin(&f1, s, file_path(&f1), file_baseline(&f1), 0, 5) == FILE_OK);
-    PUMP_UNTIL(&pool, prepared_or_done, &f1);
-    CHECK(file_save_phase_of(&f1) == FILE_SAVE_PREPARED);
-    CHECK(file_save_witness(&f1) != NULL && file_save_witness(&f1)->size == 9);
-    CHECK(file_save_publish(&f1) == FILE_OK);
-    PUMP_UNTIL(&pool, not_busy, &f1);
-    CHECK(last_msg.kind == FILE_MSG_SAVE_DONE && last_msg.status == FILE_OK);
+    save_prepare(s, file_path(&f1), file_baseline(&f1), 0);
+    CHECK(sv.rc == FILE_OK);
+    CHECK(sv.tmp.witness.size == 9);
+    save_publish();
+    CHECK(sv.rc == FILE_OK);
     CHECK(file_eq(real, "real one!", 9));
     struct stat st;
     CHECK(lstat(link, &st) == 0 && S_ISLNK(st.st_mode));
-    CHECK(!file_changed(&f1));
+    file_temp_discard(&sv.tmp);
     piece_snapshot_release(s);
     piece_close(t);
     close_file(&f1);
 }
 
-/* ---- save: async pipeline, blocking, cancel, close ---------------------- */
+/* ---- gates ------------------------------------------------------------- */
 static int gate_r = -1, gate_w = -1;
-static void block_mid_write(void *ctx, int step)
-{
-    (void)ctx;
-    if (step == FILE_STEP_MID_WRITE && gate_r >= 0) {
-        char b;
-        ssize_t n = read(gate_r, &b, 1);
-        (void)n;
-    }
-}
 
-static void t_save_async_cancel_blocked(void)
-{
-    /* Fault-spec integration shape: block a running job, cancel it,
-     * release it; the snapshot's backing survives to physical
-     * acknowledgement and the destination is untouched. */
-    const char *path = ROOT "/save/cancel.txt";
-    static uint8_t big[300000];
-    memset(big, 'q', sizeof big);
-    put_file(path, "small", 5);
-    open_file(&f1, path, 0);
-    piece_tree *t;
-    CHECK(file_open_tree(&f1, reserve, &t) == FILE_OK);
-    CHECK(piece_replace(t, 0, 5, big, sizeof big) == PIECE_OK);
-    piece_snapshot *s = snap_of(t);
-    int fds[2];
-    CHECK(pipe(fds) == 0);
-    gate_r = fds[0];
-    gate_w = fds[1];
-    file_test_set_step_hook(&f1, block_mid_write, NULL);
-    CHECK(file_save_begin(&f1, s, file_path(&f1), file_baseline(&f1), 0, 5) == FILE_OK);
-    /* Let the worker reach the gate, then cancel and release it. */
-    os_sleep_ns(UINT64_C(50000000));
-    file_save_abandon(&f1);
-    CHECK(write(gate_w, "x", 1) == 1);
-    PUMP_UNTIL(&pool, not_busy, &f1);
-    CHECK(file_save_phase_of(&f1) == FILE_SAVE_IDLE);
-    CHECK(file_eq(path, "small", 5));
-    /* The snapshot still reads exactly; close retires cleanly. */
-    CHECK(piece_length(piece_snapshot_view(s)) == sizeof big);
-    piece_snapshot_release(s);
-    piece_close(t);
-    file_test_set_step_hook(&f1, NULL, NULL);
-    close(gate_r);
-    close(gate_w);
-    gate_r = gate_w = -1;
-    close_file(&f1);
-}
-
-static void t_close_while_saving(void)
-{
-    /* Two-phase close never spins: begin returns at once while a save
-     * job is blocked; ready only after the job physically finishes. */
-    const char *path = ROOT "/save/close.txt";
-    static uint8_t big[200000];
-    memset(big, 'w', sizeof big);
-    put_file(path, "tiny", 4);
-    open_file(&f1, path, 0);
-    piece_tree *t;
-    CHECK(file_open_tree(&f1, reserve, &t) == FILE_OK);
-    CHECK(piece_replace(t, 0, 4, big, sizeof big) == PIECE_OK);
-    piece_snapshot *s = snap_of(t);
-    int fds[2];
-    CHECK(pipe(fds) == 0);
-    gate_r = fds[0];
-    gate_w = fds[1];
-    file_test_set_step_hook(&f1, block_mid_write, NULL);
-    CHECK(file_save_begin(&f1, s, file_path(&f1), file_baseline(&f1), 0, 5) == FILE_OK);
-    os_sleep_ns(UINT64_C(50000000));
-    uint64_t before = os_now_ns();
-    file_close_begin(&f1);
-    CHECK(os_now_ns() - before < UINT64_C(1000000000)); /* (E) generous: begin must not wait */
-    bool blocked_ready = file_close_ready(&f1);
-    CHECK(write(gate_w, "x", 1) == 1);
-    uint64_t deadline = os_now_ns() + UINT64_C(10000000000);
-    while (!file_close_ready(&f1)) {
-        work_mailbox_drain(&pool, on_msg, NULL);
-        CHECK(os_now_ns() < deadline);
-        os_sleep_ns(UINT64_C(1000000));
-    }
-    (void)blocked_ready; /* may already be true if the job raced ahead */
-    file_close_finish(&f1);
-    CHECK(file_eq(path, "tiny", 4));
-    piece_snapshot_release(s);
-    piece_close(t);
-    close(gate_r);
-    close(gate_w);
-    gate_r = gate_w = -1;
-}
 
 static void t_source_lease(void)
 {
@@ -1143,22 +1056,50 @@ static void wait_entered(void)
 }
 static bool open_failed(void *ud) { (void)ud; return last_msg.kind == FILE_MSG_OPEN_FAILED; }
 static bool prefix_seen(void *ud) { return file_prefix_ready((file *)ud) || last_msg.kind == FILE_MSG_OPEN_FAILED; }
-static bool save_done(void *ud) { return !file_save_busy((file *)ud) && last_msg.kind == FILE_MSG_SAVE_DONE; }
-static void save_prepare(file *f, piece_snapshot *s, const char *dest,
-                         const file_expectation *exp, unsigned flags)
+
+/* A cancelled prepare job stops at the next run of the snapshot, leaves
+ * no temp and no descriptor, and says so. */
+static struct { file_temp tmp; piece_snapshot *s; const char *path; file_expectation exp; int rc; } pj;
+static void prepare_job(work_ctx *c)
 {
-    memset(&last_msg, 0, sizeof last_msg);
-    CHECK(file_save_begin(f, s, dest, exp, flags, 5) == FILE_OK);
-    PUMP_UNTIL(&pool, prepared_or_done, f);
+    os_err oe = OS_OK;
+    pj.rc = file_temp_prepare_job(&pj.tmp, pj.path, pj.s, &pj.exp, 0, c, &oe);
 }
-static void save_async(file *f, piece_snapshot *s, const char *dest,
-                       const file_expectation *exp, unsigned flags)
+static bool job_done(void *ud) { return work_handle_finished(&pool, *(work_handle *)ud); }
+static void t_prepare_job_cancel(void)
 {
-    save_prepare(f, s, dest, exp, flags);
-    CHECK(file_save_phase_of(f) == FILE_SAVE_PREPARED);
-    memset(&last_msg, 0, sizeof last_msg);
-    CHECK(file_save_publish(f) == FILE_OK);
-    PUMP_UNTIL(&pool, save_done, f);
+    const char *dir = ROOT "/cancel", *path = ROOT "/cancel/c.txt";
+    put_file(path, "small", 5);
+    unlink_temps(dir);
+    piece_tree *t = text_tree("one run");
+    /* (P) an insert in the middle leaves three pieces, so a poll follows
+     * the half that fires MID_WRITE. */
+    static uint8_t big[300000];
+    memset(big, 'q', sizeof big);
+    CHECK(piece_replace(t, 3, 0, big, sizeof big) == PIECE_OK);
+    memset(&pj, 0, sizeof pj);
+    pj.s = snap_of(t);
+    pj.path = path;
+    os_err oe;
+    CHECK(file_expectation_observe_path(path, &pj.exp, &oe) == FILE_OK);
+    int fds0 = count_fds();
+    open_gate();
+    hook_target = FILE_STEP_MID_WRITE;
+    file_test_set_step_hook(block_at_step, NULL);
+    work_job j = { .fn = prepare_job, .arg = NULL, .generation = 0, .cls = WORK_BULK };
+    work_handle h = work_submit(&pool, j);
+    CHECK(h.epoch != 0);
+    wait_entered();
+    work_cancel(&pool, h);
+    CHECK(write(gate_w, "x", 1) == 1);
+    PUMP_UNTIL(&pool, job_done, &h);
+    CHECK(pj.rc == FILE_ERR_CANCELLED && pj.tmp.state == FILE_TEMP_DONE);
+    file_test_set_step_hook(NULL, NULL);
+    close_gate();
+    CHECK(count_temps(dir) == 0 && count_fds() == fds0);
+    CHECK(file_eq(path, "small", 5));
+    piece_snapshot_release(pj.s);
+    piece_close(t);
 }
 
 /* MF1: the prefix the UI borrowed at PREFIX_READY dies with a failed
@@ -1226,25 +1167,8 @@ static void t_r2_uncertain_rename(void)
     CHECK(count_fds() == fds0);
     CHECK(file_eq(away, "uncertain", 9)); /* no authority to unlink after it */
     CHECK(unlink(away) == 0);
-    /* The asynchronous object: custody stays reachable for discard. */
-    open_file(&f1, path, 0);
-    fds0 = count_fds();
-    atomic_store(&rename_inject, RENAME_AWAY);
-    save_async(&f1, s, file_path(&f1), file_baseline(&f1), 0);
-    CHECK(last_msg.status == FILE_ERR_IO && last_msg.mode == FILE_PUB_RENAME_UNCERTAIN);
-    CHECK(file_save_phase_of(&f1) == FILE_SAVE_HELD); /* custody reachable */
-    CHECK(file_save_begin(&f1, s, file_path(&f1), file_baseline(&f1), 0, 5) == FILE_ERR_BUSY);
-    file_save_abandon(&f1);
-    CHECK(!file_save_busy(&f1) && file_save_phase_of(&f1) == FILE_SAVE_IDLE);
-    CHECK(count_fds() == fds0);
-    CHECK(file_eq(away, "uncertain", 9));
-    CHECK(unlink(away) == 0);
-    file_expectation now = *file_baseline(&f1);
-    save_async(&f1, s, file_path(&f1), &now, 0);
-    CHECK(last_msg.status == FILE_OK && file_eq(path, "uncertain", 9));
     piece_snapshot_release(s);
     piece_close(t);
-    close_file(&f1);
     CHECK(count_temps(dir) == 0);
 }
 
@@ -1291,70 +1215,6 @@ static void t_r2_close_after_dropped_result(void)
     while (work_mailbox_pending(&pool)) work_mailbox_drain(&pool, on_msg, NULL);
 }
 
-/* MF4: abandon during publish settles the classified outcome. */
-static void t_r2_abandon_while_publishing(void)
-{
-    const char *dir = ROOT "/r2/abpub";
-    const char *path = ROOT "/r2/abpub/a.txt";
-    put_file(path, "before", 6);
-    unlink_temps(dir);
-    open_file(&f1, path, 0);
-    piece_tree *t;
-    CHECK(file_open_tree(&f1, reserve, &t) == FILE_OK);
-    CHECK(piece_replace(t, 0, 0, (const uint8_t *)"new ", 4) == PIECE_OK);
-    piece_snapshot *s = snap_of(t);
-    save_prepare(&f1, s, file_path(&f1), file_baseline(&f1), 0);
-    CHECK(file_save_phase_of(&f1) == FILE_SAVE_PREPARED);
-    open_gate();
-    hook_target = FILE_STEP_DIR_SYNCED;
-    file_test_set_step_hook(&f1, block_at_step, NULL);
-    CHECK(file_save_publish(&f1) == FILE_OK);
-    wait_entered();
-    file_save_abandon(&f1);
-    CHECK(write(gate_w, "x", 1) == 1);
-    PUMP_UNTIL(&pool, not_busy, &f1);
-    CHECK(file_save_outcome_of(&f1)->pub == FILE_PUB_VERIFIED);
-    CHECK(file_save_phase_of(&f1) == FILE_SAVE_HELD);
-    uint32_t reasons = 0;
-    CHECK(!file_check(&f1, &reasons)); /* our own save is not foreign */
-    CHECK(file_eq(path, "new before", 10));
-    file_save_abandon(&f1);
-    CHECK(file_save_phase_of(&f1) == FILE_SAVE_IDLE);
-    file_test_set_step_hook(&f1, NULL, NULL);
-    close_gate();
-    /* An uncertain rename abandoned in flight keeps its evidence. */
-    int g[2];
-    CHECK(pipe(g) == 0);
-    int fds0 = count_fds();
-    save_prepare(&f1, s, file_path(&f1), file_baseline(&f1), 0);
-    CHECK(file_save_phase_of(&f1) == FILE_SAVE_PREPARED);
-    rename_gate_r = g[0];
-    unsigned renames = atomic_load(&calls_rename);
-    atomic_store(&rename_inject, RENAME_AWAY_BLOCK);
-    CHECK(file_save_publish(&f1) == FILE_OK);
-    uint64_t deadline = os_now_ns() + UINT64_C(20000000000);
-    while (atomic_load(&calls_rename) == renames) {
-        CHECK(os_now_ns() < deadline);
-        os_sleep_ns(UINT64_C(1000000));
-    }
-    file_save_abandon(&f1);
-    CHECK(write(g[1], "x", 1) == 1);
-    PUMP_UNTIL(&pool, not_busy, &f1);
-    CHECK(file_save_outcome_of(&f1)->pub == FILE_PUB_RENAME_UNCERTAIN);
-    CHECK(exists(ROOT "/r2/abpub/" UNCERTAIN_AWAY)); /* evidence kept */
-    file_save_abandon(&f1);
-    CHECK(file_save_phase_of(&f1) == FILE_SAVE_IDLE);
-    CHECK(count_fds() == fds0);
-    CHECK(exists(ROOT "/r2/abpub/" UNCERTAIN_AWAY));
-    CHECK(unlink(ROOT "/r2/abpub/" UNCERTAIN_AWAY) == 0);
-    rename_gate_r = -1;
-    close(g[0]);
-    close(g[1]);
-    piece_snapshot_release(s);
-    piece_close(t);
-    close_file(&f1);
-}
-
 /* MF5: our own verified save leaves the mapped original valid. */
 static void t_r2_validate_after_own_save(void)
 {
@@ -1367,11 +1227,10 @@ static void t_r2_validate_after_own_save(void)
     CHECK(file_backing_validate(&f1, b));
     CHECK(piece_replace(t, 0, 0, (const uint8_t *)"X", 1) == PIECE_OK);
     piece_snapshot *s = snap_of(t);
-    save_async(&f1, s, file_path(&f1), file_baseline(&f1), 0);
-    CHECK(last_msg.status == FILE_OK && last_msg.mode == FILE_PUB_VERIFIED);
+    save_now(s, file_path(&f1), file_baseline(&f1), 0);
+    CHECK(sv.rc == FILE_OK && sv.out.pub == FILE_PUB_VERIFIED);
     CHECK(file_backing_validate(&f1, b)); /* the old bytes are intact */
-    CHECK(!file_check(&f1, NULL));
-    file_save_abandon(&f1);
+    file_temp_discard(&sv.tmp);
     piece_snapshot_release(s);
     piece_close(t);
     close_file(&f1);
@@ -1542,75 +1401,9 @@ static void t_r2_cleanup_paths(void)
     CHECK(file_temp_publish(&tmp, &out) == FILE_ERR_CHANGED && out.pub == FILE_PUB_PRE_RENAME);
     file_temp_discard(&tmp);
     CHECK(count_temps(dir) == 0 && count_fds() == fds0);
-    /* async: abandon after the temp is synced, before its message */
-    open_file(&f1, path, 0);
-    open_gate();
-    fds0 = count_fds();
-    hook_target = FILE_STEP_FSYNCED;
-    file_test_set_step_hook(&f1, block_at_step, NULL);
-    CHECK(file_save_begin(&f1, s, file_path(&f1), file_baseline(&f1), 0, 5) == FILE_OK);
-    wait_entered();
-    file_save_abandon(&f1);
-    CHECK(write(gate_w, "x", 1) == 1);
-    PUMP_UNTIL(&pool, not_busy, &f1);
-    file_save_abandon(&f1); /* settles a finished abandon */
-    CHECK(file_save_phase_of(&f1) == FILE_SAVE_IDLE);
-    CHECK(count_temps(dir) == 0 && count_fds() == fds0);
-    close_gate();
-    /* async: cancel while writing */
-    open_gate();
-    fds0 = count_fds();
-    hook_target = FILE_STEP_MID_WRITE;
-    CHECK(file_save_begin(&f1, s, file_path(&f1), file_baseline(&f1), 0, 5) == FILE_OK);
-    wait_entered();
-    file_save_abandon(&f1);
-    CHECK(write(gate_w, "x", 1) == 1);
-    PUMP_UNTIL(&pool, not_busy, &f1);
-    file_save_abandon(&f1);
-    CHECK(count_temps(dir) == 0 && count_fds() == fds0);
-    close_gate();
-    fds0 -= 2; /* the gate */
-    file_test_set_step_hook(&f1, NULL, NULL);
-    /* close while a synced temp is in custody */
-    save_prepare(&f1, s, file_path(&f1), file_baseline(&f1), 0);
-    CHECK(file_save_phase_of(&f1) == FILE_SAVE_PREPARED);
-    CHECK(count_temps(dir) == 1);
-    close_file(&f1);
-    CHECK(count_temps(dir) == 0);
     CHECK(file_eq(path, "changed", 7));
     piece_snapshot_release(s);
     piece_close(t);
-}
-static void t_r2_barrier_retry_async(void)
-{
-    const char *path = ROOT "/r2/retry/r.txt";
-    put_file(path, "old", 3);
-    open_file(&f1, path, 0);
-    piece_tree *t;
-    CHECK(file_open_tree(&f1, reserve, &t) == FILE_OK);
-    CHECK(piece_replace(t, 3, 0, (const uint8_t *)"+new", 4) == PIECE_OK);
-    piece_snapshot *s = snap_of(t);
-    unsigned renames = atomic_load(&calls_rename);
-    fail_dir_sync = 1;
-    save_async(&f1, s, file_path(&f1), file_baseline(&f1), 0);
-    FIRED();
-    CHECK(last_msg.status == FILE_ERR_DIRSYNC && last_msg.mode == FILE_PUB_INSTALLED_UNSYNCED);
-    CHECK(file_save_phase_of(&f1) == FILE_SAVE_UNSYNCED);
-    uint64_t inode = file_save_outcome_of(&f1)->installed.stat.id.index[0];
-    memset(&last_msg, 0, sizeof last_msg);
-    CHECK(file_save_retry_barrier(&f1) == FILE_OK);
-    PUMP_UNTIL(&pool, save_done, &f1);
-    CHECK(last_msg.status == FILE_OK && last_msg.mode == FILE_PUB_VERIFIED);
-    CHECK(atomic_load(&calls_rename) == renames + 1); /* never renamed again */
-    CHECK(file_save_outcome_of(&f1)->installed.stat.id.index[0] == inode);
-    CHECK(file_eq(path, "old+new", 7));
-    /* VERIFIED adopted the installed baseline. */
-    CHECK(file_baseline(&f1)->stat.id.index[0] == inode);
-    CHECK(!file_check(&f1, NULL));
-    file_save_abandon(&f1);
-    piece_snapshot_release(s);
-    piece_close(t);
-    close_file(&f1);
 }
 static void t_r2_check_fault_poll(void)
 {
@@ -1644,57 +1437,12 @@ static void t_r2_source_validation(void)
     file_expectation exp;
     os_err oe;
     CHECK(file_expectation_observe_path(path, &exp, &oe) == FILE_OK);
-    save_prepare(&f1, s, file_path(&f1), &exp, FILE_SAVE_FORCE);
-    CHECK(last_msg.kind == FILE_MSG_SAVE_DONE && last_msg.status == FILE_ERR_SOURCE);
+    save_prepare(s, file_path(&f1), &exp, FILE_SAVE_FORCE);
+    CHECK(sv.rc == FILE_ERR_SOURCE);
     CHECK(file_eq(path, "FOREIGN-BYTE", 12));
     piece_snapshot_release(s);
     piece_close(t);
     close_file(&f1);
-}
-static void t_r2_mapped_cancel_lease(void)
-{
-    /* Fault-spec integration row on a MAPPED open: block the running
-     * save, drop every other owner, cancel, release; the backing
-     * survives to physical acknowledgement, then retires exactly once. */
-    const char *path = ROOT "/r2/lease.txt";
-    static uint8_t body[65536];
-    memset(body, 'm', sizeof body);
-    put_file(path, body, sizeof body);
-    calls_register = 0;
-    open_file(&f1, path, 1);
-    CHECK(calls_register == 1 && file_open_mode(&f1) == FILE_MODE_MMAP);
-    piece_tree *t;
-    CHECK(file_open_tree(&f1, reserve, &t) == FILE_OK);
-    const piece_backing *b = piece_view_backing(piece_tree_view(t));
-    os_fault_id fid = b->fault;
-    atomic_store(&watch_gen, fid.gen);
-    atomic_store(&watch_addr, (uintptr_t)b->bytes);
-    atomic_store(&watched_retires, 0);
-    atomic_store(&watched_unmaps, 0);
-    CHECK(piece_replace(t, 0, 0, (const uint8_t *)"!", 1) == PIECE_OK);
-    piece_snapshot *s = snap_of(t);
-    open_gate();
-    hook_target = FILE_STEP_MID_WRITE;
-    file_test_set_step_hook(&f1, block_at_step, NULL);
-    CHECK(file_save_begin(&f1, s, file_path(&f1), file_baseline(&f1), 0, 5) == FILE_OK);
-    wait_entered();
-    piece_snapshot_release(s);
-    piece_close(t);
-    file_close_begin(&f1); /* cancels the blocked job */
-    CHECK(!file_close_ready(&f1));
-    uint64_t epoch = 9;
-    CHECK(os_fault_poll(fid, &epoch) == OS_OK && epoch == 0);
-    CHECK(atomic_load(&watched_retires) == 0 && atomic_load(&watched_unmaps) == 0);
-    CHECK(write(gate_w, "x", 1) == 1);
-    PUMP_UNTIL(&pool, close_ready_cond, &f1);
-    CHECK(atomic_load(&watched_retires) == 0 && atomic_load(&watched_unmaps) == 0);
-    file_close_finish(&f1);
-    CHECK(atomic_load(&watched_retires) == 1 && atomic_load(&watched_unmaps) == 1);
-    CHECK(os_fault_poll(fid, &epoch) == OS_E_NOENT);
-    CHECK(file_eq(path, body, sizeof body));
-    atomic_store(&watch_gen, 0);
-    atomic_store(&watch_addr, 0);
-    close_gate();
 }
 
 /* ---- round 3 (re-check docs/reviews/wave1-L2-1-opus-recheck.md) -------- */
@@ -1885,15 +1633,6 @@ static void t_r3_rename_not_performed(void)
         CHECK(out.pub == FILE_PUB_PRE_RENAME && out.oserr == errs[i]);
         CHECK(tmp.state == FILE_TEMP_DONE);
         CHECK(count_temps(dir) == 0 && count_fds() == fds0 && file_eq(path, "old", 3));
-        /* asynchronous: SAVE_DONE leaves IDLE and no temp */
-        open_file(&f1, path, 0);
-        atomic_store(&rename_inject, injects[i]);
-        save_async(&f1, s, file_path(&f1), file_baseline(&f1), 0);
-        CHECK(last_msg.status == FILE_ERR_IO && last_msg.mode == FILE_PUB_PRE_RENAME);
-        CHECK(file_save_phase_of(&f1) == FILE_SAVE_IDLE && count_temps(dir) == 0);
-        CHECK(!file_check(&f1, NULL));
-        close_file(&f1);
-        CHECK(count_fds() == fds0);
     }
     piece_snapshot_release(s);
     piece_close(t);
@@ -1947,26 +1686,22 @@ static void t_r3_source_conflict(void)
         const piece_backing *bk = piece_view_backing(piece_tree_view(t));
         CHECK(piece_replace(t, 10, 0, (const uint8_t *)"+", 1) == PIECE_OK);
         piece_snapshot *s = snap_of(t);
-        save_prepare(&f1, s, file_path(&f1), file_baseline(&f1), 0);
-        CHECK(file_save_phase_of(&f1) == FILE_SAVE_PREPARED);
+        save_prepare(s, file_path(&f1), file_baseline(&f1), 0);
+        CHECK(sv.rc == FILE_OK);
         r3_hook_link = b;
         r3_hook_op = op;
-        file_test_set_step_hook(&f1, r3_renamed_hook, NULL);
+        file_test_set_step_hook(r3_renamed_hook, NULL);
         unsigned syncs = calls_dir_sync;
-        memset(&last_msg, 0, sizeof last_msg);
-        CHECK(file_save_publish(&f1) == FILE_OK);
-        PUMP_UNTIL(&pool, save_done, &f1);
-        file_test_set_step_hook(&f1, NULL, NULL);
-        CHECK(last_msg.status == FILE_ERR_SOURCE && last_msg.mode == FILE_PUB_CONFLICT);
+        save_publish();
+        file_test_set_step_hook(NULL, NULL);
+        CHECK(sv.rc == FILE_ERR_SOURCE && sv.out.pub == FILE_PUB_CONFLICT);
         CHECK(calls_dir_sync == syncs + 1); /* the barrier was not skipped */
-        CHECK(file_save_phase_of(&f1) == FILE_SAVE_HELD);
+        CHECK(sv.tmp.state == FILE_TEMP_HELD);
         CHECK(!file_backing_validate(&f1, bk));
-        memset(&last_msg, 0, sizeof last_msg);
-        CHECK(file_save_retry_barrier(&f1) == FILE_OK);
-        PUMP_UNTIL(&pool, save_done, &f1);
-        CHECK(last_msg.mode == FILE_PUB_CONFLICT); /* never VERIFIED */
+        sv.rc = file_temp_retry_barrier(&sv.tmp, &sv.out);
+        CHECK(sv.out.pub == FILE_PUB_CONFLICT); /* never VERIFIED */
         CHECK(!file_backing_validate(&f1, bk));
-        file_save_abandon(&f1);
+        file_temp_discard(&sv.tmp);
         piece_snapshot_release(s);
         piece_close(t);
         close_file(&f1);
@@ -1985,65 +1720,17 @@ static void t_r3_rebaseline_needs_baseline(void)
     const piece_backing *bk = piece_view_backing(piece_tree_view(t));
     CHECK(piece_replace(t, 0, 0, (const uint8_t *)">", 1) == PIECE_OK);
     piece_snapshot *s = snap_of(t);
-    save_prepare(&f1, s, file_path(&f1), file_baseline(&f1), FILE_SAVE_FORCE);
-    CHECK(file_save_phase_of(&f1) == FILE_SAVE_PREPARED);
+    save_prepare(s, file_path(&f1), file_baseline(&f1), FILE_SAVE_FORCE);
+    CHECK(sv.rc == FILE_OK);
     struct stat st;
     CHECK(stat(path, &st) == 0);
     int fd = open(path, O_WRONLY);
     CHECK(fd >= 0 && write(fd, "CCCCCCCCCC", 10) == 10 && close(fd) == 0);
     restore_mtime(path, &st);
-    memset(&last_msg, 0, sizeof last_msg);
-    CHECK(file_save_publish(&f1) == FILE_OK);
-    PUMP_UNTIL(&pool, save_done, &f1);
-    CHECK(last_msg.mode == FILE_PUB_VERIFIED); /* the destination is ours */
+    save_publish();
+    CHECK(sv.out.pub == FILE_PUB_VERIFIED); /* the destination is ours */
     CHECK(!file_backing_validate(&f1, bk));    /* the source is not */
-    file_save_abandon(&f1);
-    piece_snapshot_release(s);
-    piece_close(t);
-    close_file(&f1);
-}
-
-/* Item 4c: a relative destination naming the file's own path adopts the
- * installed baseline like the canonical one. */
-static void t_r3_relative_own_path(void)
-{
-    const char *rel = ROOT "/r3/rel.txt";
-    put_file(rel, "rel", 3);
-    open_file(&f1, rel, 0);
-    CHECK(strcmp(file_path(&f1), rel) != 0); /* canonical differs from rel */
-    piece_tree *t;
-    CHECK(file_open_tree(&f1, reserve, &t) == FILE_OK);
-    CHECK(piece_replace(t, 3, 0, (const uint8_t *)"+", 1) == PIECE_OK);
-    piece_snapshot *s = snap_of(t);
-    save_async(&f1, s, rel, file_baseline(&f1), 0);
-    CHECK(last_msg.status == FILE_OK && last_msg.mode == FILE_PUB_VERIFIED);
-    CHECK(file_baseline(&f1)->stat.id.index[0] == file_save_outcome_of(&f1)->installed.stat.id.index[0]);
-    CHECK(!file_check(&f1, NULL));
-    file_save_abandon(&f1);
-    piece_snapshot_release(s);
-    piece_close(t);
-    close_file(&f1);
-}
-
-/* X14: a verified save to another path leaves this file's baseline. */
-static void t_r3_saveas_keeps_baseline(void)
-{
-    const char *path = ROOT "/r3/mine.txt", *other = ROOT "/r3/other.txt";
-    put_file(path, "mine", 4);
-    (void)unlink(other);
-    open_file(&f1, path, 0);
-    file_expectation before = *file_baseline(&f1);
-    piece_tree *t;
-    CHECK(file_open_tree(&f1, reserve, &t) == FILE_OK);
-    piece_snapshot *s = snap_of(t);
-    file_expectation absent;
-    os_err oe;
-    CHECK(file_expectation_observe_path(other, &absent, &oe) == FILE_OK);
-    save_async(&f1, s, other, &absent, 0);
-    CHECK(last_msg.status == FILE_OK && last_msg.mode == FILE_PUB_VERIFIED);
-    CHECK(memcmp(file_baseline(&f1), &before, sizeof before) == 0);
-    CHECK(!file_check(&f1, NULL));
-    file_save_abandon(&f1);
+    file_temp_discard(&sv.tmp);
     piece_snapshot_release(s);
     piece_close(t);
     close_file(&f1);
@@ -2055,7 +1742,7 @@ static int r3_tamper_seen;
 static void r3_tamper_cb(const work_msg *m, void *ud)
 {
     (void)ud;
-    if (m->kind == FILE_MSG_SAVE_PREPARED && !r3_tamper_seen) {
+    if (m->kind == FILE_MSG_OPEN_READY && !r3_tamper_seen) {
         file_msg out;
         work_msg x = *m;
         x.epoch_++;
@@ -2071,23 +1758,18 @@ static void t_r3_decode_identity(void)
 {
     const char *path = ROOT "/r3/decode.txt";
     put_file(path, "decode", 6);
-    open_file(&f1, path, 0);
-    piece_tree *t;
-    CHECK(file_open_tree(&f1, reserve, &t) == FILE_OK);
-    piece_snapshot *s = snap_of(t);
     r3_tamper_seen = 0;
+    memset(&f1, 0, sizeof f1);
     memset(&last_msg, 0, sizeof last_msg);
-    CHECK(file_save_begin(&f1, s, file_path(&f1), file_baseline(&f1), 0, 5) == FILE_OK);
+    file_open_opts opts = { .copy_threshold = 0, .generation = 7 };
+    CHECK(file_open_begin(&f1, &pool, path, &opts) == FILE_OK);
     uint64_t deadline = os_now_ns() + UINT64_C(20000000000);
-    while (file_save_phase_of(&f1) != FILE_SAVE_PREPARED) {
+    while (!file_open_ready(&f1)) {
         work_mailbox_drain(&pool, r3_tamper_cb, NULL);
         CHECK(os_now_ns() < deadline);
         os_sleep_ns(UINT64_C(1000000));
     }
     CHECK(r3_tamper_seen);
-    file_save_abandon(&f1);
-    piece_snapshot_release(s);
-    piece_close(t);
     close_file(&f1);
 }
 
@@ -2160,10 +1842,10 @@ static void t_r3_installed_touched(void)
     CHECK(file_temp_prepare(&tmp, path, s, &exp, 0, &oe) == FILE_OK);
     r3_hook_link = path;
     r3_hook_op = R3_TOUCH_DEST;
-    file_test_set_step_hook(NULL, r3_renamed_hook, NULL);
+    file_test_set_step_hook(r3_renamed_hook, NULL);
     file_save_outcome out;
     CHECK(file_temp_publish(&tmp, &out) == FILE_ERR_CONFLICT && out.pub == FILE_PUB_CONFLICT);
-    file_test_set_step_hook(NULL, NULL, NULL);
+    file_test_set_step_hook(NULL, NULL);
     file_temp_discard(&tmp);
     piece_snapshot_release(s);
     piece_close(t);
@@ -2220,6 +1902,14 @@ static void r4_foreign_atomic_save(const char *path, const char *text)
     put_file(tmp, text, strlen(text));
     CHECK(rename(tmp, path) == 0);
 }
+/* Prepare compares only the inode (file.h). Held open, the one expected
+ * cannot be freed, and no later file gets its number. */
+static int hold_inode(const char *path)
+{
+    int fd = open(path, O_RDONLY);
+    CHECK(fd >= 0);
+    return fd;
+}
 static void t_r4_copy_after_foreign_save(void)
 {
     const char *path = ROOT "/r4/copy.txt", *as = ROOT "/r4/copy-as.txt";
@@ -2235,30 +1925,32 @@ static void t_r4_copy_after_foreign_save(void)
     r4_foreign_atomic_save(path, "foreign one");
     CHECK(file_check(&f1, NULL));
     CHECK(file_resolve_keep(&f1) == FILE_OK);
-    save_async(&f1, s, file_path(&f1), file_baseline(&f1), 0);
-    CHECK(last_msg.status == FILE_OK && last_msg.mode == FILE_PUB_VERIFIED);
+    int held = hold_inode(path); /* the baseline from here on */
+    save_now(s, file_path(&f1), file_baseline(&f1), 0);
+    CHECK(sv.rc == FILE_OK && sv.out.pub == FILE_PUB_VERIFIED);
     CHECK(file_eq(path, "edited original", 15));
-    file_save_abandon(&f1);
+    file_temp_discard(&sv.tmp);
     /* Save with FORCE, over a second foreign save nobody kept. */
     r4_foreign_atomic_save(path, "foreign two");
-    save_async(&f1, s, file_path(&f1), file_baseline(&f1), FILE_SAVE_FORCE);
-    CHECK(last_msg.status == FILE_OK && last_msg.mode == FILE_PUB_VERIFIED);
+    save_now(s, file_path(&f1), file_baseline(&f1), FILE_SAVE_FORCE);
+    CHECK(sv.rc == FILE_OK && sv.out.pub == FILE_PUB_VERIFIED);
     CHECK(file_eq(path, "edited original", 15));
-    file_save_abandon(&f1);
+    file_temp_discard(&sv.tmp);
     /* Save As to a fresh name. */
     r4_foreign_atomic_save(path, "foreign three");
     file_expectation absent;
     os_err oe;
     CHECK(file_expectation_observe_path(as, &absent, &oe) == FILE_OK && absent.presence == FILE_ABSENT);
-    save_async(&f1, s, as, &absent, 0);
-    CHECK(last_msg.status == FILE_OK && last_msg.mode == FILE_PUB_VERIFIED);
+    save_now(s, as, &absent, 0);
+    CHECK(sv.rc == FILE_OK && sv.out.pub == FILE_PUB_VERIFIED);
     CHECK(file_eq(as, "edited original", 15));
-    file_save_abandon(&f1);
+    file_temp_discard(&sv.tmp);
     /* The destination expectation still protects what is overwritten. */
     r4_foreign_atomic_save(path, "foreign four");
-    save_prepare(&f1, s, file_path(&f1), file_baseline(&f1), 0);
-    CHECK(last_msg.kind == FILE_MSG_SAVE_DONE && last_msg.status == FILE_ERR_CHANGED);
+    save_prepare(s, file_path(&f1), file_baseline(&f1), 0);
+    CHECK(sv.rc == FILE_ERR_CHANGED);
     CHECK(file_eq(path, "foreign four", 12));
+    CHECK(close(held) == 0);
     piece_snapshot_release(s);
     piece_close(t);
     close_file(&f1);
@@ -2281,8 +1973,8 @@ static void t_r4_mapped_still_refuses(void)
     file_expectation absent;
     os_err oe;
     CHECK(file_expectation_observe_path(as, &absent, &oe) == FILE_OK);
-    save_prepare(&f1, s, as, &absent, 0);
-    CHECK(last_msg.kind == FILE_MSG_SAVE_DONE && last_msg.status == FILE_ERR_SOURCE);
+    save_prepare(s, as, &absent, 0);
+    CHECK(sv.rc == FILE_ERR_SOURCE);
     CHECK(!exists(as));
     piece_snapshot_release(s);
     piece_close(t);
@@ -2379,24 +2071,18 @@ static void t_r5_copy_keep_sticks(void)
         piece_tree *t;
         CHECK(file_open_tree(&f1, reserve, &t) == FILE_OK);
         CHECK(piece_replace(t, 0, 0, (const uint8_t *)"kept ", 5) == PIECE_OK);
-        piece_snapshot *s = snap_of(t);
         CHECK(!file_check(&f1, NULL));
         r5_foreign_change(path, op, 0);
         CHECK(file_check(&f1, NULL));
         CHECK(file_resolve_keep(&f1) == FILE_OK);
         uint32_t reasons = 0xffu;
         CHECK(!file_check(&f1, &reasons) && reasons == FILE_CHG_NONE); /* Keep sticks */
-        save_async(&f1, s, file_path(&f1), file_baseline(&f1), 0);
-        CHECK(last_msg.status == FILE_OK && last_msg.mode == FILE_PUB_VERIFIED);
-        file_save_abandon(&f1);
-        CHECK(!file_check(&f1, NULL)); /* and stays clean after a save */
         /* Not deaf: a second foreign change at the path is reported. */
         r5_foreign_change(path, op, 1);
         reasons = 0;
         CHECK(file_check(&f1, &reasons) && reasons != FILE_CHG_NONE);
         CHECK(file_resolve_keep(&f1) == FILE_OK);
         CHECK(!file_check(&f1, NULL));
-        piece_snapshot_release(s);
         piece_close(t);
         close_file(&f1);
     }
@@ -2481,19 +2167,16 @@ static void t_r5_copy_pair(void)
     CHECK(file_open_tree(&f1, reserve, &t) == FILE_OK);
     CHECK(piece_replace(t, 10, 0, (const uint8_t *)"+", 1) == PIECE_OK);
     piece_snapshot *s = snap_of(t);
-    save_prepare(&f1, s, file_path(&f1), file_baseline(&f1), 0);
-    CHECK(file_save_phase_of(&f1) == FILE_SAVE_PREPARED);
+    save_prepare(s, file_path(&f1), file_baseline(&f1), 0);
+    CHECK(sv.rc == FILE_OK);
     r3_hook_link = b;
     r3_hook_op = R3_GROW;
-    file_test_set_step_hook(&f1, r3_renamed_hook, NULL);
-    memset(&last_msg, 0, sizeof last_msg);
-    CHECK(file_save_publish(&f1) == FILE_OK);
-    PUMP_UNTIL(&pool, save_done, &f1);
-    file_test_set_step_hook(&f1, NULL, NULL);
-    CHECK(last_msg.status == FILE_OK && last_msg.mode == FILE_PUB_VERIFIED);
+    file_test_set_step_hook(r3_renamed_hook, NULL);
+    save_publish();
+    file_test_set_step_hook(NULL, NULL);
+    CHECK(sv.rc == FILE_OK && sv.out.pub == FILE_PUB_VERIFIED);
     CHECK(file_eq(a, "AAAAAAAAAA+", 11));
-    CHECK(!file_check(&f1, NULL));
-    file_save_abandon(&f1);
+    file_temp_discard(&sv.tmp);
     piece_snapshot_release(s);
     piece_close(t);
     close_file(&f1);
@@ -2516,18 +2199,16 @@ static void t_r5_mapped_saveas_pair(void)
     file_expectation other;
     os_err oe;
     CHECK(file_expectation_observe_path(as, &other, &oe) == FILE_OK && other.presence == FILE_PRESENT);
-    save_prepare(&f1, s, as, &other, 0);
-    CHECK(file_save_phase_of(&f1) == FILE_SAVE_PREPARED);
+    save_prepare(s, as, &other, 0);
+    CHECK(sv.rc == FILE_OK);
     r3_hook_link = a; /* the source's mtime moves inside the window */
     r3_hook_op = R3_TOUCH_DEST;
-    file_test_set_step_hook(&f1, r3_renamed_hook, NULL);
-    memset(&last_msg, 0, sizeof last_msg);
-    CHECK(file_save_publish(&f1) == FILE_OK);
-    PUMP_UNTIL(&pool, save_done, &f1);
-    file_test_set_step_hook(&f1, NULL, NULL);
-    CHECK(last_msg.status == FILE_OK && last_msg.mode == FILE_PUB_VERIFIED);
+    file_test_set_step_hook(r3_renamed_hook, NULL);
+    save_publish();
+    file_test_set_step_hook(NULL, NULL);
+    CHECK(sv.rc == FILE_OK && sv.out.pub == FILE_PUB_VERIFIED);
     CHECK(file_eq(as, "mapped source", 13));
-    file_save_abandon(&f1);
+    file_temp_discard(&sv.tmp);
     piece_snapshot_release(s);
     piece_close(t);
     close_file(&f1);
@@ -2836,25 +2517,23 @@ static void t_x_sides(void)
     CHECK(file_open_tree(&f1, reserve, &t) == FILE_OK);
     CHECK(piece_replace(t, 10, 0, (const uint8_t *)"+", 1) == PIECE_OK);
     piece_snapshot *s = snap_of(t);
-    save_prepare(&f1, s, file_path(&f1), file_baseline(&f1), 0);
-    CHECK(file_save_phase_of(&f1) == FILE_SAVE_PREPARED);
+    save_prepare(s, file_path(&f1), file_baseline(&f1), 0);
+    CHECK(sv.rc == FILE_OK);
     r3_hook_link = b;
     r3_hook_op = R3_GROW;
-    file_test_set_step_hook(&f1, r3_renamed_hook, NULL);
-    memset(&last_msg, 0, sizeof last_msg);
-    CHECK(file_save_publish(&f1) == FILE_OK);
-    PUMP_UNTIL(&pool, save_done, &f1);
-    file_test_set_step_hook(&f1, NULL, NULL);
-    int pub_source = last_msg.status;
-    CHECK(last_msg.mode == FILE_PUB_CONFLICT);
+    file_test_set_step_hook(r3_renamed_hook, NULL);
+    save_publish();
+    file_test_set_step_hook(NULL, NULL);
+    int pub_source = sv.rc;
+    CHECK(sv.out.pub == FILE_PUB_CONFLICT);
     /* verify, source side: the destination is ours, the source is not */
     file_expectation inst;
     uint32_t pcrc = 0;
     os_err oe = OS_OK;
     memset(&inst, 0, sizeof inst);
-    int verify_source = file_temp_verify(&f1.save_temp, &inst, &pcrc, &oe);
+    int verify_source = file_temp_verify(&sv.tmp, &inst, &pcrc, &oe);
     CHECK(inst.presence == FILE_PRESENT); /* the destination side verified */
-    file_save_abandon(&f1);
+    file_temp_discard(&sv.tmp);
     /* prepare, source side: the mapped original rewritten in place */
     struct stat st;
     CHECK(stat(a, &st) == 0);
@@ -2865,9 +2544,8 @@ static void t_x_sides(void)
     s = snap_of(t);
     file_expectation now;
     CHECK(file_expectation_observe_path(a, &now, &oe) == FILE_OK);
-    save_prepare(&f1, s, a, &now, FILE_SAVE_FORCE);
-    CHECK(last_msg.kind == FILE_MSG_SAVE_DONE);
-    int prepare_source = last_msg.status;
+    save_prepare(s, a, &now, FILE_SAVE_FORCE);
+    int prepare_source = sv.rc;
     piece_snapshot_release(s);
     piece_close(t);
     close_file(&f1);
@@ -2877,15 +2555,16 @@ static void t_x_sides(void)
     put_file(dpath, "before", 6);
     file_expectation exp;
     CHECK(file_expectation_observe_path(dpath, &exp, &oe) == FILE_OK);
+    int held = hold_inode(dpath);
     piece_tree *t2 = text_tree("our save");
     piece_snapshot *s2 = snap_of(t2);
     file_temp tmp;
     memset(&tmp, 0, sizeof tmp);
     CHECK(file_temp_prepare(&tmp, dpath, s2, &exp, 0, &oe) == FILE_OK);
-    file_test_set_step_hook(NULL, foreign_after_rename, (void *)dpath);
+    file_test_set_step_hook(foreign_after_rename, (void *)dpath);
     file_save_outcome out;
     int pub_dest = file_temp_publish(&tmp, &out);
-    file_test_set_step_hook(NULL, NULL, NULL);
+    file_test_set_step_hook(NULL, NULL);
     CHECK(out.pub == FILE_PUB_CONFLICT);
     int verify_dest = file_temp_verify(&tmp, &inst, &pcrc, &oe);
     file_temp_discard(&tmp);
@@ -2893,6 +2572,7 @@ static void t_x_sides(void)
     memset(&tmp, 0, sizeof tmp);
     int prepare_dest = file_temp_prepare(&tmp, dpath, s2, &exp, 0, &oe);
     file_temp_discard(&tmp);
+    CHECK(close(held) == 0);
     piece_snapshot_release(s2);
     piece_close(t2);
     CHECK(pub_source == FILE_ERR_SOURCE && pub_dest == FILE_ERR_CONFLICT);
@@ -3012,23 +2692,19 @@ static void t_x_pair_lifetime(void)
     CHECK(file_open_tree(&f1, reserve, &t) == FILE_OK);
     CHECK(piece_replace(t, 10, 0, (const uint8_t *)"+", 1) == PIECE_OK);
     piece_snapshot *s = snap_of(t);
-    save_prepare(&f1, s, file_path(&f1), file_baseline(&f1), 0);
-    CHECK(file_save_phase_of(&f1) == FILE_SAVE_PREPARED);
+    save_prepare(s, file_path(&f1), file_baseline(&f1), 0);
+    CHECK(sv.rc == FILE_OK);
     r3_hook_link = b;
     r3_hook_op = R3_GROW;
-    file_test_set_step_hook(&f1, r3_renamed_hook, NULL);
+    file_test_set_step_hook(r3_renamed_hook, NULL);
     fail_dir_sync = 1;
-    memset(&last_msg, 0, sizeof last_msg);
-    CHECK(file_save_publish(&f1) == FILE_OK);
-    PUMP_UNTIL(&pool, save_done, &f1);
-    file_test_set_step_hook(&f1, NULL, NULL);
+    save_publish();
+    file_test_set_step_hook(NULL, NULL);
     FIRED();
-    CHECK(last_msg.mode == FILE_PUB_INSTALLED_UNSYNCED);
-    memset(&last_msg, 0, sizeof last_msg);
-    CHECK(file_save_retry_barrier(&f1) == FILE_OK);
-    PUMP_UNTIL(&pool, save_done, &f1);
-    CHECK(last_msg.mode == FILE_PUB_CONFLICT); /* the verdict outlived the barrier */
-    file_save_abandon(&f1);
+    CHECK(sv.out.pub == FILE_PUB_INSTALLED_UNSYNCED);
+    sv.rc = file_temp_retry_barrier(&sv.tmp, &sv.out);
+    CHECK(sv.out.pub == FILE_PUB_CONFLICT); /* the verdict outlived the barrier */
+    file_temp_discard(&sv.tmp);
     piece_snapshot_release(s);
     piece_close(t);
     close_file(&f1);
@@ -3037,54 +2713,35 @@ static void t_x_pair_lifetime(void)
     CHECK(file_open_tree(&f1, reserve, &t) == FILE_OK);
     CHECK(piece_replace(t, 0, 0, (const uint8_t *)"!", 1) == PIECE_OK);
     s = snap_of(t);
-    save_async(&f1, s, file_path(&f1), file_baseline(&f1), 0);
-    CHECK(last_msg.status == FILE_OK && last_msg.mode == FILE_PUB_VERIFIED);
-    file_save_abandon(&f1);
+    save_now(s, file_path(&f1), file_baseline(&f1), 0);
+    CHECK(sv.rc == FILE_OK && sv.out.pub == FILE_PUB_VERIFIED);
+    file_temp_discard(&sv.tmp);
     piece_snapshot_release(s);
     piece_close(t);
     close_file(&f1);
 }
 
-/* N13, N14: the own-path test compares canonical directories (an
- * absolute spelling through a symlinked directory adopts), and never
- * follows the leaf (a symlink leaf replaced by FORCE is another path). */
-static void t_x_canonical_spellings(void)
+/* N14: a symlink leaf replaced by FORCE is the name itself, never the
+ * file it points at. */
+static void t_x_symlink_leaf_force(void)
 {
-    const char *real = ROOT "/x/canon/real/c.txt";
+    const char *real = ROOT "/x/canon/real/c.txt", *leaf = ROOT "/x/canon/real/leaf.txt";
     put_file(real, "canon", 5);
-    char abs_link_dir[4096], abs_spelling[4096];
-    abs_path(ROOT "/x/canon/link", abs_link_dir, sizeof abs_link_dir);
-    (void)unlink(abs_link_dir);
-    CHECK(symlink("real", abs_link_dir) == 0);
-    CHECK(snprintf(abs_spelling, sizeof abs_spelling, "%s/c.txt", abs_link_dir) < (int)sizeof abs_spelling);
-    open_file(&f1, real, 0);
-    piece_tree *t;
-    CHECK(file_open_tree(&f1, reserve, &t) == FILE_OK);
-    CHECK(piece_replace(t, 5, 0, (const uint8_t *)"!", 1) == PIECE_OK);
-    piece_snapshot *s = snap_of(t);
-    save_async(&f1, s, abs_spelling, file_baseline(&f1), 0);
-    CHECK(last_msg.status == FILE_OK && last_msg.mode == FILE_PUB_VERIFIED);
-    CHECK(!file_check(&f1, NULL)); /* adopted */
-    file_save_abandon(&f1);
-    /* a symlink leaf naming file_path(f): FORCE replaces the link itself */
-    const char *leaf = ROOT "/x/canon/real/leaf.txt";
     (void)unlink(leaf);
     file_expectation absent;
     os_err oe;
     CHECK(file_expectation_observe_path(leaf, &absent, &oe) == FILE_OK && absent.presence == FILE_ABSENT);
     CHECK(symlink("c.txt", leaf) == 0);
-    file_expectation before = *file_baseline(&f1);
-    save_async(&f1, s, leaf, &absent, FILE_SAVE_FORCE);
-    CHECK(last_msg.status == FILE_OK && last_msg.mode == FILE_PUB_VERIFIED);
+    piece_tree *t = text_tree("canon!");
+    piece_snapshot *s = snap_of(t);
+    save_now(s, leaf, &absent, FILE_SAVE_FORCE);
+    CHECK(sv.rc == FILE_OK && sv.out.pub == FILE_PUB_VERIFIED);
+    file_temp_discard(&sv.tmp);
     struct stat st;
     CHECK(lstat(leaf, &st) == 0 && S_ISREG(st.st_mode));
-    CHECK(file_eq(real, "canon!", 6));
-    CHECK(memcmp(file_baseline(&f1), &before, sizeof before) == 0); /* not adopted */
-    file_save_abandon(&f1);
+    CHECK(file_eq(leaf, "canon!", 6) && file_eq(real, "canon", 5));
     piece_snapshot_release(s);
     piece_close(t);
-    close_file(&f1);
-    CHECK(unlink(abs_link_dir) == 0);
 }
 
 /* N11: a custody's FOREIGN verdict dies with it: the same file_temp,
@@ -3106,10 +2763,10 @@ static void t_x_pair_reset(void)
     CHECK(file_temp_prepare(&tmp, file_path(&f1), s, file_baseline(&f1), 0, &oe) == FILE_OK);
     r3_hook_link = b;
     r3_hook_op = R3_GROW;
-    file_test_set_step_hook(NULL, r3_renamed_hook, NULL);
+    file_test_set_step_hook(r3_renamed_hook, NULL);
     file_save_outcome out;
     CHECK(file_temp_publish(&tmp, &out) == FILE_ERR_SOURCE && tmp.pair == FILE_PAIR_FOREIGN);
-    file_test_set_step_hook(NULL, NULL, NULL);
+    file_test_set_step_hook(NULL, NULL);
     file_temp_discard(&tmp);
     piece_tree *t2 = text_tree("private text");
     piece_snapshot *s2 = snap_of(t2);
@@ -3273,7 +2930,7 @@ static int child_main(const char *name, const char *arg)
         strcpy(dirbuf, arg);
         *strrchr(dirbuf, '/') = '\0';
         child_dir = dirbuf;
-        file_test_set_step_hook(NULL, child_temp_mode, NULL);
+        file_test_set_step_hook(child_temp_mode, NULL);
         CHECK(file_save_write(arg, s, &exp, 0, NULL, &out) == FILE_OK);
         return child_wider ? 3 : 0;
     }
@@ -3360,7 +3017,7 @@ static void t_durability(void)
             close(to_child[1]);
             kill_pipe_w = to_parent[1];
             kill_pipe_r = to_child[0];
-            file_test_set_step_hook(NULL, kill_step, NULL);
+            file_test_set_step_hook(kill_step, NULL);
             file_save_outcome out;
             int rc = file_save_write(path, s, &exp, 0, NULL, &out);
             _exit(rc == FILE_OK ? 0 : 2);
@@ -3427,13 +3084,11 @@ int main(int argc, char **argv)
     RUN(t_temp_custody_discard);
     RUN(t_save_metadata_xattr);
     RUN(t_save_symlink);
-    RUN(t_save_async_cancel_blocked);
-    RUN(t_close_while_saving);
     RUN(t_source_lease);
+    RUN(t_prepare_job_cancel);
     RUN(t_r2_prefix_after_failed_open);
     RUN(t_r2_uncertain_rename);
     RUN(t_r2_close_after_dropped_result);
-    RUN(t_r2_abandon_while_publishing);
     RUN(t_r2_validate_after_own_save);
     RUN(t_r2_keep_hardlink);
     RUN(t_r2_new_mode);
@@ -3441,10 +3096,8 @@ int main(int argc, char **argv)
     RUN(t_r2_fifo_destination);
     RUN(t_r2_exist_race);
     RUN(t_r2_cleanup_paths);
-    RUN(t_r2_barrier_retry_async);
     RUN(t_r2_check_fault_poll);
     RUN(t_r2_source_validation);
-    RUN(t_r2_mapped_cancel_lease);
     RUN(t_r3_unreadable_dest);
     RUN(t_r3_verify);
     RUN(t_r3_recover);
@@ -3452,8 +3105,6 @@ int main(int argc, char **argv)
     RUN(t_r3_rename_not_performed);
     RUN(t_r3_source_conflict);
     RUN(t_r3_rebaseline_needs_baseline);
-    RUN(t_r3_relative_own_path);
-    RUN(t_r3_saveas_keeps_baseline);
     RUN(t_r3_decode_identity);
     RUN(t_r3_unlink_identity);
     RUN(t_r3_close_waits_reload);
@@ -3486,7 +3137,7 @@ int main(int argc, char **argv)
     RUN(t_x_pre_observation);
     RUN(t_x_pair_lifetime);
     RUN(t_x_pair_reset);
-    RUN(t_x_canonical_spellings);
+    RUN(t_x_symlink_leaf_force);
     RUN(t_x_fallback_modes);
     RUN(t_x_recover_classes);
     RUN(t_x_status_parser);
