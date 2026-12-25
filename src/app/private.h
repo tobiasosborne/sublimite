@@ -170,7 +170,7 @@ static inline app_result app_refuse(app_origin origin, int code)
 {
     return (app_result){ APP_REFUSED, app_why(origin, code) };
 }
-static inline app_result app_refuse_app(app_err e) { return app_refuse(APP_ORIGIN_APP, e); }
+static inline app_result app_refuse_app(app_err e) { return app_refuse(APP_ORIGIN_APP, (int)e); }
 
 /* ---- app_loop ---- */
 void app_send(app *a, app_call *call, app_reply *r);          /* reply and finish */

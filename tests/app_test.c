@@ -201,13 +201,61 @@ static void caret(void)
     client_quit(&c);
 }
 
-/* A mapped original: counted off the input path, exact before and after
- * edits, against flat bytes. */
 static size_t flat_lines(const char *p, size_t n)
 {
     size_t lines = 0;
     for (size_t i = 0; i < n; i++) lines += p[i] == '\n';
     return lines;
+}
+
+/* A mapped original: counted off the input path, exact before and after
+ * edits, against flat bytes. */
+static void mapped(void)
+{
+    client c;
+    client_paths(&c, "mapped");
+    const char *a = client_file(&c, "big.txt");
+    /* five chunks and a bit, lines of every length up to 100 */
+    size_t n = 5u * 65536u + 4321u;
+    char *flat_text = malloc(n + 3);
+    CHECK(flat_text);
+    for (size_t i = 0, left = 0, line = 0; i < n; i++, left = left ? left - 1 : (++line * 37) % 100)
+        flat_text[i] = left ? (char)('a' + i % 26) : '\n';
+    file_put(a, flat_text, n);
+    atomic_store(&script->map_from, 65536);
+    client_start(&c);
+    uint64_t o = open_path(&c, a);
+    read_is(&c, o, flat_text, n);
+    size_t mid = 2u * 65536u + 100u;
+    (void)hear(&c, ask(&c, "REPLACE %u %u %s", (uint64_t)mid, (uint64_t)0, "\n\n\n"), "APPLY");
+    memmove(flat_text + mid + 3, flat_text + mid, n - mid);
+    memcpy(flat_text + mid, "\n\n\n", 3);
+    n += 3;
+    read_is(&c, o, flat_text, n);
+    /* Unknown says so; exact comes without another edit. */
+    for (int tries = 0;; tries++) {
+        const reply *r = hear(&c, ask(&c, "LINE_BEFORE %u %u", o, (uint64_t)n), "RANK");
+        if (num(r, 2)) break;
+        CHECK(tries < CLIENT_PATIENCE_MS);
+        (void)usleep(1000);
+    }
+    size_t lines = flat_lines(flat_text, n);
+    for (size_t off = 0; off <= n; off += 9973) {
+        const reply *r = hear(&c, ask(&c, "LINE_BEFORE %u %u", o, (uint64_t)off), "RANK");
+        CHECK(num(r, 2) && num(r, 3) == flat_lines(flat_text, off));
+    }
+    for (size_t want = 0, at = 0, seen = 0; want <= lines; want += 97) {
+        while (seen < want) seen += flat_text[at++] == '\n';
+        const reply *r = hear(&c, ask(&c, "LINE_START %u %u", o, (uint64_t)want), "START");
+        CHECK(num(r, 2) && num(r, 3) == at && num(r, 4) == want);
+    }
+    /* Closing during a count, and quiet afterwards. */
+    (void)hear(&c, ask(&c, "CLOSE_DISCARD"), "CLOSED");
+    (void)open_path(&c, a);
+    (void)hear(&c, ask(&c, "CLOSE_DISCARD"), "CLOSED");
+    client_quit(&c);
+    atomic_store(&script->map_from, 0);
+    free(flat_text);
 }
 
 static void bad_requests(void)
@@ -385,7 +433,7 @@ int main(int argc, char **argv)
     static const struct { const char *name; void (*run)(void); } tests[] = {
         { "edits", edits }, { "membership", membership }, { "slow_open", slow_open },
         { "twin_opens", twin_opens }, { "caret", caret }, { "bad_requests", bad_requests },
-        { "full_fifo", full_fifo }, { "sleeping", sleeping }, { "torn", torn },
+        { "mapped", mapped }, { "full_fifo", full_fifo }, { "sleeping", sleeping }, { "torn", torn },
     };
     app_script_map();
     for (size_t i = 0; i < sizeof tests / sizeof *tests; i++) {

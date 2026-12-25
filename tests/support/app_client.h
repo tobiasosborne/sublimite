@@ -35,6 +35,7 @@ typedef struct client {
     char *buffer;
     size_t have, cap;
     bool print;             /* echo the conversation */
+    app *inside;            /* the program in this process, turned by hear */
 } client;
 
 typedef struct reply {
@@ -211,6 +212,15 @@ static inline bool hear_within(client *c, reply *r, int ms)
     for (;;) {
         if (c->have && client_parse(c, r)) return true;
         struct pollfd p = { .fd = c->fd, .events = POLLIN };
+        if (c->inside) {
+            app_step_result turn = app_step(c->inside);
+            struct pollfd w = { .fd = app_wait_fd(c->inside), .events = POLLIN };
+            if (turn.step == APP_STEP_FAILED) return false;
+            if (turn.step == APP_STEP_MORE && poll(&p, 1, 0) == 0) {
+                if (!app_work_pending(c->inside) && poll(&w, 1, ms) == 0) return false;
+                continue;
+            }
+        }
         int k = poll(&p, 1, ms);
         if (k == 0) return false;
         CHECK(k > 0 || errno == EINTR);
@@ -270,6 +280,9 @@ static inline int client_wait(client *c)
     if (c->fd >= 0) close(c->fd);
     c->fd = -1;
     c->child = 0;
+    free(c->buffer);
+    c->buffer = NULL;
+    c->have = c->cap = 0;
     return WIFEXITED(status) ? WEXITSTATUS(status) : 1000 + WTERMSIG(status);
 }
 

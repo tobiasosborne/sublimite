@@ -494,7 +494,7 @@ static void end_of_input(app *a)
     if (a->conn.state == APP_CONN_OPEN || a->conn.count || a->session == SESSION_DRAINING) return;
     if (a->conn.ended_by != APP_ERR_NONE && app_conn_room(&a->conn, APP_REPLY_SMALL)) {
         app_reply r;
-        app_diagnosis why = app_why(APP_ORIGIN_APP, a->conn.ended_by);
+        app_diagnosis why = app_why(APP_ORIGIN_APP, (int)a->conn.ended_by);
         app_reply_begin(&r, 0, "REFUSED");
         app_reply_diagnosis(&r, &why);
         app_conn_reply(&a->conn, &(app_call){ 0 }, &r);

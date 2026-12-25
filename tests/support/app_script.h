@@ -31,6 +31,7 @@ typedef struct app_script {
     _Atomic int fail_sync;      /* once */
     _Atomic int torn_appends;   /* that many appends write short */
     _Atomic int hold_canonical; /* file acquisition waits while set */
+    _Atomic uint64_t map_from;  /* smallest mapped original, 0 for the policy's */
     /* observations */
     _Atomic uint64_t turns, captures, temps, appends, syncs, sync_waiting;
     _Atomic uint64_t acquire_waiting, temp_waiting, rotations;

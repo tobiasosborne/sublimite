@@ -16,6 +16,7 @@
 #include <sys/stat.h>
 
 #include "app_script.h"
+#include "file/file.h"
 #include "journal/journal.h"
 #include "journal/writer.h"
 
@@ -489,4 +490,13 @@ os_err __wrap_os_path_canonical(const char *path, char *out, size_t cap)
 {
     app_script_hold(&app_script_shared->hold_canonical, &app_script_shared->acquire_waiting);
     return __real_os_path_canonical(path, out, cap);
+}
+
+int __real_file_open_begin(file *f, work_pool *pool, const char *path, const file_open_opts *opts);
+int __wrap_file_open_begin(file *f, work_pool *pool, const char *path, const file_open_opts *opts);
+int __wrap_file_open_begin(file *f, work_pool *pool, const char *path, const file_open_opts *opts)
+{
+    file_open_opts o = *opts;
+    o.copy_threshold = atomic_load(&app_script_shared->map_from);
+    return __real_file_open_begin(f, pool, path, &o);
 }
