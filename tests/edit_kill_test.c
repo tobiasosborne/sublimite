@@ -194,13 +194,13 @@ static bool begun(void)
     return begins > ends;
 }
 
-static void child(const place *p, const char *source, const scenario *s)
+static void child(const place *p, const char *path, const scenario *s)
 {
     piece_reserve *reserve;
     REQUIRE(piece_reserve_create(&reserve) == PIECE_OK);
     session_start(&life, fixture_pool(), reserve, p->path, 0);
     if (s->untitled) named_untitled(&life, &edits[A]);
-    else named_file(&life, &edits[A], source);
+    else named_file(&life, &edits[A], path);
     named_untitled(&life, &edits[B]);
     named_untitled(&life, &edits[C]);
     for (size_t b = 0; b < BUFFERS; b++) out->owner[b] = edits[b].owner;
@@ -282,7 +282,7 @@ static void judge(const place *p, bool killed)
 }
 
 /* One life and what it left. False once the kill lies past its end. */
-static bool one_life(const scenario *s, const char *source, uint32_t tear, uint32_t at, moment when)
+static bool one_life(const scenario *s, const char *path, uint32_t tear, uint32_t at, moment when)
 {
     place p = place_new();
     memset(out, 0, sizeof *out);
@@ -292,7 +292,7 @@ static bool one_life(const scenario *s, const char *source, uint32_t tear, uint3
         tear_at = tear;
         kill_at = at;
         kill_when = when;
-        child(&p, source, s);
+        child(&p, path, s);
     }
     int status;
     REQUIRE(waitpid(pid, &status, 0) == pid);
@@ -307,28 +307,28 @@ static bool one_life(const scenario *s, const char *source, uint32_t tear, uint3
 static void campaign(const scenario *s)
 {
     place p = place_new();
-    char source[256];
-    REQUIRE(snprintf(source, sizeof source, "%s/text", p.dir) < (int)sizeof source);
-    put_file(source, disk, sizeof disk);
+    char path[256];
+    REQUIRE(snprintf(path, sizeof path, "%s/text", p.dir) < (int)sizeof path);
+    put_file(path, disk, sizeof disk);
     wrote(sizeof disk);
     model(s);
     uint32_t lives = 1, at = 0, torn = 0;
-    REQUIRE(one_life(s, source, 0, 1, BEFORE));
+    REQUIRE(one_life(s, path, 0, 1, BEFORE));
     for (bool killed = true; killed;) {
         at++;
-        killed = one_life(s, source, 0, at, INSIDE);
+        killed = one_life(s, path, 0, at, INSIDE);
         lives++;
         if (s->narrow && at % 16 && killed) continue;
-        (void)one_life(s, source, 0, at, AFTER);
+        (void)one_life(s, path, 0, at, AFTER);
         lives++;
     }
     uint32_t steps = at - 1;
     /* The narrow one's end: its marker, two replies and a last key. */
-    for (at = steps - 4; s->narrow && at < steps; at++, lives++) (void)one_life(s, source, 0, at, AFTER);
+    for (at = steps - 4; s->narrow && at < steps; at++, lives++) (void)one_life(s, path, 0, at, AFTER);
     /* A short write, then the kill at its repair. */
     for (uint32_t tear = 1; tear < steps && !s->narrow; tear++, torn += 2) {
-        (void)one_life(s, source, tear, tear + 1, BEFORE);
-        (void)one_life(s, source, tear, tear + 1, AFTER);
+        (void)one_life(s, path, tear, tear + 1, BEFORE);
+        (void)one_life(s, path, tear, tear + 1, AFTER);
     }
     REQUIRE(old_side && new_side && cut && unanswered);
     place_remove(&p);
