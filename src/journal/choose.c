@@ -223,10 +223,15 @@ static bool suffix_applies(journal_recovery *r, const lost_buffer *b, uint64_t c
     return true;
 }
 
-static bool origin_serves(journal_recovery *r, lost_buffer *b, const journal_origin *o, work_ctx *w)
+bool journal_recovery_serves(journal_recovery *r, const lost_buffer *b, const journal_origin *o, work_ctx *w,
+                             proof **over)
 {
     uint64_t length = 0;
     proof *under = NULL, *ranged = NULL;
+    if (!o) {
+        *over = NULL;
+        return !b->base && suffix_applies(r, b, 0, 0, w, over);
+    }
     if (o->covered < b->base) return false;
     switch (o->test) {
     case JOURNAL_EXPECTED_BINDING: return false; /* the older origins speak for it */
@@ -256,10 +261,9 @@ static bool origin_serves(journal_recovery *r, lost_buffer *b, const journal_ori
         length = under->identity.size;
     }
     if (length > PIECE_MAX_LENGTH || !suffix_applies(r, b, o->covered, length, w, &ranged)) return false;
-    b->origin = o;
     /* Checkpoint text stands alone, but ranges of the buffer's own file stay
      * references if the tree is opened over that file. */
-    b->source = under ? under : ranged;
+    *over = under ? under : ranged;
     return true;
 }
 
@@ -270,14 +274,13 @@ void journal_recovery_choose(journal_recovery *r, lost_buffer *b, work_ctx *w)
     b->source = NULL;
     if (b->saved) (void)prove(r, b->saved, w);
     if (!b->plan) return;
-    for (const journal_origin *o = b->plan->origins; o; o = o->older)
-        if (origin_serves(r, b, o, w)) return;
-    proof *ranged = NULL;
-    if (!b->base && suffix_applies(r, b, 0, 0, w, &ranged)) {
-        b->source = ranged;
-        return;
+    const journal_origin *o = b->plan->origins;
+    while (o && !journal_recovery_serves(r, b, o, w, &b->source)) o = o->older;
+    b->origin = o;
+    if (!o && !journal_recovery_serves(r, b, NULL, w, &b->source)) {
+        b->source = NULL;
+        b->verdict = JOURNAL_SOURCE;
     }
-    b->verdict = JOURNAL_SOURCE;
 }
 
 /* ---- the index ---- */
@@ -472,6 +475,15 @@ typedef struct keyed { uint64_t key; proof *p; } keyed;
  * itself and declares it, whether or not an earlier session had: its times may
  * have moved since. What was not proven in this recovery is restored by
  * value from now on (journal.h, capture). */
+/* Whether a record says the buffer's text. A save alone does not: what it
+ * wrote was the empty text then. */
+static bool says_text(const lost_buffer *b)
+{
+    for (const journal_origin *o = b->plan ? b->plan->origins : NULL; o; o = o->older)
+        if (o->test == JOURNAL_INDEPENDENT_TEXT) return true;
+    return b->boundary.sequence != 0;
+}
+
 static void known_sources(journal_recovery *r, keyed *order, source *out)
 {
     for (size_t i = 0; i < r->proof_count; i++) order[i] = (keyed){r->proofs[i].key, &r->proofs[i]};
@@ -567,7 +579,7 @@ journal_err journal_recovery_index(journal_recovery *r)
     for (size_t i = 0; i < r->buffer_count; i++) {
         lost_buffer *b = &r->buffers[i];
         known_owners[i] = (journal_known_owner){.id = b->id, .origin_key = b->origin_key, .boundary = b->boundary,
-                                                .text = b->boundary.sequence || (b->plan && b->plan->origins)};
+                                                .text = says_text(b)};
         if (b->saved && !saved_is_bound(r, b)) b->saved = NULL;
         /* Left out by the last TABS and silent since: the user closed it. */
         if (effective && !b->prepared && b->last_record < tabs_sequence &&

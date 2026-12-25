@@ -215,13 +215,30 @@ static _Atomic unsigned f_closes_handled;
 
 xcb_generic_event_t *__real_xcb_poll_for_event(xcb_connection_t *c);
 xcb_generic_event_t *__wrap_xcb_poll_for_event(xcb_connection_t *c);
+/* The window's thread finds nothing to read, but does its commands. */
+static _Atomic bool f_deaf;
+/* The server's times of the window's property changes and of the presses are
+ * these instead; and the thread never hears of a property change. */
+static _Atomic bool f_timed, f_lose_properties;
+static _Atomic uint32_t f_property_ms, f_press_ms;
+
 xcb_generic_event_t *__wrap_xcb_poll_for_event(xcb_connection_t *c)
 {
+    if (c != f_x && atomic_load(&f_deaf)) return NULL;
     static bool closing;                    /* the owner's thread alone */
     if (c != f_x && closing) (void)atomic_fetch_add(&f_closes_handled, 1);
     if (c != f_x) closing = false;
     xcb_generic_event_t *e = __real_xcb_poll_for_event(c);
     if (!e || c == f_x) return e;
+    uint8_t type = e->response_type & 0x7fu;
+    if (type == XCB_PROPERTY_NOTIFY && atomic_load(&f_lose_properties)) {
+        free(e);
+        return __wrap_xcb_poll_for_event(c);
+    }
+    if (atomic_load(&f_timed) && type == XCB_PROPERTY_NOTIFY)
+        ((xcb_property_notify_event_t *)e)->time = atomic_load(&f_property_ms);
+    if (atomic_load(&f_timed) && type == XCB_KEY_PRESS)
+        ((xcb_key_press_event_t *)e)->time = atomic_load(&f_press_ms);
     if ((e->response_type & 0x7fu) == XCB_CLIENT_MESSAGE) {
         const xcb_client_message_event_t *m = (const xcb_client_message_event_t *)e;
         closing = m->type == f_wm_protocols;

@@ -244,6 +244,10 @@ LDFLAGS_journal_rotate_test := -Wl,--wrap=os_file_pwrite,--wrap=os_file_pwrite_o
 # the journal's image in memory (v2-a9c): files with a name refuse, the one
 # without does not.
 LDFLAGS_journal_memory_test := $(LDFLAGS_journal_rotate_test),--wrap=os_file_memory,--wrap=os_dir_space
+# its landing review: findings by hand, and random sessions with kills and
+# lost machines.
+LDFLAGS_journal_rotate_review_test := -Wl,--wrap=os_dir_sync
+LDFLAGS_journal_storm_test := -Wl,--wrap=os_file_pwrite,--wrap=os_file_pwrite_once,--wrap=os_file_pread,--wrap=os_file_sync,--wrap=os_file_sync_data,--wrap=os_file_set_size,--wrap=os_dir_sync,--wrap=os_rename_at,--wrap=os_stat_at,--wrap=os_file_open_at,--wrap=work_submit
 # journal recovery (v2-0fv.29): refused disk steps and reservations, a full
 # pool, and a source replaced between its proof and its use.
 LDFLAGS_journal_recover_model_test := -Wl,--wrap=os_file_sync,--wrap=os_dir_sync
@@ -264,7 +268,7 @@ $(foreach c,rel san tsan,$(eval $(B)/$(c)/tests/find_bench_test: $(B)/$(c)/bench
 # Its flat journal double must come ahead of the archives, so it is built as a
 # hooks object, which the link rules place there. savectl_writer_test runs the
 # same scenarios on the landed writer.
-SAVECTL_WRAPS := -Wl,--wrap=os_dir_sync,--wrap=os_file_sync,--wrap=os_stat_path,--wrap=os_rename_at,--wrap=os_file_pread,--wrap=work_submit,--wrap=os_vm_reserve
+SAVECTL_WRAPS := -Wl,--wrap=os_file_write,--wrap=os_dir_sync,--wrap=os_file_sync,--wrap=os_stat_path,--wrap=os_rename_at,--wrap=os_file_pread,--wrap=work_submit,--wrap=os_vm_reserve
 savectl_double = $(B)/$(1)/tests/support/savectl_journal_double_test_hooks.o $(B)/$(1)/src/file/file_test_hooks.o
 $(foreach c,rel san tsan,$(eval $(B)/$(c)/tests/savectl_test: $(call savectl_double,$(c))))
 $(foreach c,rel san tsan,$(eval $(B)/$(c)/tests/savectl_writer_test: $(B)/$(c)/src/file/file_test_hooks.o))

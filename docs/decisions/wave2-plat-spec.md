@@ -70,6 +70,7 @@ typedef struct {
     uint32_t code, keysym; uint16_t mods;
     plat_key_action action; plat_text text; uint8_t len, utf8[PLAT_UTF8_MAX];
     bool stale;                      /* added by v2-g1m; docs/decisions/v2-0fv.34.md, Preview */
+    uint64_t mark;                   /* added by v2-34a; the same record */
 } plat_key;
 typedef struct {
     int32_t x_px, y_px, dx_q8, dy_q8;
@@ -94,13 +95,15 @@ typedef struct {
     plat_backend backend; const char *title; uint32_t initial_w_px, initial_h_px;
 } plat_config;
 typedef enum { PLAT_MAP, PLAT_ACTIVATE, PLAT_THEME, PLAT_CURSOR,
-               PLAT_BLINK_TIMER, PLAT_KEY_REPEAT } plat_window_op;
+               PLAT_BLINK_TIMER, PLAT_KEY_REPEAT,
+               PLAT_TITLE /* v2-g1m */, PLAT_MARK /* v2-34a */ } plat_window_op;
 typedef enum { PLAT_CURSOR_DEFAULT, PLAT_CURSOR_TEXT } plat_cursor;
 typedef struct {
     plat_window_op op;
     union { struct { const char *token, *startup_id; } activation;
             bool dark; plat_cursor cursor; uint32_t blink_ms;
-            struct { uint32_t delay_ms, rate_hz; } repeat; } u;
+            struct { uint32_t delay_ms, rate_hz; } repeat;
+            const char *title; uint64_t mark; } u;
 } plat_window_cmd;
 
 plat_result plat_open(plat **out, const plat_config *cfg);
