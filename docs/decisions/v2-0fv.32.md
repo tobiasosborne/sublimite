@@ -246,3 +246,15 @@ On the merge with v2 at 6b4bb4e4, each lane by its own exit code: `check-lints` 
 are the parts of `make check`, run separately. `savectl_writer_test` under tsan, repeated: 0 of 12 runs failed. The fuzzer ran 32,445
 inputs clean on its final oracle; one earlier alarm was the oracle's, which took the deletion of an absent file for a
 foreign act (seed `keep-of-a-deleted-file`).
+
+**After round 3**, on the merge with v2 at e502059a, commit 6091485b, displays `:170-:175`: `check-tsan` 0 (36 suites),
+`fuzz-smoke` 0 (34 fuzzers), `make check` 2, 2 and 0 in three full runs (M)[AC], load 8 to 37 from other agents' lanes:
+
+- run 1 stopped at `tests/plat_test.c:148`, `f_quiet`: an event within 150 ms where none should come. Seen once.
+- run 2 stopped in `check-run`, `new_file`, line 1194: 20 s without the expected caret, while the picture saved at that moment
+  shows it in the right place. Not seen again in 20 runs here and 20 on v2 at e502059a, side by side.
+- run 3 passed: `check-san` 68, `check-law2` 20, contract and `check-run` whole.
+
+Neither cause is established. Neither binary holds savectl's code, and the plat sources are v2's. The preview does link the
+changed `src/file`, but no save of that file had been asked for. `calibrate` in
+tests/preview_run.c accepts a half-drawn caret (4 x 8 px), which would explain run 2.
