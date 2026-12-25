@@ -3,39 +3,52 @@
     python3 -B tests/drive/edge.py --exe build/sublimite-v2 [--sanitized] [NAME ...]
 
 Each prints one line: ok or FAIL, what was measured, and a picture. Texts are compared byte for byte.
+A scenario returns (what is wrong or None, notes), or raises Wrong. Any other end of it is an error.
 """
 
 import argparse
+import json
 import multiprocessing
+import os
 from pathlib import Path
 import random
+import shutil
 import signal
 import sys
 import time
 
-from attack import SCRATCH, difference
-from drive import Editor, Server, die_with_parent, target_for
+from attack import difference
+from drive import SCRATCH, Editor, Server, die_with_parent, reported, target_for
 import questions
+from questions import Wrong, need
 
 BIG = 100_000_000
 
+# Known faults: scenario -> (bead, words its failure must contain). The landing run (lane.py) accepts
+# these failures and no other, and is red as soon as one of them passes: then its line goes.
+EXPECTED = {
+    "held_arrow": ("v2-dvw", "one picture a key"),
+    "quick_click": ("v2-dvw", "clicks did nothing"),
+    "hidden_indent": ("v2-yah", "still scrolled sideways"),
+    "big_line": ("v2-vh1", "End typed at byte"),
+}
 
-def wait_file(path, want, seconds=20):
-    """None, or how the file differs from `want` when the time is up."""
-    end = time.monotonic() + seconds
-    while time.monotonic() < end:
-        if path.stat().st_size == len(want) and path.read_bytes() == want:
-            return None
-        time.sleep(.05)
-    return difference(want, path.read_bytes())
+
+def differs(editor, path, want):
+    """None once the file holds `want`, or how it differs when the editor has nothing left to do."""
+    def same():
+        return path.stat().st_size == len(want) and path.read_bytes() == want
+    return None if editor.comes(same) else difference(want, path.read_bytes())
 
 
-def answer(editor, act, seconds=30):
-    """Seconds from an input to the first change of the window, or None."""
-    editor.settle(quiet=.1)
+def answer(editor, act, what):
+    """Seconds from an input to the first change of the window, which has to come."""
+    editor.idle()
     editor.clear_damage()
+    begun = time.monotonic()
     act()
-    return editor.wait_damage(seconds)
+    need(editor.comes(lambda: editor.wait_damage(0) is not None), f"{what}: nothing changed on the screen")
+    return time.monotonic() - begun
 
 
 def opened(editor, name, data):
@@ -55,18 +68,19 @@ def big_file(editor):
     for name, act in (("type", lambda: editor.type("x")), ("end", lambda: editor.key("ctrl+End")),
                       ("type at end", lambda: editor.type("y")), ("start", lambda: editor.key("ctrl+Home")),
                       ("page", lambda: editor.key("Next")), ("wheel", lambda: editor.wheel(40))):
-        note.append(f"{name} {(answer(editor, act) or -1) * 1000:.0f} ms")
+        note.append(f"{name} {answer(editor, act, name) * 1000:.0f} ms")
     want = b"x" + data + b"y"
     begun = time.monotonic()
     editor.key("ctrl+s")
-    wrong = wait_file(path, want, 60)
+    wrong = differs(editor, path, want)
     note.append(f"saved in {time.monotonic() - begun:.1f} s, {editor.usage()[1] >> 20} MiB resident")
     editor.key("ctrl+a")
     editor.type("z")
     editor.key("ctrl+z")
     editor.key("ctrl+z", 2)
     editor.key("ctrl+s")
-    return wrong or wait_file(path, data, 60) and "after undoing everything: " + str(wait_file(path, data, 1)), note
+    after = differs(editor, path, data)
+    return wrong or after and "after undoing everything: " + after, note
 
 
 def big_line(editor):
@@ -76,10 +90,9 @@ def big_line(editor):
     for name, act in (("down", lambda: editor.key("Down")), ("end", lambda: editor.key("End")),
                       ("type", lambda: editor.type("X")), ("home", lambda: editor.key("Home")),
                       ("type", lambda: editor.type("Y"))):
-        note.append(f"{name} {(answer(editor, act) or -1) * 1000:.0f} ms")
-    editor.settle(timeout=10)
+        note.append(f"{name} {answer(editor, act, name) * 1000:.0f} ms")
     editor.key("ctrl+s")
-    wrong = wait_file(path, b"head\nY" + data[5:-6] + b"X\ntail\n", 5)
+    wrong = differs(editor, path, b"head\nY" + data[5:-6] + b"X\ntail\n")
     if wrong:
         wrong = f"End typed at byte {path.read_bytes().find(b'X')}; {wrong}"
     return wrong, note
@@ -101,12 +114,10 @@ def key_storm(editor):
         if i % 5 == 4:
             editor.key("ctrl+s")
     sent = time.monotonic() - begun
-    editor.settle(quiet=.3, timeout=20)
+    editor.idle()
     note = [f"4000 keys sent in {sent:.1f} s, shown after {time.monotonic() - begun:.1f} s"]
     editor.key("ctrl+s")
-    time.sleep(.5)
-    editor.key("ctrl+s")
-    return wait_file(path, want.encode()), note
+    return differs(editor, path, want.encode()), note
 
 
 def undo_run(editor):
@@ -115,18 +126,17 @@ def undo_run(editor):
     texts = [b"base\n"]
     for i in range(1500):
         editor.key("Return") if i % 2 else editor.key("Tab")
-    editor.settle(quiet=.3, timeout=30)
+    # Tab puts four spaces in front of "base", Return leaves them behind and copies them.
+    full = b"".join(b" " * n + b"\n" for n in range(4, 3001, 4)) + b" " * 3000 + b"base\n"
     editor.key("ctrl+s")
-    time.sleep(1)
-    full = path.read_bytes()
-    if full.count(b"\n") != 751:
-        return f"750 lines were typed, {full.count(10) - 1} are there", []
+    wrong = differs(editor, path, full)
+    if wrong:
+        return f"after 1500 keys: {wrong}", []
     begun = time.monotonic()
     for want, act in ((texts[0], "ctrl+z"), (full, "ctrl+y"), (texts[0], "ctrl+z")):
         editor.key(act, 1600)
-        editor.settle(quiet=.3, timeout=30)
         editor.key("ctrl+s")
-        wrong = wait_file(path, want)
+        wrong = differs(editor, path, want)
         if wrong:
             return f"after 1600 {act}: {wrong}", []
     return None, [f"3 runs of 1500 steps in {time.monotonic() - begun:.1f} s"]
@@ -141,26 +151,30 @@ def resize_typing(editor):
         want += word
         editor.resize(r.randrange(1, 1900), r.randrange(1, 1100))
     editor.resize(1000, 700)
-    editor.settle(quiet=.3, timeout=20)
     editor.key("ctrl+s")
-    return wait_file(path, want.encode()), []
+    return differs(editor, path, want.encode()), []
 
 
 def held_key(editor):
-    """A key held for 2 s: about 1.7 s of repeats at 40 Hz, then nothing."""
+    """A key held for 2 s: 1.3 s of repeats at 40 Hz, then nothing."""
     path, _ = opened(editor, "held.txt", b"")
+    begun = time.monotonic()
     editor.hold("a", True)
     time.sleep(2)
     editor.hold("a", False)
-    editor.settle(quiet=.3)
+    editor.server.x.sync()
+    held = time.monotonic() - begun
+    editor.idle()
     editor.key("ctrl+s")
-    time.sleep(.5)
+    editor.idle()
     n = len(path.read_bytes())
     time.sleep(1)
     editor.key("ctrl+s")
-    time.sleep(.5)
+    editor.idle()
     later = len(path.read_bytes())
-    return None if later == n and 45 <= n <= 95 else f"{n} letters, {later} after a second", [f"{n} letters"]
+    # A crowded server repeats less often, and one more second of holding brings 50 at most (E).
+    right = later == n and 10 <= n <= 2 + 50 * held and path.read_bytes() == b"a" * n
+    return None if right else f"{n} letters in {held:.1f} s, {later} after another second", [f"{n} letters"]
 
 
 def save_typing(editor):
@@ -168,7 +182,7 @@ def save_typing(editor):
     data = b"0123456789abcde\n" * (20_000_000 // 16)
     path, _ = opened(editor, "busy.log", data)
     want = ""
-    for i in range(40):
+    for i in range(10):         # each writes the 20 MB again, and a landing has a cap on that
         editor.key("ctrl+s")
         for _ in range(5):
             editor.type(f"w{i} ")
@@ -177,11 +191,9 @@ def save_typing(editor):
         kept = path.read_bytes()
         if not kept.endswith(data[-1000:]) or len(kept) < len(data):
             return "a save in place left a short or wrong file while it ran: " + difference(data, kept), []
-    editor.settle(quiet=.3)
-    for _ in range(3):
-        time.sleep(1)
-        editor.key("ctrl+s")
-    return wait_file(path, want.encode() + data), []
+    editor.idle()
+    editor.key("ctrl+s")
+    return differs(editor, path, want.encode() + data), []
 
 
 def quit_saving(editor):
@@ -191,8 +203,9 @@ def quit_saving(editor):
     editor.type("last words")
     editor.key("ctrl+s")
     editor.key("ctrl+q")
-    code = editor.process.wait(20)
-    return wait_file(path, b"last words" + data, 1) or (f"status {code}" if code else None), []
+    code = editor.ends()
+    need(code is not None, "it did not end")
+    return differs(editor, path, b"last words" + data) or (f"status {code}" if code else None), []
 
 
 def early_resize(editor):
@@ -203,12 +216,12 @@ def early_resize(editor):
         path = editor.work / "early.c"
         path.write_bytes(b"abc\n")
         editor.start(path)
-        time.sleep(.4)
+        editor.idle()
         if editor.process.poll() is not None:
             ended.append(editor.process.returncode)
         else:
             editor.key("ctrl+q")
-            editor.process.wait(5)
+            need(editor.ends() == 0, f"Ctrl+Q: status {editor.process.poll()}")
     said = {p.read_text()[-80:] for p in editor.logs.glob("stderr-*")} - {""}
     return f"{len(ended)} of 20 starts ended by themselves, {said}" if ended else None, []
 
@@ -217,82 +230,112 @@ def small_window(editor):
     """An arrow and a letter while the window is too low for three rows, then a large window."""
     path, _ = opened(editor, "small.c", b"abc\n")
     editor.type("Q")
-    editor.settle()
+    editor.idle()
     editor.resize(400, 50)
-    time.sleep(.3)
+    editor.idle()
     editor.key("End")
     editor.type("R")
-    time.sleep(.3)
+    editor.idle()
     editor.resize(1200, 800)
-    time.sleep(1)
+    editor.idle()
     editor.key("ctrl+s")
-    return wait_file(path, b"QabcR\n", 5), []
+    return differs(editor, path, b"QabcR\n"), []
 
 
 def held_arrow(editor):
-    """Down held for 3 s in a full-screen window: the caret must stop with the key."""
+    """Arrow keys that come faster than pictures: the caret must not lag behind by a picture a key.
+
+    A held Down ran on for 0.4 s to 9 s after its release (M, load 9 and 33). So many seconds say as
+    much about the machine as about the editor. The number of pictures does not."""
     editor.size = (1900, 1180)
-    path, _ = opened(editor, "arrow.c", b"    int number = 12345; /* a line of ordinary length */\n" * 3000)
-    editor.settle(quiet=.2)
-    editor.hold("Down", True)
-    time.sleep(3)
-    editor.hold("Down", False)
-    released = last = time.monotonic()
+    path, _ = opened(editor, "arrow.c", b"int number;\n" * 3000)
+    editor.idle()
     editor.clear_damage()
-    while editor.wait_damage(.5) is not None:
-        last = time.monotonic()
-    late = last - released
-    return f"it moved on for {late:.2f} s" if late > .2 else None, [f"stopped {late:.2f} s after release"]
+    keys, pictures, begun = 300, 0, time.monotonic()
+    editor.key("Down", keys)
+
+    def count():
+        nonlocal pictures
+        while editor.wait_damage(0) is not None:
+            pictures += 1
+        return False
+
+    editor.comes(count)
+    note = [f"{pictures} pictures for {keys} keys in {time.monotonic() - begun:.1f} s"]
+    editor.type("Q")
+    editor.key("ctrl+s")
+    wrong = differs(editor, path, b"int number;\n" * keys + b"Q" + b"int number;\n" * (3000 - keys))
+    need(not wrong, f"the caret is not {keys} rows down: {wrong}")
+    return f"{pictures} pictures for {keys} keys: one picture a key" if pictures > keys / 2 else None, note
 
 
 def fast_saves(editor):
     """After a save the unsaved dot goes, also when the save is over in a moment (a file on tmpfs)."""
     path, _ = opened(editor, "fast.c", b"int a;\n")
     stuck = 0
+
+    def dot():
+        return (editor.picture((266, 2, 18, 14)).astype(int).sum(axis=2) < 400).sum() > 2
+
+    editor.idle()
+    need(not dot(), "a dot before anything was typed")
     for n in range(1, 41):
         editor.type("x")
-        time.sleep(.05)
+        need(editor.comes(dot), "no dot after a letter: this scenario looks at the wrong place")
         editor.key("ctrl+s")
-        time.sleep(.5)
-        dot = (editor.picture((266, 2, 18, 14)).astype(int).sum(axis=2) < 400).sum() > 2
-        stuck += bool(dot and path.read_bytes().count(b"x") == n)
-    return f"{stuck} of 40 saves still showed as unsaved half a second later" if stuck else None, []
+        stuck += not editor.comes(lambda: not dot())
+        wrong = differs(editor, path, b"x" * n + b"int a;\n")
+        need(not wrong, f"save {n}: {wrong}")
+    return f"{stuck} of 40 saves still show as unsaved" if stuck else None, []
 
 
 def hidden_indent(editor):
     """End and Home on a long line, then a click on a short one: the rows must look as before."""
     editor.size = (900, 400)
     opened(editor, "wide.c", b"int main(void)\n{\n    int wide = " + b"value + " * 100 + b"0;\n" + b"    line();\n" * 30)
-    editor.settle()
+
+    def rows():
+        editor.idle()
+        return editor.picture()[18:360]
+
+    rows()
     editor.click(600, 18 * 8 + 9)
-    before = editor.settle(quiet=.2)
+    before = rows()
     editor.click(600, 18 * 3 + 9)
+    rows()
     editor.key("End")
+    need((rows() != before).any(axis=2).any(axis=1).sum() > 100, "End on the long line did not scroll sideways")
     editor.key("Home")
-    time.sleep(.5)
+    rows()
     editor.click(600, 18 * 8 + 9)
-    after = editor.settle(quiet=.2)
-    changed = (before != after).any(axis=2)[18:360].any(axis=1).sum()
+    changed = (rows() != before).any(axis=2).any(axis=1).sum()
     return f"{changed} of 342 pixel rows differ: the view is still scrolled sideways" if changed else None, []
 
 
 def quick_click(editor):
-    """A click right after a letter must move the caret."""
+    """A click right after a letter must move the caret. Both reach the editor together: a click on a
+    text that is already painted is no question."""
     editor.size = (900, 400)
     path, _ = opened(editor, "click.c", b"line\n" * 40)
-    editor.settle()
+    editor.idle()
+    box = editor.window.get_geometry()
     missed = 0
     for i in range(20):
         row = 3 + i % 12
-        editor.type("a")
-        editor.click(700, 18 * row + 9)
+        with editor.at_once():
+            editor.type("abcd")
+            editor.click(700, 18 * row + 9, box=box)
+        editor.idle()
         editor.type("Q")
-        time.sleep(.1)
         editor.key("ctrl+s")
-        time.sleep(.3)
+        need(editor.comes(lambda: b"Q" in path.read_bytes()), "Ctrl+S did not save")
         data = path.read_bytes()
         missed += data[:data.find(b"Q")].count(b"\n") + 1 != row
         editor.key("BackSpace")
+        editor.key("ctrl+s")
+        need(editor.comes(lambda: b"Q" not in path.read_bytes()), "BackSpace and Ctrl+S did not save")
+        editor.click(700, 18 * 14 + 9, box=box)     # no click repeats the last one
+        editor.idle()
     return f"{missed} of 20 clicks did nothing" if missed else None, []
 
 
@@ -303,8 +346,11 @@ def write_protected(editor):
     path.chmod(0o444)
     editor.start(path)
     editor.type("N")
+    editor.idle()
+    editor.clear_damage()
     editor.key("ctrl+s")
-    time.sleep(1)
+    need(editor.comes(lambda: editor.wait_damage(0) is not None), "Ctrl+S changed nothing on the screen")
+    editor.idle()
     return "the first Ctrl+S replaced it" if path.read_bytes() != b"text\n" else None, []
 
 
@@ -314,8 +360,8 @@ def new_name(editor):
     editor.start(path)
     editor.type("text")
     editor.key("ctrl+s")
-    time.sleep(1)
-    return None if path.exists() else "Ctrl+S made no file", []
+    need(editor.comes(path.exists), "Ctrl+S made no file")
+    return differs(editor, path, b"text"), []
 
 
 ALL = [big_file, big_line, key_storm, undo_run, resize_typing, held_key, save_typing, quit_saving, early_resize,
@@ -325,32 +371,48 @@ ENDED = {quit_saving, early_resize, *questions.ENDED}     # these end the editor
 
 
 def one(job):
+    """(name, kind, what is wrong, notes, seconds). The kind is "ok", "fault" for what the scenario
+    itself found, or "error" for everything else that ended it."""
     name, exe, sanitized, out = job
     die_with_parent()
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(3))
     play = next(f for f in ALL if f.__name__ == name)
-    base = SCRATCH / f"edge-{name}"
-    server = Server(base, offset=ALL.index(play))
-    editor = Editor(server, target_for("v2", exe), base, sanitized=sanitized)
-    begun = time.monotonic()
+    base = SCRATCH / f"edge-{name}-{os.getpid()}"
     try:
+        server = Server(base, offset=ALL.index(play))
         try:
-            wrong, note = play(editor)
-        except questions.Wrong as error:
-            wrong, note = str(error), []
-        except Exception as error:
-            wrong, note = f"{type(error).__name__}: {error}", []
-        if editor.process and editor.process.poll() is None:
-            editor.screenshot(out / f"{name}.png")
-        elif not wrong and play not in ENDED:
-            wrong = "it ended"
-        reports = editor.reports()
-        if reports:
-            wrong = f"{wrong}; {reports[0][:3000]}"
-        return name, wrong, note, time.monotonic() - begun
+            editor = Editor(server, target_for("v2", exe), base, sanitized=sanitized)
+            try:
+                kind, wrong, note, took = played(play, editor)
+                if editor.alive():
+                    editor.screenshot(out / f"{name}.png")
+                if kind != "ok":
+                    for log in editor.logs.iterdir():
+                        shutil.copyfile(log, out / f"{name}-{log.name}")
+                return name, kind, wrong, note, took
+            finally:
+                editor.close()
+        finally:
+            server.close()
     finally:
-        editor.close()
-        server.close()
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def played(play, editor):
+    begun, note = time.monotonic(), []
+    try:
+        wrong, note = play(editor)
+        kind = "fault" if wrong else "ok"
+    except Wrong as error:
+        kind, wrong = "fault", str(error)
+    except Exception as error:
+        kind, wrong = "error", f"{type(error).__name__}: {error}"
+    if kind == "ok" and play not in ENDED and not editor.alive():
+        kind, wrong = "error", f"the editor ended, status {editor.process.returncode}"
+    reports = editor.reports()
+    if reports:
+        kind, wrong = "error", f"{wrong}; {reports[0][:3000]}"
+    return kind, wrong or "", note, time.monotonic() - begun
 
 
 def main():
@@ -360,16 +422,24 @@ def main():
     parser.add_argument("--sanitized", action="store_true")
     parser.add_argument("--jobs", type=int, default=3)
     parser.add_argument("--out", type=Path, default=Path("build/drive/edge"))
+    parser.add_argument("--json", type=Path, help="write [[name, kind, what is wrong], ...] here (lane.py)")
     args = parser.parse_intermixed_args()
+    names = [f.__name__ for f in ALL]
+    if unknown := set(args.names) - set(names):
+        parser.error(f"no such scenario: {', '.join(sorted(unknown))}")
     args.out.mkdir(parents=True, exist_ok=True)
-    jobs = [(n, args.exe, args.sanitized, args.out) for n in args.names or [f.__name__ for f in ALL]]
-    failed = 0
+    jobs = [(n, args.exe, args.sanitized, args.out) for n in args.names or names]
+    results = []
     with multiprocessing.get_context("spawn").Pool(args.jobs, maxtasksperchild=1) as pool:
-        for name, wrong, note, took in pool.imap_unordered(one, jobs):
-            failed += bool(wrong)
-            print(f"{'FAIL' if wrong else 'ok  '} {name} ({took:.0f} s): {'; '.join(note)} {wrong or ''}", flush=True)
-    return failed != 0
+        for name, kind, wrong, note, took in pool.imap_unordered(one, jobs) if len(jobs) > 1 else map(one, jobs):
+            results.append((name, kind, wrong))
+            known = f" (known: {EXPECTED[name][0]})" if name in EXPECTED else ""
+            print(f"{'ok  ' if kind == 'ok' else 'FAIL'} {name} ({took:.0f} s){known}: {'; '.join(note)} {wrong}",
+                  flush=True)
+    if args.json:
+        args.json.write_text(json.dumps(results))
+    return int(any(kind != "ok" for _, kind, _ in results))
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(reported(main))

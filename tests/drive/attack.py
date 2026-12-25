@@ -13,28 +13,25 @@ import multiprocessing
 import os
 from pathlib import Path
 import signal
+import subprocess
 import sys
 import time
 import traceback
 
 from PIL import Image
 
-from drive import Editor, Server, die_with_parent, np, target_for
+from drive import SCRATCH, Editor, Server, die_with_parent, np, reported, target_for
 from gen import TABLES, make
 from model import Model, Profile, Unmodelled
 from screen import CHARS, Letters, Screen
 import files
 
-SCRATCH = Path("/dev/shm/gui-fuzz")
 # The key that answers a question on the status row. None ends a session at its first question, for
 # a preview without such a key.
 ANSWER = "ctrl+Return"
-DRAIN_S = 90        # (E) 1,000 queued keys at 20 ms, four times as slow under sanitizers
-CALM_S = 0.002      # (E) run time in 0.2 s that a blinking caret stays under; ten arrow keys need 5 ms (M)
-HANG_S = 6.0        # (E) no answer for this long is reported as a hang; a person has given up by then
-SETTLED_S = 1.5     # (E) a save that is still behind another one lands within this
+HANG_S = 6.0        # (E) v1 only: no answer for this long is a hang; a person has given up by then
+SETTLED_S = 1.5     # (E) v1 only: a save that is still behind another one lands within this
 RESAVE_S = 0.5      # (E) v1 can take a save for a conflict; it is asked again after this
-ASKED_S = 0.4       # (E) a question is on the screen by then
 SLOW_S = 1.0        # (E) a key that takes this long to show is counted as slow, not failed
 IDLE_S = 2.0        # idle CPU is measured over this long
 IDLE_SHARE = 0.10   # (E) share of one CPU: caret blinking needs well under 1 %, a spin 100 %
@@ -66,6 +63,7 @@ class Asked(Exception):
 
 
 THEIRS = b"written by another program\n"
+LATER = b"written after the question\n"
 
 
 class Run:
@@ -76,6 +74,7 @@ class Run:
         self.v1 = target.role == "v1"
         self.sanitized = sanitized
         self.editor = Editor(server, target, base, sanitized=sanitized, size=case["size"])
+        self.editor.starved = self.plant.get("cpu")
         name, _ = files.FILES[case["file"]]
         self.path = self.editor.work / "d" / name       # the directory can go away without the sandbox
         self.stats = {"events": 0, "checks": 0, "slowest": 0.0, "slow": 0, "odd": 0, "rss": 0,
@@ -145,9 +144,6 @@ class Run:
         self.screen.digits = max(3, len(str(text.count(b"\n") + 1)))
         self.editor.settle(quiet=.03, timeout=3)
         self.stats["rss"] = self.first_rss = self.editor.usage()[1]
-
-    def close(self):
-        self.editor.close()
 
     def _dead(self):
         code = self.editor.process.wait()
@@ -319,20 +315,30 @@ class Run:
         self._send(self.editor.key, "ctrl+s")
 
     def _drain(self):
-        """Waits for the keys and the save still to be worked off. v2 takes one arrow key a
-        picture, 17 ms (M), and sleeps in between, so only the exact run time shows that it is
-        not done. The longest wait is reported."""
+        """Waits for the keys and the save still to be worked off. The longest wait is reported."""
         if self.v1 or not self.owed:
             return
-        self.owed, begun, calm = False, time.monotonic(), 0
-        used = self.editor.run_time()
-        while calm < 3 and self.editor.alive():
-            time.sleep(.2)
-            now = self.editor.run_time()
-            calm, used = calm + 1 if now - used < CALM_S * (3 if self.sanitized else 1) else 0, now
-            if time.monotonic() - begun > DRAIN_S:
-                raise Failure("busy", f"still at work {DRAIN_S} s after the last input")
-        self.stats["drain"] = max(self.stats["drain"], time.monotonic() - begun)
+        self.owed = False
+        self.stats["drain"] = max(self.stats["drain"], self._until(lambda: False)[1])
+
+    def _still(self):
+        """The picture once the editor has nothing left to do."""
+        if self.v1:
+            return self.editor.settle(quiet=.3)
+        self._until(lambda: False)
+        return self.editor.picture()
+
+    def _until(self, true):
+        """(whether `true()` came before the editor had nothing left to do, seconds)."""
+        begun = time.monotonic()
+        if self.v1:         # it is never still
+            while not true() and time.monotonic() - begun < 3:
+                time.sleep(.05)
+            return true(), time.monotonic() - begun
+        try:
+            return self.editor.comes(true), time.monotonic() - begun
+        except TimeoutError as error:
+            raise Failure("busy", str(error)) from None
 
     def do_check(self):
         self.check()
@@ -344,7 +350,7 @@ class Run:
         """Another window passes over this one. What it hid must come back."""
         if min(self.size) < 100 or self._late_letters():
             return
-        before = self.editor.settle(quiet=.3)
+        before = self._still()
         root = self.editor.server.root
         other = root.create_window(20, 20, 500, 400, 0, self.editor.server.x.screen().root_depth,
                                    background_pixel=0xff00ff, override_redirect=True)
@@ -364,7 +370,7 @@ class Run:
         """A full repaint must give the picture that small updates have built up."""
         if min(self.size) < 100 or self.model.wraps or self._late_letters():
             return      # a wrapped text may rightly come back with another top row
-        before = self.editor.settle(quiet=.3)
+        before = self._still()
         width, height = self.size
         self.editor.resize(width + 40, height)      # a new height may rightly bring another top row
         self.editor.settle()
@@ -372,21 +378,24 @@ class Run:
         self._same_picture(before, "after a resize there and back")
 
     def _same_picture(self, before, what):
-        end = time.monotonic() + 3  # a blinking caret needs both phases
-        while time.monotonic() < end:
-            now = self.editor.settle(quiet=.03, timeout=.5)
-            if now.shape == before.shape:
-                changed = (now != before).any(axis=2)
-                rows = np.flatnonzero(changed.any(axis=1))
-                columns = np.flatnonzero(changed.any(axis=0))
-                if not len(rows):
-                    return
-                box = columns[0], rows[0], columns[-1] + 1, rows[-1] + 1
-                if box[2] - box[0] <= 40 and box[3] - box[1] <= 40:
-                    return  # the caret in its other phase
-            else:
+        box = None
+
+        def same():
+            nonlocal box
+            now = self.editor.picture()
+            if now.shape != before.shape:
                 box = now.shape
-            time.sleep(.1)
+                return False
+            changed = (now != before).any(axis=2)
+            rows = np.flatnonzero(changed.any(axis=1))
+            columns = np.flatnonzero(changed.any(axis=0))
+            if not len(rows):
+                return True
+            box = columns[0], rows[0], columns[-1] + 1, rows[-1] + 1
+            return box[2] - box[0] <= 40 and box[3] - box[1] <= 40     # the caret in its other phase
+
+        if self._until(same)[0]:
+            return
         self.before = before        # kept as evidence beside the last picture
         raise Failure("stale-pixels", f"the picture differs {what}, in {tuple(map(int, box))}")
 
@@ -415,17 +424,23 @@ class Run:
             self._refused("a save while the directory was away", "x")
             gone.rename(self.path.parent)
             return
-        if what == "replace":
-            other = self.path.with_name("other")
-            other.write_bytes(THEIRS)
-            other.rename(self.path)
-        elif what == "delete":
+        if what == "delete":
             self.path.unlink()
         elif what == "touch":
             os.utime(self.path)
-        else:
+        elif what == "readonly":
             self.path.chmod(0o444)
+        else:                       # "late:..." once more when the question stands: see _answered
+            self._other(THEIRS)
+            if what == "both":
+                self.path.chmod(0o444)
         self.conflict = what
+
+    def _other(self, data):
+        """Another program's version takes the name."""
+        other = self.path.with_name("other")
+        other.write_bytes(data)
+        other.rename(self.path)
 
     def _refused(self, what, letter):
         """A save that cannot work: the editor lives, and later saves show that it kept the text."""
@@ -433,7 +448,6 @@ class Run:
         self.editor.key(letter)
         self.editor.key("ctrl+s")
         self.owed = True
-        time.sleep(ASKED_S)
         self._drain()
         if not self.editor.alive():
             self._dead()
@@ -457,9 +471,8 @@ class Run:
             self.probe()
         self.editor.key("ctrl+s")
         self.editor.ask_close()
-        try:
-            code = self.editor.process.wait(timeout=2)
-        except Exception:
+        code = self._ends()
+        if code is None:
             return  # refused, because the text was not saved yet: the usual end follows
         now = self.path.read_bytes()
         if code:
@@ -478,16 +491,26 @@ class Run:
             self.model.insert("y", time.monotonic())
             self.editor.key("y")    # another key also withdraws the request before it
             ask()
-            time.sleep(.5)
+            self.owed = True
+            self._drain()
             if not self.editor.alive():
                 raise Failure("lost-text", "the first request to close dropped unsaved text")
 
+    def _ends(self):
+        """The exit status, or None if the editor has nothing left to do and stays."""
+        if self.v1:
+            try:
+                return self.editor.process.wait(timeout=HANG_S)
+            except subprocess.TimeoutExpired:
+                return None
+        self._until(lambda: not self.editor.alive())
+        return self.editor.process.poll()
+
     def _quit(self):
         self.editor.key("ctrl+q")
-        try:
-            code = self.editor.process.wait(timeout=HANG_S)
-        except Exception:
-            raise Failure("hang", f"Ctrl+Q on saved text did not end the process in {HANG_S} s") from None
+        code = self._ends()
+        if code is None:
+            raise Failure("hang", "Ctrl+Q on saved text did not end the process")
         if code:
             self._dead()
         if not self.model.matches(self.path.read_bytes()):
@@ -504,11 +527,46 @@ class Run:
             return None
 
     def _save(self, accept):
-        """Ctrl+S, then the file's bytes once `accept` takes them, or the last bytes seen."""
+        """Ctrl+S, then the file's bytes once `accept` takes them, or those the editor left there."""
         if not self.focused:
             self.do_focus(True)
+        if self.v1:
+            return self._save_v1(accept)
         if self.conflict or self._protected():
             return self._answered(accept)
+        before, read, data, shown = self._identity(), None, b"", False
+        self.editor.clear_damage()
+
+        def saved():
+            nonlocal read, data, shown
+            shown = shown or self.editor.wait_damage(0) is not None
+            now = self._identity()
+            if now is None or now == read:
+                return False
+            read, data = now, self.path.read_bytes()
+            if now != before and self.plant.get("at") == self.step and self.plant.get("kind") in ("byte", "tear"):
+                data = self._spoil(data)
+                read = self._identity()
+            return now != before and accept(data)
+
+        self.editor.key("ctrl+s")
+        came, waited = self._until(saved)
+        if not self.editor.alive():
+            self._dead()
+        self.stats["slowest"] = max(self.stats["slowest"], waited)
+        if not came and not shown and read == before and not accept(data):
+            raise Failure("hang", "no file and no change on the screen after Ctrl+S, and nothing at work")
+        return data
+
+    def _spoil(self, data):
+        """A planted fault: the file on the disk is not what the editor wrote."""
+        half = len(data) // 2
+        data = data[:half] + (bytes([data[half] ^ 1]) + data[half + 1:] if self.plant["kind"] == "byte" else b"")
+        self.path.write_bytes(data)
+        return data
+
+    def _save_v1(self, accept):
+        """v1 is never still, so this one goes by the clock. It presses again if nothing happens."""
         before = self._identity()
         self.editor.clear_damage()
         begun = time.monotonic()
@@ -518,26 +576,21 @@ class Run:
             now = self._identity()
             waited = time.monotonic() - begun
             answered = answered or self.editor.wait_damage(0) is not None
-            if now is not None and (now != read or data is None):
+            if now is not None and now != read:
                 read, data, changed = now, self.path.read_bytes(), time.monotonic()
-                if self.plant.get("at") == self.step and self.plant["kind"] in ("byte", "tear") and now != before:
-                    half = len(data) // 2
-                    data = data[:half] + (bytes([data[half] ^ 1]) + data[half + 1:]
-                                          if self.plant["kind"] == "byte" else b"")
-                    self.path.write_bytes(data)
+                if self.plant.get("at") == self.step and self.plant.get("kind") in ("byte", "tear") and now != before:
+                    data = self._spoil(data)
                     read = before = self._identity()
                     again = 9
             if read is not None and accept(data) and (now != before or waited > .4):
                 self.stats["slowest"] = max(self.stats["slowest"], waited)
-                if self.v1:
-                    time.sleep(.2)  # v1 takes a save at the end of another one for a conflict
+                time.sleep(.2)      # it takes a save at the end of another one for a conflict
                 return data
             if not self.editor.alive():
                 self._dead()
-            if now is not None and now != before and time.monotonic() - changed > SETTLED_S and \
-                    not (self.v1 and again < 3):
-                return data     # saved, and it stays wrong
-            if self.v1 and waited > RESAVE_S * (1 + again) and again < 3:
+            if now is not None and now != before and time.monotonic() - changed > SETTLED_S and again >= 3:
+                return data         # saved, and it stays wrong
+            if waited > RESAVE_S * (1 + again) and again < 3:
                 again += 1
                 self.stats["resaved"] += 1
                 self.editor.key("ctrl+s")
@@ -551,30 +604,56 @@ class Run:
         return not self.v1 and self.path.exists() and not self.path.stat().st_mode & 0o200
 
     def _answered(self, accept):
-        """Ctrl+S where the editor has to ask first, and the answer; the file's bytes at the end."""
+        """Ctrl+S where the editor has to ask first, and the one answer; the file's bytes at the end.
+        With the conflict "late:..." the file changes once more while the question stands. Then the
+        answer does nothing, the next one neither, and Ctrl+S asks again."""
         what, self.conflict = self.conflict or "protected", None
-        before, theirs = self._identity(), self.path.read_bytes() if self.path.exists() else None
-        for n, press in enumerate(("ctrl+s", ANSWER, ANSWER)):  # changed and protected are two questions
-            if press is None:
-                self.editor.key("ctrl+q")           # the text is unsaved, so this is refused as well
-                time.sleep(ASKED_S)
-                if not self.editor.alive():
-                    raise Failure("lost-text", "Ctrl+Q while a question stood dropped the text")
-                self._reports()
-                raise Asked
-            self.editor.key(press)
+        if self._asks(what, accept):
+            return self.path.read_bytes()
+        if ANSWER is None:
+            self.editor.key("ctrl+q")           # the text is unsaved, so this is refused as well
             self.owed = True
-            time.sleep(ASKED_S)
             self._drain()
             if not self.editor.alive():
-                self._dead()
-            now = self.path.read_bytes() if self.path.exists() else None
-            if n == 0 and what != "touch" and (now != theirs or self._identity() != before):
-                raise Failure("overwrote", f"the first save wrote without a question ({what})")
-            # The same bytes may have been there before: only a new file shows that it was written.
-            if now is not None and accept(now) and self._identity() != before:
-                return now
-        return now or b""
+                raise Failure("lost-text", "Ctrl+Q while a question stood dropped the text")
+            self._reports()
+            raise Asked
+        if what.startswith("late:"):
+            if what == "late:replace":
+                self._other(LATER)
+            elif what == "late:delete":
+                self.path.unlink()
+            else:
+                self.path.chmod(0o444)
+            before = self._identity()
+            for n in ("the answer to an older question", f"a second {ANSWER}"):
+                self._press(ANSWER)
+                if self._identity() != before:
+                    raise Failure("overwrote", f"{n} wrote over a newer fact ({what})")
+            self._asks(what, accept)
+        before = self._identity()
+        self._press(ANSWER)
+        now = self.path.read_bytes() if self.path.exists() else b""
+        if accept(now) and self._identity() == before:  # the same bytes may have been there before
+            raise Failure("wrong-text", f"{ANSWER} saved nothing ({what})")
+        return now
+
+    def _asks(self, what, accept):
+        """Ctrl+S may only ask. After a mere touch it may also save: then this is True."""
+        before = self._identity()
+        self._press("ctrl+s")
+        if self._identity() == before:
+            return False
+        if what == "touch" and accept(self.path.read_bytes()):
+            return True
+        raise Failure("overwrote", f"Ctrl+S wrote without a question ({what})")
+
+    def _press(self, chord):
+        self.editor.key(chord)
+        self.owed = True
+        self._drain()
+        if not self.editor.alive():
+            self._dead()
 
     def check(self):
         self._drain()
@@ -608,12 +687,16 @@ class Run:
         when = time.monotonic()
         self.model.insert("x", when)
         self.editor.key("x")
-        took = self.editor.wait_damage(HANG_S)
+        if self.v1:
+            took = self.editor.wait_damage(HANG_S)
+        else:
+            shown, took = self._until(lambda: self.editor.wait_damage(0) is not None)
+            took = took if shown else None
         self.last_key = "type"
         if not self.editor.alive():
             self._dead()
         if took is None:
-            raise Failure("hang", f"a typed character did not change the window in {HANG_S} s")
+            raise Failure("hang", "a typed character did not change the window")
         self.stats["slowest"] = max(self.stats["slowest"], took)
         self.stats["slow"] += took > SLOW_S
 
@@ -706,7 +789,7 @@ def calibrate(server, target, *, sanitized=False, base=SCRATCH):
         editor.settle()
         Screen.letters[target.role] = Letters(editor, Screen(editor))
     finally:
-        editor.close()
+        editor.forget()
 
 
 # -- running ------------------------------------------------------------------------------------
@@ -732,10 +815,7 @@ def play(case, server, target, *, sanitized=False, keep=None, plant=None):
         run.stats["seconds"] = time.monotonic() - begun
         return failure, run.stats
     finally:
-        run.close()
-        for path in run.editor.logs.iterdir():
-            path.unlink()
-        run.editor.logs.rmdir()
+        run.editor.forget()
 
 
 def shrink(case, fails, *, budget=80, seconds=150):
@@ -838,13 +918,14 @@ def main():
     parser.add_argument("--exe", required=True)
     parser.add_argument("--role", choices=["v1", "v2"], default="v2")
     parser.add_argument("--sanitized", action="store_true")
-    parser.add_argument("--seeds", default="0:20", help="first:last+1")
+    parser.add_argument("--seeds", default="0:20", help="first:last+1, or a list: 3,17,20")
     parser.add_argument("--jobs", type=int, default=2)
     parser.add_argument("--seconds", type=float, default=600)
     parser.add_argument("--files", type=lambda s: s.split(","))
     parser.add_argument("--mode", choices=list(TABLES))
     parser.add_argument("--shrink", type=float, default=150, help="seconds per failure, 0 for none")
     parser.add_argument("--out", default="build/drive")
+    parser.add_argument("--json", type=Path, help="write [[seed, kind or null, text, statistics], ...] here (lane.py)")
     args = parser.parse_intermixed_args()
     SCRATCH.mkdir(mode=0o700, exist_ok=True)
     options = {"exe": args.exe, "role": args.role, "sanitized": args.sanitized, "files": args.files,
@@ -869,10 +950,17 @@ def main():
         finally:
             server.close()
         return int(status)
-    first, last = map(int, args.seeds.split(":"))
-    jobs = [(options, list(range(first + i, last, args.jobs))) for i in range(args.jobs)]
+    if ":" in args.seeds:
+        seeds = range(*map(int, args.seeds.split(":")))
+    else:
+        seeds = [int(seed) for seed in args.seeds.split(",")]
+    jobs = [(options, seeds[i::args.jobs]) for i in range(args.jobs)]
     with multiprocessing.get_context("spawn").Pool(args.jobs) as pool:
         results = [r for part in pool.map(_worker, jobs, chunksize=1) for r in part]
+    if args.json:
+        args.json.write_text(json.dumps(results))
+    if len(results) < len(seeds):
+        print(f"\nthe time was up: {len(seeds) - len(results)} of {len(seeds)} sessions were not played")
     done = [r for r in results if r[1] != "harness"]
     failed = [r for r in done if r[1]]
     total = {k: sum(r[3].get(k, 0) for r in done)
@@ -893,4 +981,4 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(reported(main))

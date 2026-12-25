@@ -15,13 +15,12 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import socket
 import sys
 import time
 
-from drive import DriveError, Editor, Server, target_for
-
-SCRATCH = Path("/dev/shm/gui-fuzz")
+from drive import SCRATCH, DriveError, Editor, Server, reported, target_for
 
 
 def act(editor, path, line):
@@ -73,6 +72,7 @@ def act(editor, path, line):
 
 
 def serve(args, address):
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(3))   # and clean up
     base = SCRATCH / f"hand{os.getpid()}"
     server = Server(base)
     editor = Editor(server, target_for(args.role, args.exe), SCRATCH, sanitized=args.sanitized,
@@ -107,7 +107,7 @@ def serve(args, address):
                         return
     finally:
         address.unlink(missing_ok=True)
-        editor.close()
+        editor.forget()
         server.close()
 
 
@@ -137,4 +137,4 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(reported(main))

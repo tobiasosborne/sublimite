@@ -4,6 +4,10 @@ Input is XTest, so the editor sees what a keyboard and a mouse would send. The s
 server cookie and the stop routine are the contract suite's (tests/contract). Everything
 started here is stopped here, by PID. Nothing runs while DISPLAY or WAYLAND_DISPLAY is set, and no
 editor starts except on a display of DISPLAYS with every profile directory in its sandbox.
+
+Nothing here waits for a fixed time and then judges. Editor.comes waits until something is true, or
+until neither the editor nor its X server has run for STILL_S and none of their threads wants a
+CPU: then nothing more will come, however slow the machine is.
 """
 
 from contextlib import contextmanager
@@ -11,16 +15,25 @@ import ctypes
 import hashlib
 import os
 from pathlib import Path
+import re
 import resource
+import shutil
 import signal
 import subprocess
 import sys
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "contract"))
+
+
+def refuse(why):
+    print(f"refused: {why}", file=sys.stderr)
+    sys.exit(2)
+
+
 # The person's session must not be reachable from here, not even by a library default.
 if {"DISPLAY", "WAYLAND_DISPLAY"} & os.environ.keys():
-    sys.exit("refused: DISPLAY or WAYLAND_DISPLAY is set. Start with: env -u DISPLAY -u WAYLAND_DISPLAY python3 ...")
+    refuse("DISPLAY or WAYLAND_DISPLAY is set. Start with: env -u DISPLAY -u WAYLAND_DISPLAY python3 ...")
 
 import numpy as np  # noqa: E402
 from Xlib import X, XK, Xatom, display as xdisplay, error as xerror, protocol  # noqa: E402
@@ -30,7 +43,24 @@ from PIL import Image  # noqa: E402
 import sandbox as contract_sandbox  # noqa: E402
 from xserver import READY_S, STOP_S, available, cookie, read_display, stop  # noqa: E402
 
-DISPLAYS = range(300, 360)  # clear of :0, the contract's :120-:199 and the workers' :2xx
+
+def displays(text):
+    """":300-:359" as a range. Below :100 stand the displays of people."""
+    match = re.fullmatch(r":(\d{3,4})-:(\d{3,4})", text)
+    numbers = match and range(int(match[1]), int(match[2]) + 1)
+    if not numbers or numbers[0] < 100:
+        refuse(f"{text!r} is not a range of private displays such as :300-:359")
+    return numbers
+
+
+# Clear of the contract's :120-:199 and the workers' :2xx. The landing run (lane.py) has its own range.
+DISPLAYS = displays(os.environ.get("DRIVE_DISPLAYS", ":300-:359"))
+SCRATCH = Path(os.environ.get("DRIVE_SCRATCH", "/dev/shm/gui-fuzz"))    # memory, not the disk
+SERVED = "xvfb-bytes"   # in the landing run's SCRATCH: what each Xvfb wrote, pictures and answers to us
+START_S = 60        # (E) a window and its picture; 5 s was the longest (M, 95 MiB, load 33)
+STILL_S = .15       # an idle editor and its Xvfb do not run at all for 5 s; while either has work left the
+                    # longest pause is 66 ms (M, 150 arrow keys, one a picture, load 22)
+BUSY_S = 90         # (E) work that lasts longer after the last input is an endless loop
 
 # What the keyboard can type beyond the us layout: put on free keycodes once, before the
 # editor starts, so that no keymap changes while it runs.
@@ -61,20 +91,38 @@ def die_with_parent():
 resource.setrlimit(resource.RLIMIT_CORE, (1, resource.getrlimit(resource.RLIMIT_CORE)[1]))
 
 
+def written(pid="self"):
+    """Bytes this process and the children it has reaped gave to write(2) and its kin."""
+    return int(re.search(r"wchar: (\d+)", Path(f"/proc/{pid}/io").read_text())[1])
+
+
+def runs(pid):
+    """(nanoseconds all threads have run, whether one of them runs, waits for a CPU or for a disk)."""
+    total, busy = 0, False
+    for task in Path(f"/proc/{pid}/task").glob("*"):
+        try:
+            total += int((task / "schedstat").read_text().split()[0])
+            busy |= (task / "stat").read_text().rsplit(")", 1)[1].split()[0] in "RD"
+        except (FileNotFoundError, ProcessLookupError):     # that thread has ended
+            pass
+    return total, busy
+
+
 class DriveError(RuntimeError):
     """The harness itself failed: never a verdict about the editor."""
 
 
 class NumberTaken(DriveError):
-    pass
+    """Another process took the display between the look and the start."""
 
 
-def pick_display(offset=0):
-    numbers = list(DISPLAYS)
-    for number in numbers[offset:] + numbers[:offset]:
-        if available(number):
-            return number
-    raise DriveError("no free display")
+def reported(main):
+    """main()'s exit status. What the machine lacks is one line and status 2, never a verdict."""
+    try:
+        return main()
+    except DriveError as error:
+        print(f"environment: {error}", file=sys.stderr)
+        return 2
 
 
 class Server:
@@ -82,14 +130,16 @@ class Server:
 
     def __init__(self, directory, screen=(1920, 1200), offset=0):
         self.dir = Path(directory)
+        SCRATCH.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.dir.mkdir(mode=0o700, exist_ok=True)
-        for attempt in range(4):    # another run of this tool can take the number in between
-            try:
-                self._start(screen, pick_display((offset + 7 * attempt) % len(DISPLAYS)))
-                return
-            except NumberTaken:
-                if attempt == 3:
-                    raise
+        numbers = list(DISPLAYS)
+        for number in numbers[offset % len(numbers):] + numbers[:offset % len(numbers)]:
+            if available(number):
+                try:
+                    return self._start(screen, number)
+                except NumberTaken:     # Xvfb's own lock decides between two runs that saw it free
+                    continue
+        raise DriveError(f"no free display in :{numbers[0]} to :{numbers[-1]}")
 
     def _start(self, screen, number):
         self.number = number
@@ -99,6 +149,8 @@ class Server:
         auth.write_bytes(self.cookie)
         auth.chmod(0o600)
         read_fd, write_fd = os.pipe()
+        if not shutil.which("Xvfb"):
+            raise DriveError("Xvfb is not installed")
         with (self.dir / "Xvfb.log").open("wb") as log:
             self.process = subprocess.Popen(
                 ["Xvfb", self.name, "-displayfd", str(write_fd), "-noreset", "-nolisten", "tcp",
@@ -109,13 +161,22 @@ class Server:
         os.close(write_fd)
         try:
             if read_display(read_fd, READY_S * 4) != f"{self.number}\n".encode():
-                raise NumberTaken(f"Xvfb did not take {self.name}")
+                said = " ".join((self.dir / "Xvfb.log").read_text(errors="replace").split())
+                if available(number):   # nobody else has it either
+                    raise DriveError(f"Xvfb does not start on {self.name}: {said[-300:]}")
+                raise NumberTaken
             os.environ["XAUTHORITY"] = str(auth)
-            self.x = xdisplay.Display(self.name)
+            try:
+                self.x = xdisplay.Display(self.name)
+            except xerror.DisplayConnectionError as error:
+                raise DriveError(str(error)) from None
             self.x.set_error_handler(lambda *_: None)  # a window can vanish under a request
             self.root = self.x.screen().root
             self.x.damage_query_version()
             self._map_keys()
+            # Another program's window. With the focus on the root, keys still go to the window under the pointer.
+            self.elsewhere = self.root.create_window(0, 0, 1, 1, 0, 0, X.InputOnly, X.CopyFromParent)
+            self.elsewhere.map()
         except BaseException:
             stop(self.process, STOP_S * 4)
             raise
@@ -162,7 +223,14 @@ class Server:
             self.x.close()
         except Exception:  # the server may be gone already
             pass
+        if "DRIVE_SCRATCH" in os.environ and self.process.poll() is None:
+            with (SCRATCH / SERVED).open("a") as ledger:
+                ledger.write(f"{written(self.process.pid)}\n")
         stop(self.process, STOP_S * 4)
+        for name in ("Xauthority", "Xvfb.log"):
+            (self.dir / name).unlink(missing_ok=True)
+        if not any(self.dir.iterdir()):
+            self.dir.rmdir()
 
 
 class Sandbox(contract_sandbox.Sandbox):
@@ -214,6 +282,8 @@ class Editor:
         self.size = size
         self.process = self.window = self.damage = None
         self.measured = None    # the self-test measures a stand-in process here
+        self.starved = None     # and makes the editor wait for this crowded CPU
+        self.held_back = False
         self.launches = 0
 
     # -- life ---------------------------------------------------------------------------
@@ -227,7 +297,7 @@ class Editor:
                 "WAYLAND_DISPLAY" in env or homes:
             raise DriveError(f"refused to start on {env.get('DISPLAY')!r}, outside the sandbox: {homes}")
 
-    def start(self, path, *, timeout=20.0, paints=True):
+    def start(self, path, *, timeout=START_S, paints=True):
         self._private()
         log = (self.logs / f"stderr-{self.launches}").open("wb")
         self.launches += 1
@@ -235,6 +305,9 @@ class Editor:
         launch = self.sandbox.start if self.sandbox._primary is None else self._again
         with log:
             self.process = launch([*self.args, str(path)], stdout=log, stderr=log)
+        if self.starved is not None:
+            os.sched_setaffinity(self.process.pid, {self.starved})
+            os.sched_setscheduler(self.process.pid, os.SCHED_IDLE, os.sched_param(0))
         self.window = None
         while self.window is None:
             if self.process.poll() is not None:
@@ -295,10 +368,29 @@ class Editor:
                 path.chmod(0o700)
         self.sandbox.close()
 
+    def forget(self):
+        """close(), and the logs go too."""
+        self.close()
+        shutil.rmtree(self.logs)
+
     # -- input --------------------------------------------------------------------------
 
     def _fake(self, kind, detail, x=0, y=0):
         xtest.fake_input(self.server.x, kind, detail, x=x, y=y)
+
+    def _flush(self):
+        if not self.held_back:
+            self.server.x.flush()
+
+    @contextmanager
+    def at_once(self):
+        """The keys and clicks inside reach the editor together, however slow this process is."""
+        self.held_back = True
+        try:
+            yield
+        finally:
+            self.held_back = False
+            self._flush()
 
     def key(self, chord, count=1):
         """chord: "a", "Left", "ctrl+shift+Left"; count repeats the last key with the
@@ -317,7 +409,7 @@ class Editor:
             self._fake(X.KeyRelease, code)
         for c in reversed(codes):
             self._fake(X.KeyRelease, c)
-        self.server.x.flush()
+        self._flush()
 
     def type(self, text):
         shift = self.server.key_for("shift")[0]
@@ -331,24 +423,25 @@ class Editor:
             self._fake(X.KeyRelease, code)
         if down:
             self._fake(X.KeyRelease, shift)
-        self.server.x.flush()
+        self._flush()
 
     def hold(self, name, down):
         code, _ = self.server.key_for(name)
         self._fake(X.KeyPress if down else X.KeyRelease, code)
-        self.server.x.flush()
+        self._flush()
 
-    def move(self, x, y):
-        box = self.window.get_geometry()
+    def move(self, x, y, box=None):
+        """`box`: the window's geometry if it is known; asking for it sends what is held back."""
+        box = box or self.window.get_geometry()
         self._fake(X.MotionNotify, 0, x=box.x + int(x), y=box.y + int(y))
-        self.server.x.flush()
+        self._flush()
 
     def button(self, number, down):
         self._fake(X.ButtonPress if down else X.ButtonRelease, number)
-        self.server.x.flush()
+        self._flush()
 
-    def click(self, x, y, *, button=1, shift=False, count=1):
-        self.move(x, y)
+    def click(self, x, y, *, button=1, shift=False, count=1, box=None):
+        self.move(x, y, box)
         if shift:
             self.hold("shift", True)
         for _ in range(count):
@@ -372,7 +465,7 @@ class Editor:
         if on:
             self.server.x.set_input_focus(self.window, X.RevertToParent, X.CurrentTime)
         else:
-            self.server.x.set_input_focus(self.server.root, X.RevertToParent, X.CurrentTime)
+            self.server.x.set_input_focus(self.server.elsewhere, X.RevertToParent, X.CurrentTime)
         self.server.x.flush()
 
     def ask_close(self):
@@ -454,15 +547,41 @@ class Editor:
         return ((int(fields[11]) + int(fields[12])) / ticks,
                 int(fields[21]) * os.sysconf("SC_PAGE_SIZE"), int(fields[17]))
 
-    def run_time(self):
-        """Seconds all threads have run, exact to the switch, unlike the ticks of usage()."""
-        total = 0
-        for task in Path(f"/proc/{self.process.pid}/task").glob("*/schedstat"):
+    def comes(self, true, limit=BUSY_S):
+        """True as soon as `true()` is. False when the editor has worked off everything sent so far
+        and it still is not. TimeoutError if the editor is at work for `limit` seconds."""
+        self.server.x.sync()        # the server has passed on what was sent
+        begun = quiet = time.monotonic()
+        before = None
+        while True:
+            if true():
+                return True
+            if not self.alive():
+                return bool(true())
+            server = runs(self.server.process.pid)[0]
+            time.sleep(.005)
             try:
-                total += int(task.read_text().split()[0])
-            except (FileNotFoundError, ProcessLookupError):     # that thread has ended
-                pass
-        return total / 1e9
+                editor = runs(self.process.pid)
+            except FileNotFoundError:
+                continue
+            now, (served, serving) = time.monotonic(), runs(self.server.process.pid)
+            if editor != before or editor[1] or serving or served != server:
+                before, quiet = editor, now
+            elif now - quiet > STILL_S:
+                return bool(true())
+            if now - begun > limit:
+                raise TimeoutError(f"still at work {limit} s after the last input")
+
+    def idle(self):
+        """Waits until the editor has worked off everything; the seconds that took."""
+        begun = time.monotonic()
+        self.comes(lambda: False)
+        return time.monotonic() - begun
+
+    def ends(self):
+        """The exit status once the editor ends, or None if it has nothing left to do and stays."""
+        self.comes(lambda: not self.alive())
+        return self.process.poll()
 
     def reports(self):
         """Sanitizer output and failed assertions, from the log files and stderr."""
@@ -476,19 +595,3 @@ class Editor:
                 found.append(f"{path}:\n{text}")
         return found
 
-
-@contextmanager
-def session(target, base, *, args=None, sanitized=False, size=(1200, 800), offset=0, server=None):
-    """An editor (not started yet) on a server of its own, or on the one given."""
-    own = server is None
-    if own:
-        server = Server(Path(base) / f"x{os.getpid()}", offset=offset)
-    try:
-        editor = Editor(server, target, base, args=args, sanitized=sanitized, size=size)
-        try:
-            yield editor
-        finally:
-            editor.close()
-    finally:
-        if own:
-            server.close()

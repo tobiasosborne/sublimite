@@ -14,7 +14,7 @@ from model import cell_width, column_of, line_end, line_start, next_edge
 
 CARET = {"v1": (112, 173, 234), "v2": (0x22, 0x6b, 0xc0)}
 RIGHT = {"v1": 100, "v2": 0}      # v1's minimap, not text
-WAIT_S = 2.5        # (E) the picture may lag the keys this long under load; a blink is 1 s
+WAIT_S = 2.5        # (E) v1 only: the picture may lag the keys this long under load; a blink is 1 s
 INK = 28            # (E) grey levels: less contrast than this inside a cell is no ink
 APART = .5          # (E) difference from the expected letter that counts as wrong, as a share of
                     # the ink of the fuller of the two: a missing letter is 1, any colour is 0
@@ -82,7 +82,7 @@ class Screen:
             return None
         return x, y, width, height
 
-    def wait_caret(self, other=None, timeout=3):
+    def wait_caret(self, other=None, timeout=20):
         end = time.monotonic() + timeout
         while time.monotonic() < end:
             box = self.caret()
@@ -93,19 +93,29 @@ class Screen:
 
     def judge(self, state, wraps=False, tab=4):
         """None, or (kind, detail) if the caret stays away or a row shows other text."""
-        end, wrong = time.monotonic() + WAIT_S, None
-        while True:
+        wrong = None
+
+        def right():
+            nonlocal wrong
             picture = self.editor.picture()
             box = self.caret(picture)
             if box is None:     # or blinking: what was wrong while it showed says more
                 wrong = wrong or ("caret-missing", "no caret in the window after a key that moves it")
-            else:
-                wrong = self._rows(picture, box, state, wraps, tab)
-                if wrong is None:
-                    return None
+                return False
+            wrong = self._rows(picture, box, state, wraps, tab)
+            return wrong is None
+
+        if self.role != "v1":
+            try:
+                return None if self.editor.comes(right) else wrong
+            except TimeoutError as error:
+                return "busy", str(error)
+        end = time.monotonic() + WAIT_S
+        while not right():
             if time.monotonic() > end:
                 return wrong
             time.sleep(.02)
+        return None
 
     def _cells(self, text, start, most, tab):
         """The characters of a line, one a cell: " " for a tab's cells; None from the first

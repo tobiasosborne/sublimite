@@ -147,8 +147,13 @@ def fonts(r):
     return [["key", r.choice(["ctrl+=", "ctrl+-"]), _count(r, 5)], *writing(r)[:2], ["key", "ctrl+0", 1]]
 
 
+# "both" is changed and write-protected. "late:..." changes once more after the question.
+DISK_KINDS = ["replace", "delete", "readonly", "touch", "both", "late:replace", "late:delete", "late:readonly",
+              "directory", "directory"]
+
+
 def disk(r):
-    return [["disk", r.choice(["replace", "delete", "readonly", "touch", "directory", "directory"])], *writing(r)[:2]]
+    return [["disk", r.choice(DISK_KINDS)], *writing(r)[:2]]
 
 
 NORMAL = [(writing, 10), (selecting, 4), (undoing, 4), (scripts, 2), (mouse, 2), (brackets, 2), (cover, 1)]
