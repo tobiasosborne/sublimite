@@ -3,11 +3,9 @@ docs/reviews/wave1-journal-writer-landing-opus.md, with inputs, expected and act
 checkout is on branch t3/land-journal-writer now: your work merged with v2 and with the review file. Go on there.
 
 Must-fix, each with a test that fails first, in journal_test or the fuzzer, and stays:
-- MF1. Barrier credits. A barrier spends only the credit of the save that asks for it. This changes the signed header;
-  the advisor's ruling is asked for and you get it as a message. Do MF2 to MF5 first, and keep MF1 in a commit of its
-  own. The recommendation, on which you may prepare the test: `journal_sync(j, payer, through, out)`. With a cutoff as
-  payer it spends only that cutoff's credit, with NULL only free capacity; journal_capture funds three barriers and five
-  requests. A sync on a position that is already durable spends nothing.
+- MF1. Barrier credits. Implement amendment A37 (end of docs/decisions/wave0-plan-amendments.md): the payer parameter,
+  rules (a) to (d), the invariant, and the sentences on capture's WAIT and the member's SOURCE, all in journal.h. In a
+  commit of its own.
 - MF2. A new BASE ends every older checkpoint of its buffer and every request that would join one. Teach the fuzzer
   reloads: a BASE on a live buffer is legal.
 - MF3. No ASSERT that a short or failed write can reach (A15). Walk through every ASSERT of writer.c with that question
@@ -23,8 +21,13 @@ The reviewer's own random driver found what the author's model could not, becaus
 /home/tobias/.t3/worktrees/sublimite/t3-21272168-74b17dd554cca8ef/build/review/rnd.c (cx.c beside it holds the ten
 counter-examples). Bring it into the tree as tests/journal_ledger_test.c, cleaned up to house style, with a fixed seed
 range that runs in a few seconds in the sanitizer and the TSan lane. Keep its independent ledger; do not rewrite it in
-terms of the writer. It must find each of MF1 to MF5 in the old writer, or say which it cannot. Do not change that
+terms of the writer. Extend it with two or more open saves, syncs that belong to no save, a full request
+table, reloads, and a replacement conflict checkpoint. Images stay in memfds, with a cap on total bytes. It must find each
+of MF1 to MF5 in the old writer, or say which it cannot. Do not change that
 checkout.
+
+Each of MF1 to MF5 has a NAMED test that fails on e6eb9d7b, and rules (a) to (d) of A37 have one each. Show the red run of
+each. The same reviewer re-checks your changes.
 
 Not in this round: the review's backlog list. If an item turns out to be larger than it says, stop and report.
 

@@ -611,3 +611,31 @@ The viewport walker accepts a caret inside a cluster and does not correct it (E1
 ## A36. Every bench, fuzz or torture job states a cap on total bytes written (advisor, 2026-12-25)
 A cap on file size and run time is not enough: the runs behind A35 wrote about 3 TB. Every brief gives a total. No further
 disk-saturating run on Tobias's laptop without the advisor's agreement.
+
+## A37. Who pays for a barrier, and two answers of the journal's runtime header (advisor, 2026-12-25; docs/reviews/wave1-journal-writer-landing-opus.md)
+Amends the signed runtime section of journal.h. The header must say all of this.
+- **Signature:** `journal_sync(journal *, journal_cutoff *payer, journal_position through, journal_request **out)`. There
+  is no second call and no matching by position.
+- **(a) Free capacity first**, for both forms. With a cutoff as payer, a barrier takes free capacity if there is any, and
+  that save's credit only when there is none. With NULL it uses free capacity only and may return LIMIT. (If a save
+  always spent its own credit, one with many peer checkpoints would get LIMIT in an image with plenty of room.)
+- **(b) Credits serve from PREPARED on.** Before PREPARED a cutoff's credits cannot be spent. LIMIT there is a definite
+  pre-prepare failure: the save is refused and nothing on disk has changed.
+- **(c) The last credit belongs to the terminal.** Capture funds three barriers (PREPARED, conflict checkpoint, terminal)
+  and five requests (declaration, terminal, three barriers). The last credit can be spent only by a sync whose `through`
+  covers this cutoff's appended FINISHED or CANCELLED. An extra conflict barrier may get LIMIT; the terminal never does.
+- **(d) Nothing is spent for nothing.** A sync at an already durable position spends no seal. When one PAD serves several
+  requests, an unspent credit goes back to its own cutoff, or to free capacity if that cutoff has been released.
+- **Invariant:** from PREPARED on, whatever other producers do, the terminal and its barrier are always funded.
+- `journal_capture` returns WAIT while an open command refers to the displaced generation. Nothing is claimed, the
+  outputs are unchanged and no embargo is installed. savectl retries capture before new references to that generation
+  are admitted, so repeated undo cannot starve a save.
+- `journal_command_member` returns SOURCE for an embargoed reference and consumes nothing. The caller encodes the member
+  by value if the literal fits the claim. Otherwise it aborts, before the RAM commit, and begins again.
+- `journal_close` stays as signed: WAIT while any request lives.
+- **Consequence for 2b-3 and savectl.** A conflict checkpoint is as large as the text, so capture cannot prefund it. In a
+  full image it returns LIMIT while the token is live, and ordinary rotation defers on that token. The way out is A28
+  5.4, exceptional recovery on budget exhaustion with a live token. 2b-3's acceptance: a full image, an open PREPARED
+  token and a conflict checkpoint refused with LIMIT end in a durable CANCELLED through that path, with a kill at each
+  step.
+- 2b-3 lands before daily use, because after one failed sync the writer refuses all records until rotation exists.
