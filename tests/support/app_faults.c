@@ -1,6 +1,7 @@
 /* The faults and gates the application suites inject beneath the real writer
  * and the file worker, told by tests/support/app_script.h. */
 #include <signal.h>
+#include <sys/syscall.h>
 
 #include "app_script.h"
 #include "journal/writer.h"
@@ -145,11 +146,37 @@ os_err __wrap_os_file_sync(os_file *f)
     return __real_os_file_sync(f);
 }
 
+/* The directory of a file gives errors for a while. The UI thread is spared:
+ * its own steps say nothing about what a save finds. */
+static bool shut(void)
+{
+    return app_script_shared && syscall(SYS_gettid) != getpid() && app_script_once(&app_script_shared->shut_steps);
+}
+os_err __real_os_dir_open(os_dir *d, const char *path);
+os_err __wrap_os_dir_open(os_dir *d, const char *path);
+os_err __wrap_os_dir_open(os_dir *d, const char *path)
+{
+    return shut() ? OS_E_ACCESS : __real_os_dir_open(d, path);
+}
+os_err __real_os_stat_path(const char *path, unsigned flags, os_stat *out);
+os_err __wrap_os_stat_path(const char *path, unsigned flags, os_stat *out);
+os_err __wrap_os_stat_path(const char *path, unsigned flags, os_stat *out)
+{
+    return shut() ? OS_E_ACCESS : __real_os_stat_path(path, flags, out);
+}
+os_err __real_os_stat_at(const os_dir *dir, const char *name, unsigned flags, os_stat *out);
+os_err __wrap_os_stat_at(const os_dir *dir, const char *name, unsigned flags, os_stat *out);
+os_err __wrap_os_stat_at(const os_dir *dir, const char *name, unsigned flags, os_stat *out)
+{
+    return shut() ? OS_E_ACCESS : __real_os_stat_at(dir, name, flags, out);
+}
+
 os_err __real_os_dir_sync(os_dir *d);
 os_err __wrap_os_dir_sync(os_dir *d);
 os_err __wrap_os_dir_sync(os_dir *d)
 {
     if (app_script_step()) die();
+    if (shut()) return OS_E_ACCESS;
     return app_script_once(&app_script_shared->fail_dir_sync) ? OS_E_IO : __real_os_dir_sync(d);
 }
 

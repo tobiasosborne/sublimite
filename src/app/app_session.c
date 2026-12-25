@@ -247,13 +247,14 @@ static bool uncovered(const app_buffer *b)
 /* The binding of a text whose save is under way is that save's. A controller
  * between two rests asks for checkpoints of its own, and the newer request
  * revokes the older: with both at it neither is ever written. One that a
- * failure stopped is brought to rest first. */
+ * failure stopped is brought to rest first; one that has given up asks for
+ * nothing more. */
 static bool cover_may_start(app_buffer *b)
 {
     const app *a = b->a;
     if (journal_state(a->log) != JOURNAL_HEALTHY || app_buffer_editing(b)) return false;
     if (a->saving.b == b && a->saving.step != SAVE_COVER) return false;
-    return app_save_settle(b).status == APP_OK;
+    return app_save_settle(b).status != APP_WAIT;
 }
 
 static void cover_end(app_buffer *b)

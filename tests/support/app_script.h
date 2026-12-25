@@ -22,6 +22,7 @@ typedef struct app_script {
     _Atomic uint64_t reads_free;    /* that many may go on */
     _Atomic int full_files;     /* no room for a saved text while set; the journal has its own */
     _Atomic int fail_dir_sync;  /* that many */
+    _Atomic int shut_steps;     /* a worker's that many next steps into a directory fail */
     _Atomic uint64_t unreadable;    /* reads of a file at least as large fail, 0 for none */
     _Atomic uint64_t map_from;  /* smallest mapped original, 0 for the policy's */
     _Atomic uint64_t die_at;    /* the disk step that the process does not survive */

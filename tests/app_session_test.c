@@ -916,6 +916,75 @@ static void full_for_one_save(void)
     }
 }
 
+/* A save on a full disk, and then the disk has room and the file's directory
+ * does not answer for so many steps: the controller, which has five tries,
+ * finds it well again after some of them, in the middle of the last, or not at
+ * all. What is typed next comes back in each case, and the checkpoints end. */
+static void direct_then_shut(client *c, uint64_t o, int steps)
+{
+    gate(&script->torn_appends, 1000000);
+    uint64_t id = ask(c, "SAVE");
+    reply r;
+    bool ended;
+    do {
+        CHECK(hear_within(c, &r, CLIENT_PATIENCE_MS) && r.id == id);
+        ended = strcmp(r.kind, "ADMITTED") != 0;
+        CHECK(!ended || !strcmp(r.kind, "SAVED"));
+        reply_free(&r);
+    } while (!ended);
+    gate(&script->shut_steps, steps);
+    gate(&script->torn_appends, 0);
+    CHECK(!dirty(c, o));        /* its turn finds the room */
+}
+
+/* No turn for a while, or false: checkpoint follows on checkpoint. */
+static bool rests(void)
+{
+    uint64_t asked = atomic_load(&script->checkpoints);
+    for (uint64_t last = 0, now; (now = atomic_load(&script->turns)) != last; last = now) {
+        if (atomic_load(&script->checkpoints) - asked > 40) return false;  /* (P) far above a request and a retry each */
+        (void)usleep(50000);
+    }
+    return true;
+}
+
+static void shut_directory(int part)
+{
+    for (int steps = part; steps < 28; steps += 4) {        /* (P) five tries of at most three steps, a write, a look */
+        client c;
+        client_paths(&c, "shut");
+        const char *a = client_file(&c, "a.txt");
+        file_put(a, "alpha\n", 6);
+        client_start(&c);
+        uint64_t o = open_path(&c, a);
+        quiet();
+        direct_then_shut(&c, o, steps);
+        bool ends = rests();
+        int left = atomic_load(&script->shut_steps);
+        gate(&script->shut_steps, 0);
+        if (!ends) (void)fprintf(stderr, "  %d steps: no end of the checkpoints\n", steps);
+        CHECK(ends);
+        type(&c, "2");
+        CHECK(rests());
+        client_restart(&c);
+        size_t n = entry_at(&c, 0).count, i = 0;
+        for (; i < n; i++) {
+            entry e = entry_at(&c, i);
+            if (strcmp(e.kind, "UNRESOLVED") != 0 && dirty(&c, e.owner)) {
+                text_is(&c, e.owner, "2alpha\n");
+                break;
+            }
+        }
+        (void)fprintf(stderr, "  %d steps, %d left: %s\n", steps, left, i < n ? "back" : "lost");
+        CHECK(i < n);
+        client_kill(&c);
+    }
+}
+static void shut_0(void) { shut_directory(0); }
+static void shut_1(void) { shut_directory(1); }
+static void shut_2(void) { shut_directory(2); }
+static void shut_3(void) { shut_directory(3); }
+
 int main(int argc, char **argv)
 {
     static const struct { const char *name; void (*run)(void); } tests[] = {
@@ -927,6 +996,7 @@ int main(int argc, char **argv)
         { "no_room_beside", no_room_beside }, { "beside_given_up", beside_given_up }, { "file_gone", file_gone },
         { "newer_after_save", newer_after_save }, { "full_start", full_start },
         { "full_for_one_save", full_for_one_save },
+        { "shut_0", shut_0 }, { "shut_1", shut_1 }, { "shut_2", shut_2 }, { "shut_3", shut_3 },
     };
     app_script_map();
     for (size_t i = 0; i < sizeof tests / sizeof *tests; i++) {
