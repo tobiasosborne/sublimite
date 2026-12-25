@@ -244,8 +244,81 @@ def held_arrow(editor):
     return f"it moved on for {late:.2f} s" if late > .2 else None, [f"stopped {late:.2f} s after release"]
 
 
+def fast_saves(editor):
+    """After a save the unsaved dot goes, also when the save is over in a moment (a file on tmpfs)."""
+    path, _ = opened(editor, "fast.c", b"int a;\n")
+    stuck = 0
+    for n in range(1, 41):
+        editor.type("x")
+        time.sleep(.05)
+        editor.key("ctrl+s")
+        time.sleep(.5)
+        dot = (editor.picture((266, 2, 18, 14)).astype(int).sum(axis=2) < 400).sum() > 2
+        stuck += bool(dot and path.read_bytes().count(b"x") == n)
+    return f"{stuck} of 40 saves still showed as unsaved half a second later" if stuck else None, []
+
+
+def hidden_indent(editor):
+    """End and Home on a long line, then a click on a short one: the rows must look as before."""
+    editor.size = (900, 400)
+    opened(editor, "wide.c", b"int main(void)\n{\n    int wide = " + b"value + " * 100 + b"0;\n" + b"    line();\n" * 30)
+    editor.settle()
+    editor.click(600, 18 * 8 + 9)
+    before = editor.settle(quiet=.2)
+    editor.click(600, 18 * 3 + 9)
+    editor.key("End")
+    editor.key("Home")
+    time.sleep(.5)
+    editor.click(600, 18 * 8 + 9)
+    after = editor.settle(quiet=.2)
+    changed = (before != after).any(axis=2)[18:360].any(axis=1).sum()
+    return f"{changed} of 342 pixel rows differ: the view is still scrolled sideways" if changed else None, []
+
+
+def quick_click(editor):
+    """A click right after a letter must move the caret."""
+    editor.size = (900, 400)
+    path, _ = opened(editor, "click.c", b"line\n" * 40)
+    editor.settle()
+    missed = 0
+    for i in range(20):
+        row = 3 + i % 12
+        editor.type("a")
+        editor.click(700, 18 * row + 9)
+        editor.type("Q")
+        time.sleep(.1)
+        editor.key("ctrl+s")
+        time.sleep(.3)
+        data = path.read_bytes()
+        missed += data[:data.find(b"Q")].count(b"\n") + 1 != row
+        editor.key("BackSpace")
+    return f"{missed} of 20 clicks did nothing" if missed else None, []
+
+
+def write_protected(editor):
+    """Ctrl+S on a file without write permission must not replace it without a word."""
+    path = editor.work / "locked.c"
+    path.write_bytes(b"text\n")
+    path.chmod(0o444)
+    editor.start(path)
+    editor.type("N")
+    editor.key("ctrl+s")
+    time.sleep(1)
+    return "the first Ctrl+S replaced it" if path.read_bytes() != b"text\n" else None, []
+
+
+def new_name(editor):
+    """Started with the name of a file that does not exist: the text can be saved there."""
+    path = editor.work / "new.c"
+    editor.start(path)
+    editor.type("text")
+    editor.key("ctrl+s")
+    time.sleep(1)
+    return None if path.exists() else "Ctrl+S made no file", []
+
+
 ALL = [big_file, big_line, key_storm, undo_run, resize_typing, held_key, save_typing, quit_saving, early_resize,
-       small_window, held_arrow]
+       small_window, held_arrow, fast_saves, hidden_indent, quick_click, write_protected, new_name]
 
 
 def one(job):
