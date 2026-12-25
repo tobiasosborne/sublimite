@@ -64,6 +64,10 @@ class DriveError(RuntimeError):
     """The harness itself failed: never a verdict about the editor."""
 
 
+class NumberTaken(DriveError):
+    pass
+
+
 def pick_display(offset=0):
     numbers = list(DISPLAYS)
     for number in numbers[offset:] + numbers[:offset]:
@@ -78,7 +82,16 @@ class Server:
     def __init__(self, directory, screen=(1920, 1200), offset=0):
         self.dir = Path(directory)
         self.dir.mkdir(mode=0o700, exist_ok=True)
-        self.number = pick_display(offset)
+        for attempt in range(4):    # another run of this tool can take the number in between
+            try:
+                self._start(screen, pick_display((offset + 7 * attempt) % len(DISPLAYS)))
+                return
+            except NumberTaken:
+                if attempt == 3:
+                    raise
+
+    def _start(self, screen, number):
+        self.number = number
         self.name = f":{self.number}"
         self.cookie = cookie(self.number)
         auth = self.dir / "Xauthority"
@@ -95,7 +108,7 @@ class Server:
         os.close(write_fd)
         try:
             if read_display(read_fd, READY_S * 4) != f"{self.number}\n".encode():
-                raise DriveError(f"Xvfb did not take {self.name}")
+                raise NumberTaken(f"Xvfb did not take {self.name}")
             os.environ["XAUTHORITY"] = str(auth)
             self.x = xdisplay.Display(self.name)
             self.x.set_error_handler(lambda *_: None)  # a window can vanish under a request

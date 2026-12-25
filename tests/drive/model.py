@@ -476,7 +476,7 @@ class Model:
             at = stop
             if end < 0 or stop >= hi:
                 break
-        if out == s.text[start:at] or len(out) - (len(s.text[start:at]) - len(line)) > EDIT_BYTES \
+        if out == s.text[start:at] or len(out) - len(line) > EDIT_BYTES \
                 and not self.profile.v1:
             return s
         # One splice over whole lines: what matters outside is the text and one undo step.
