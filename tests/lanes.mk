@@ -6,6 +6,7 @@
 fuzz/app_command_fuzz.c := fuzz
 fuzz/app_stream_fuzz.c := fuzz
 fuzz/base_fuzz.c := fuzz
+fuzz/cmd_edits_fuzz.c := fuzz
 fuzz/config_toml_fuzz.c := fuzz
 fuzz/dnd_fuzz.c := fuzz
 fuzz/edit_fuzz.c := fuzz
@@ -38,6 +39,9 @@ tests/app_conn_test.c := san
 tests/app_stream_test.c := san
 tests/app_test.c := san tsan
 tests/base_test.c := san tsan
+tests/cmd_edits_test.c := san
+tests/cmd_keys_test.c := san
+tests/config_settings_test.c := san
 tests/config_toml_test.c := san
 tests/dnd_test.c := san
 tests/edit_double_test.c := san tsan

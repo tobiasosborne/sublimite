@@ -541,3 +541,9 @@ RASTER_LAW2_WRAPS := xcb_present_select_input_checked xcb_poll_for_event xcb_pol
 LDFLAGS_law2_raster_test := $(REL_GUARD) $(foreach s,$(RASTER_LAW2_WRAPS),-Wl,--wrap=$(s))
 $(B)/rel/bench/raster_bench: $(B)/rel/bench/raster_bench.o $(call libs_of,rel,L3 L2 L1 L0)
 	$(CC_RELEASE) $(REL_F) -pthread $^ $(LDLIBS) -o $@
+
+# Cmd: L5 runs the commands and applies the edits (v2-4tr.7).
+check-lints: check-cmd-exports
+.PHONY: check-cmd-exports
+check-cmd-exports: $(call libs_desc,rel) $(B)/rel/src/main.o
+	python3 -B tools/check_exports.py $(symbol_inputs) --module cmd
