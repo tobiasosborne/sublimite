@@ -308,8 +308,12 @@ ASSERT.
 - If the byte at an endpoint is a UTF-8 continuation byte, look back at most three bytes with the strict decoder. If a
   valid scalar spans the endpoint, RIGHT and the forward word walks start from that scalar's end, and LEFT and the
   backward walks from its start.
-- An endpoint inside a cluster but on a scalar boundary needs nothing: forward segmentation from it ends at the true
-  cluster end, and the backward walk already starts from a proof.
+- An endpoint inside a cluster but on a scalar boundary is accepted and not corrected. The issuer (L5) snaps carets to
+  cluster edges, as Q10 already requires when an edit joins clusters. The backward walk starts from a proof and is
+  right from any such byte. A forward walk segments from the byte it is given.
+  (Corrected 2026-12-25, landing review. The signed sentence said forward segmentation "ends at the true cluster end".
+  That is false for rules that need left context, GB9c, GB11, GB12/13: five U+1F1E6 with the caret at byte 4 go RIGHT
+  to 12, not 8. The code is unchanged and matches v1, which also scans forward from the raw cursor.)
 - The header states this, in place of "treated as a cluster boundary".
 (Item 4, rank evidence after VP_WAIT; no new erratum number, it applies Q10's late-rank rule to the port.) The motion
 cursor holds offsets, never a snapshot, and its evidence may come from ANY snapshot of the intent's text serial. After

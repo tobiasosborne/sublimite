@@ -203,6 +203,8 @@ $(foreach c,rel san tsan,$(eval $(B)/$(c)/tests/ipc_test: $(B)/$(c)/src/ipc/ipc_
 $(B)/fuzz/ipc_fuzz: $(B)/fuzz/src/ipc/ipc_posix_test_hooks.o
 # Work tests also exercise the private admission and mailbox limits.
 $(foreach c,rel san tsan,$(eval $(B)/$(c)/tests/work_test: $(B)/$(c)/src/work/work_test_hooks.o))
+# Meter actual motion-decoder bytes through the same L1 call in each test lane.
+LDFLAGS_viewport_test := -Wl,--wrap=utf8_grapheme_step
 # The UTF-8 fixtures check the private scalar width and backward step as well.
 $(foreach c,rel san tsan,$(eval $(B)/$(c)/tests/utf8_test: $(B)/$(c)/src/utf8/utf8_test_hooks.o))
 $(B)/fuzz/utf8_fuzz: $(B)/fuzz/src/utf8/utf8_test_hooks.o
@@ -294,6 +296,9 @@ $(B)/rel/bench/file_bench: $(B)/rel/bench/file_bench.o $(call libs_of,rel,L2 L1 
 	$(CC_RELEASE) $(REL_F) -pthread $^ $(LDLIBS) -o $@
 
 $(B)/rel/bench/render_bench: $(B)/rel/bench/render_bench.o $(call libs_of,rel,L3 L2 L1 L0)
+	$(CC_RELEASE) $(REL_F) -pthread $^ $(LDLIBS) -o $@
+
+$(B)/rel/bench/viewport_bench: $(B)/rel/bench/viewport_bench.o $(call libs_of,rel,L4 L1 L0)
 	$(CC_RELEASE) $(REL_F) -pthread $^ $(LDLIBS) -o $@
 
 # ---- check lanes (docs/PLAN_V2.md §5) ----
@@ -400,7 +405,7 @@ check-symbols: $(call libs_desc,rel) $(B)/rel/src/main.o
 	+$(MAKE) --no-print-directory -f Makefile -f tests/symbols/fixtures.mk check-symbol-fixtures
 
 check-exports: $(call libs_desc,rel) $(B)/rel/src/main.o
-	python3 -B tools/check_exports.py $(symbol_inputs) $(addprefix --module ,os base ipc trace work scan utf8 indent find render config dnd)
+	python3 -B tools/check_exports.py $(symbol_inputs) $(addprefix --module ,os base ipc trace work scan utf8 indent find render config dnd viewport)
 
 $(LAYER_TEST_BINS) $(LAYER_L5_BIN): | check-module-ldlibs
 check-module-ldlibs:
