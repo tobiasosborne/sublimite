@@ -368,6 +368,12 @@ typedef enum journal_presence {
  *   32  u32  flags: JOURNAL_SAVE_CANCEL_HAS_SAVED, other bits 0
  * Total 68 B (P: 32 + 36). Cancellation never marks the buffer saved
  * (Q9). Select only a verified prior saved association.
+ * Exception (A38 c): the user chose to discard, this save's rename is
+ * known not to have happened, and the conflict checkpoint was refused
+ * with SOURCE. CANCELLED then has checkpoint 0, outcome CONFLICT and no
+ * HAS_SAVED. Zero here claims nothing: it neither says that the prior
+ * representation serves nor protects any text. Older origins remain
+ * candidates only if they verify.
  */
 typedef enum journal_save_phase {
     JOURNAL_SAVE_PREPARED = 1,
@@ -524,7 +530,8 @@ typedef enum journal_tabs_membership {
  * reconciliation. Its nonzero checkpoint sequence must name an earlier
  * complete checkpoint COMMIT of that buffer that secures the preserved
  * state (with its complete suffix and applicable binding). Zero selects
- * a still-usable prior representation. Preserve only a verified prior
+ * a still-usable prior representation, except after a discard (A38 c),
+ * where it claims nothing and older origins must verify. Preserve only a verified prior
  * saved association. Cancellation never installs the requested saved id.
  * A complete terminal is effective for process recovery. A live success
  * or irreversible dependent step needs verification and the matching
