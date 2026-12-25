@@ -1305,6 +1305,30 @@ journal_err journal_checkpoint_request(journal *j, uint64_t owner,
                                       piece_validate_fn validate, void *ctx,
                                       journal_request **out);
 
+/* Whole-text/delta split at the v1 parity pin. Reduce only if one such
+ * framed checkpoint plus the stated margin exceeds the rotation budget.
+ * (G) Pin: FILE_PREFIX_MAX, 1 MiB, of v1's src/file/file.h: up to that size
+ * v1 journals a text whole, above it by reference (checkpoint.c).
+ * (P) Framed: 1,048,576 B in 259 literals of at most 4,056 B with 40 B of
+ * frame each, and 132 B for BEGIN, descriptor and COMMIT: 1,059,068 B, 1.6 %
+ * of JOURNAL_ROTATION_BUDGET. The margin is that 63 of them fit into one
+ * budget, so the size is not reduced.
+ *
+ * After the first acknowledged edit whose published text length is at most
+ * JOURNAL_SELF_CONTAINED_LIMIT and whose recovery still depends on a source,
+ * the session retains its validated snapshot, IDs and intended TARGET. After
+ * submit request an ordinary by-value checkpoint and sync through its visible
+ * COMMIT. Secure an independent suffix from BEGIN, including Undo between
+ * literal records. For a restart-resolvable ORIGINAL, settle any provisional
+ * reference to its key and publish its monotone VALUE_ONLY redeclaration
+ * before BEGIN. ADD and materialized private bytes emit literals. If edits
+ * advanced the boundary, take the current matching snapshot and IDs at BEGIN.
+ * Recheck eligibility and source on change. Retain the protection obligation
+ * on a refused claim and retry on progress. A newer qualifying boundary can
+ * satisfy it. First becoming small on a later ACK qualifies. Use the existing
+ * checkpoint slot. The edit ACK does not wait for this covering sync. */
+#define JOURNAL_SELF_CONTAINED_LIMIT UINT64_C(1048576)
+
 /* A receipt is for one sealed image and the absolute end actually
  * submitted on its held file descriptor. sync requests durability at
  * least through a position returned by the writer. Seal the current

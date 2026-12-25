@@ -1153,6 +1153,62 @@ static void t_rotate_stays_by_value(void)
     place_remove(&p);
 }
 
+/* A text of the largest small size, as the session is told to treat it: after
+ * its first key it stands by value, no key waits for that, and from then on
+ * neither a restart nor a rotation needs the file. */
+static void t_self_contained(void)
+{
+    enum { WHOLE = JOURNAL_SELF_CONTAINED_LIMIT };
+    char *text = malloc(WHOLE + 3);
+    REQUIRE(text != NULL);
+    for (size_t i = 0; i < WHOLE + 3; i++) text[i] = (char)('a' + i % 23);
+    place p = place_new();
+    session s;
+    session_start(&s, pool, reserve, p.path, 0);
+    uint64_t owner = rig_owner(&s.r), idle = rig_owner(&s.r);
+    const char *path = in_place(&p, "small");
+    put_file(path, text + 1, WHOLE - 1);
+    submit_view(&s.r, idle, 1);
+    uint64_t key = submit_open(&s.r, owner, path, 7);
+    submit_insert(&s.r, owner, 0, "a"); /* text[0]: now at the limit, inclusive */
+    journal_generation value = generation_of(path, key);
+    value.flags = JOURNAL_GENERATION_VALUE_ONLY;
+    (void)submit_generation(&s.r, &value);
+    piece_tree *t = NULL;
+    piece_snapshot *snap = NULL;
+    journal_request *q = NULL, *y = NULL;
+    REQUIRE(piece_open_copy(s.reserve, (const uint8_t *)text, WHOLE, &t) == PIECE_OK && piece_snapshot_take(t, &snap) == PIECE_OK);
+    REQUIRE(journal_checkpoint_request(s.r.j, owner, snap, (journal_checkpoint_goal){.current_id = 8}, NULL, NULL,
+                                       NULL, &q) == JOURNAL_OK);
+    size_t typed = 0; /* between the literals, and each is acknowledged at once */
+    while (journal_request_result(q).status == JOURNAL_WAIT) {
+        session_turn(&s);
+        if (typed < 2) submit_insert(&s.r, owner, WHOLE + typed, (char[]){text[WHOLE + typed], 0}), typed++;
+        if (!journal_runnable(s.r.j)) os_sleep_ns(20000);
+    }
+    REQUIRE(typed == 2 && journal_request_result(q).status == JOURNAL_OK);
+    REQUIRE(journal_sync(s.r.j, NULL, journal_request_result(q).position, &y) == JOURNAL_OK);
+    journal_request_release(q);
+    REQUIRE(session_finish(&s, y).publication == JOURNAL_DURABLE);
+    piece_snapshot_release(snap);
+    piece_close(t);
+    REQUIRE(unlink(path) == 0);
+    for (int again = 0; again < 2; again++) {
+        reopen(&s, &p);
+        found_buffer *b = session_buffer(&s, owner);
+        REQUIRE(s.result.status == JOURNAL_OK && b && tree_is(b->tree, text, WHOLE + 2));
+        settle(&s, idle);
+        if (!again) REQUIRE(rotated(&s).status == JOURNAL_OK);
+    }
+    session_close(&s);
+    /* (P) The framed size beside the constant, and that the budget holds 63. */
+    uint64_t literals = (WHOLE + JOURNAL_LITERAL_LIMIT - 1) / JOURNAL_LITERAL_LIMIT;
+    uint64_t framed = WHOLE + literals * (JOURNAL_HEADER_BYTES + 8) + 3 * JOURNAL_HEADER_BYTES + 36;
+    REQUIRE(framed == 1059068 && JOURNAL_ROTATION_BUDGET / framed == 63);
+    place_remove(&p);
+    free(text);
+}
+
 /* Quitting while a rotation is under way: it ends first. If the name or the
  * directory never answers, nothing is owed that waiting could still get: both
  * images hold every record. */
@@ -1249,7 +1305,7 @@ int main(void)
         {"rotate_steps", t_rotate_steps}, {"rotate_lost", t_rotate_lost}, {"rotate_blocked", t_rotate_blocked},
         {"rotate_unresolved", t_rotate_unresolved}, {"rotate_then_save", t_rotate_then_save},
         {"rotate_chmod", t_rotate_chmod}, {"rotate_proof", t_rotate_proof}, {"rotate_stays_by_value", t_rotate_stays_by_value},
-        {"rotate_closed", t_rotate_closed}, {"rotate_quit", t_rotate_quit}, {"rotate_model", t_rotate_model},
+        {"rotate_closed", t_rotate_closed}, {"rotate_quit", t_rotate_quit}, {"self_contained", t_self_contained}, {"rotate_model", t_rotate_model},
     };
     const char *only = getenv("ONLY");
     pool = fixture_pool();

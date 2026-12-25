@@ -90,6 +90,15 @@ A limit of this design: a saved file longer than its witness prefix has no CRC o
 GENERATION carries only the prefix. If its ctime moves later (chmod, a hard link), the next start cannot prove it. Before the
 rotation the PREPARED could. The wire has no place for that CRC, and this bead does not change the wire.
 
+## 4. The self-contained size
+
+`JOURNAL_SELF_CONTAINED_LIMIT` is v1's split at the pin, `FILE_PREFIX_MAX` = 1 MiB inclusive (G). One such checkpoint is
+1,059,068 B framed (P), and 63 of them fit into the rotation budget, so nothing calls for a smaller number. What the session does
+with it is erratum 9, now in the header; the journal itself does not act on it.
+
+Tracked, not a source of the constant: from the key to the durable COMMIT p50 7.6 ms, max 8.2 ms, 40 runs with a key every
+millisecond (M)[AC, load 11.4], 41 MiB written of a 64 MiB cap (`journal_bench --small 40 --cap-mib 64`).
+
 ## 5. Where the inherited open items stand
 
 - **A barrier that ends in an older image** cannot happen: no switch starts while a barrier runs, and none runs during a switch.
