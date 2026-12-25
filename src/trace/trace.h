@@ -34,6 +34,10 @@ enum trace_ev {
     TRACE_STARTUP_EGL_LOAD_END,
     /* frame_id is the frame rejected by the render adapter. */
     TRACE_RENDER_REJECTED,
+    /* The journal's append span on the UI thread: around the one write of a
+     * record. frame_id carries the low bits of the journal sequence. */
+    TRACE_JOURNAL_APPEND_BEGIN,
+    TRACE_JOURNAL_APPEND_END,
     TRACE_EV_COUNT
 };
 /* One past the last startup stamp: the startup range is [PROCESS_START, END). */
