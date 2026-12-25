@@ -13,7 +13,6 @@
  *   - a token is released once, and all are at rest.
  * At the end every hold is given back; the journal double stops the process on
  * a second terminal, a lost credit or a leaked request. */
-#define SAVECTL_NO_SYNC
 #include "../tests/support/savectl_scenarios.h"
 
 enum { VERSIONS = 256, TEXT_MAX = 48, NAMES = 2, OPS_MAX = 96 };
@@ -291,6 +290,7 @@ static void fault(uint8_t arg)
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 {
     rig_test = "fuzz";
+    atomic_store(&skip_sync, true);
     rig_start(&R);
     open_side(0);
     open_side(1);

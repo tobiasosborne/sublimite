@@ -38,12 +38,16 @@ static _Atomic int fault_rename; /* rename_fault, once */
 static _Atomic unsigned renames, submits;
 static _Thread_local bool on_ui;
 static bool submit_waits; /* a worker so fast that its job ends within the turn */
-
-#ifdef SAVECTL_NO_SYNC /* the fuzzer judges order, not durability */
-#define SYNC(real) (0 ? (real) : OS_OK)
-#else
-#define SYNC(real) (real)
-#endif
+static bool fault_reserve; /* the UI's next reservation, once */
+static _Atomic bool skip_sync; /* the fuzzer and the sweep judge order, not durability */
+#define SYNC(real) (atomic_load(&skip_sync) ? OS_OK : (real))
+os_err __real_os_vm_reserve(void **out, size_t bytes);
+os_err __wrap_os_vm_reserve(void **out, size_t bytes);
+os_err __wrap_os_vm_reserve(void **out, size_t bytes)
+{
+    if (on_ui && fault_reserve) { fault_reserve = false; return OS_E_NOMEM; }
+    return __real_os_vm_reserve(out, bytes);
+}
 os_err __real_os_dir_sync(os_dir *d);
 os_err __wrap_os_dir_sync(os_dir *d);
 os_err __wrap_os_dir_sync(os_dir *d)
@@ -62,7 +66,10 @@ os_err __real_os_stat_path(const char *path, unsigned flags, os_stat *st);
 os_err __wrap_os_stat_path(const char *path, unsigned flags, os_stat *st);
 os_err __wrap_os_stat_path(const char *path, unsigned flags, os_stat *st)
 {
-    if (!on_ui && atomic_load(&fault_stat_path) > 0) { /* the test's own looks work */ atomic_fetch_sub(&fault_stat_path, 1); return OS_E_IO; }
+    if (!on_ui && atomic_load(&fault_stat_path) > 0) { /* the test's own looks work */
+        atomic_fetch_sub(&fault_stat_path, 1);
+        return OS_E_IO;
+    }
     return __real_os_stat_path(path, flags, st);
 }
 os_err __real_os_rename_at(const os_dir *a, const char *b, const os_dir *c, const char *d,
@@ -83,12 +90,21 @@ os_err __wrap_os_rename_at(const os_dir *a, const char *b, const os_dir *c, cons
     return __real_os_rename_at(a, b, c, d, m);
 }
 work_handle __real_work_submit(work_pool *p, work_job job);
+/* The latest job of each slot. The pool's own busy flag clears just before a
+ * handle reads as finished, so only the handle says that a job is over. */
+static work_handle jobs_out[WORK_MAX_JOBS];
+static work_handle submit(work_pool *p, work_job job)
+{
+    work_handle h = __real_work_submit(p, job);
+    if (h.epoch != 0) jobs_out[h.slot] = h;
+    return h;
+}
 work_handle __wrap_work_submit(work_pool *p, work_job job);
 work_handle __wrap_work_submit(work_pool *p, work_job job)
 {
     if (atomic_load(&fault_submit) > 0) { atomic_fetch_sub(&fault_submit, 1); return (work_handle){0, 0}; }
     atomic_fetch_add(&submits, 1);
-    work_handle h = __real_work_submit(p, job);
+    work_handle h = submit(p, job);
     while (submit_waits && !work_handle_finished(p, h)) os_sleep_ns(1000);
     return h;
 }
@@ -342,6 +358,7 @@ static inline void rig_start_room(rig_t *r, uint64_t room)
           (int)sizeof r->dir);
     CHECK(mkdir(r->dir, 0700) == 0 || errno == EEXIST);
     memset(&rig_pool, 0, sizeof rig_pool);
+    memset(jobs_out, 0, sizeof jobs_out);
     r->pool = &rig_pool;
     CHECK(work_pool_init(r->pool, 1, 0) == 0);
     CHECK(piece_reserve_create(&r->reserve) == PIECE_OK);
@@ -369,7 +386,7 @@ static inline void rig_route(const work_msg *m, void *ud)
 static inline bool rig_jobs(const rig_t *r)
 {
     for (int i = 0; i < (int)WORK_MAX_JOBS; i++)
-        if (atomic_load(&r->pool->slots[i].busy) != 0) return true;
+        if (!work_handle_finished(r->pool, jobs_out[i])) return true;
     return false;
 }
 /* Records and checkpoints that the controllers have had accepted. */
@@ -419,7 +436,7 @@ static void rig_occupy(work_ctx *c)
 static inline void hold_worker(rig_t *r)
 {
     atomic_store(&worker_release, 0);
-    CHECK(__real_work_submit(r->pool, (work_job){.fn = rig_occupy, .cls = WORK_BULK}).epoch != 0);
+    CHECK(submit(r->pool, (work_job){.fn = rig_occupy, .cls = WORK_BULK}).epoch != 0);
     r->worker_held = true;
 }
 static inline void release_worker(rig_t *r)

@@ -321,7 +321,7 @@ static void t_full_mailbox(void)
     TEST("full mailbox");
     buf_open(&r, 0, &a, "mail.txt", "disk", false);
     type(&a, "x ");
-    CHECK(__real_work_submit(r.pool, (work_job){.fn = fill_mailbox, .cls = WORK_BULK}).epoch != 0);
+    CHECK(submit(r.pool, (work_job){.fn = fill_mailbox, .cls = WORK_BULK}).epoch != 0);
     CHECK(save(&a) == SAVECTL_OK);
     turns_without_mail(&r, &a, SAVECTL_IDLE_CLEAN);
     expect(&a, SAVECTL_IDLE_CLEAN, SAVECTL_SAVED, SAVECTL_OK, false);
