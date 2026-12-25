@@ -290,7 +290,7 @@ New lines buy backpressure at a listener boundary, independent transfer ownershi
 
 **Advisor signature** ____________________   **Date** ____________________
 
-## Errata (coordinator, 2026-12-25, from the X11 window bead; evidence docs/decisions/v2-4tr.3.md)
+## Errata (coordinator, 2026-12-25, accepted by the advisor; from the X11 window bead; evidence docs/decisions/v2-4tr.3.md)
 
 PE1 (what an X notification can prove). "A keymap change orders its snapshot before translation resumes", and the surface
 rule for changes of DPI alone, assumed that the owner can read the state as it was at the notification. It cannot.
@@ -310,6 +310,9 @@ more after it (G, the exit handoff bound of "Timeouts"), shuts down the window c
 thread, once. That frees an owner blocked inside libxcb or the xkbcommon map loader; it then fails out, releases its
 resources and retires. The caller waits on the reply readiness with that deadline and calls again. plat_open is cold
 setup and may wait for the server.
+The owner and the closer agree on the descriptor through one state under the lock: open to shut down, or open to owner
+disconnecting. The owner takes it before xcb_disconnect, and the closer shuts down only if it wins it, so a late shutdown
+never reaches a reused descriptor number. The owner never holds the lock inside libxcb. (Advisor, 2026-12-25.)
 
 PE3 (the factory). `plat_open` chooses a backend, so it stands above x11 and wayland, not in plat, which is below them. It
 lives alone in the module `plat_factory`. `tools/check_symbols.py` names this one symbol as the exception to the prefix

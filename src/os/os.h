@@ -331,9 +331,23 @@ void os_fault_retire(os_fault_id id);
 os_err os_vm_reserve(void **out, size_t len);
 void os_vm_release(void *addr, size_t len);
 
-/* Child processes (spawn, kill, wait) were removed in v2-0fv.13, the process
- * id and executable path in v2-0fv.20: no module called them. The bead that
- * needs one adds it together with its client. */
+/* The process id and executable path were removed in v2-0fv.20: no module
+ * called them. The bead that needs one adds it together with its client. */
+
+/* Blocking worker call. Run an absolute program in its own process group
+ * with stdin/stderr on /dev/null and stdout on a pipe. os resets the
+ * process-wide SIGCHLD disposition to SIG_DFL before spawning and owns it
+ * for child capture. Callers must leave the disposition and wait status to os.
+ *
+ * step receives up to 512 bytes, or NULL/0 to check cancellation at least
+ * every 50 ms while waiting. The deadline is absolute on os_now_ns().
+ * OS_OK sets exit_code to the exit status, or 128 + signal per shell convention.
+ * OS_E_INTR means step stopped, OS_E_TIMEDOUT means deadline, OS_E_NOENT
+ * means the program could not be found. On cancellation and timeout the
+ * group is killed. The call closes its descriptors and reaps its child. */
+typedef bool (*os_run_step)(void *ctx, const char *bytes, size_t n);
+os_err os_run_capture(const char *const argv[], uint64_t deadline_ns,
+                      os_run_step step, void *ctx, int *exit_code);
 
 /* The real user ID, for endpoint names and ownership checks. */
 uint32_t os_user_id(void);

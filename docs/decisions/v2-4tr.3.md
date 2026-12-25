@@ -124,3 +124,8 @@ The 199 lines above the signed estimate cover bounded cursor lookup, glyph
 fallback, Render visual verification, per-command credit retirement and
 the PE2 socket lifetime and PE3 factory. OS adds 22 source and header lines
 outside the platform budget.
+
+## At the landing (coordinator)
+Font discovery (v2-4tr.1) landed first and starts `fc-match` with `os_run_capture` from a worker. With this bead every
+`os` thread blocks SIGPIPE, and a child inherits the mask of the thread that starts it. `os_run_capture` therefore gives
+the child an empty mask. Test: `capture_signal_mask` in `tests/os_test.c`, red first.

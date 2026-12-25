@@ -3,8 +3,10 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <poll.h>
 #include <semaphore.h>
 #include <signal.h>
+#include <spawn.h>
 #include <stddef.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -19,6 +21,7 @@
 #include <sys/stat.h>
 #include <sys/timerfd.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <sys/xattr.h>
 #include <time.h>
 #include <unistd.h>
@@ -616,6 +619,142 @@ os_err os_env_get(const char *name, char *out, size_t cap)
     const char *v = getenv(name);
     if (!v) return fail_with(OS_E_NOENT);
     return copy_out(out, cap, v, strlen(v));
+}
+
+/* ---- blocking child capture -------------------------------------------- */
+/* Own the process-environment vector while posix_spawn takes its snapshot.
+ * os exposes no environment mutation API. Any future writer shares this lock. */
+static pthread_mutex_t os_environment_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static int capture_fd(int fd)
+{
+    if (fd > STDERR_FILENO) return fd;
+    int copy = fcntl(fd, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+    int saved = errno;
+    (void)close(fd);
+    errno = saved;
+    return copy;
+}
+
+static int capture_spawn(const char *const argv[], int stdout_fd, pid_t *pid)
+{
+    posix_spawn_file_actions_t actions;
+    int err = posix_spawn_file_actions_init(&actions);
+    if (err) return err;
+    err = posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+    if (!err) err = posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+    if (!err) err = posix_spawn_file_actions_adddup2(&actions, stdout_fd, STDOUT_FILENO);
+    posix_spawnattr_t attrs;
+    if (!err) {
+        err = posix_spawnattr_init(&attrs);
+        if (!err) {
+            err = posix_spawnattr_setpgroup(&attrs, 0);
+            /* os threads block SIGPIPE. The child starts with nothing blocked. */
+            sigset_t none;
+            sigemptyset(&none);
+            if (!err) err = posix_spawnattr_setsigmask(&attrs, &none);
+            if (!err) err = posix_spawnattr_setflags(&attrs, POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGMASK);
+            if (!err) {
+                struct sigaction action = {.sa_handler = SIG_DFL};
+                sigemptyset(&action.sa_mask);
+                if (sigaction(SIGCHLD, &action, NULL) < 0) err = errno;
+            }
+            if (!err) {
+                pthread_mutex_lock(&os_environment_mu);
+                err = posix_spawn(pid, argv[0], &actions, &attrs, (char *const *)argv, environ);
+                pthread_mutex_unlock(&os_environment_mu);
+            }
+            posix_spawnattr_destroy(&attrs);
+        }
+    }
+    posix_spawn_file_actions_destroy(&actions);
+    return err;
+}
+
+static os_err capture_wait(pid_t pid, int *input, uint64_t deadline, os_run_step step, void *ctx)
+{
+    for (;;) {
+        uint64_t now = os_now_ns();
+        if (now >= deadline) return fail_with(OS_E_TIMEDOUT);
+        if (!step(ctx, NULL, 0)) return fail_with(OS_E_INTR);
+        if (*input < 0) {
+            /* Observe exit without reaping: preserve the group ID until
+             * cleanup, even after the leader exits before a grandchild. */
+            siginfo_t status = {0};
+            int rc = waitid(P_PID, (id_t)pid, &status, WEXITED | WNOHANG | WNOWAIT);
+            if (rc < 0 && errno == EINTR) continue;
+            if (rc < 0) return fail();
+            if (status.si_pid) return OS_OK;
+        }
+        /* 50 ms is one quarter of W2's observed 200 ms cancellation
+         * envelope. Readiness wakes immediately and the deadline wins. */
+        const uint64_t cancel_ms = 50;
+        uint64_t left = deadline - now;
+        uint64_t ms = left / NS_PER_MS + (left % NS_PER_MS != 0);
+        int timeout = (int)(ms < cancel_ms ? ms : cancel_ms);
+        struct pollfd fd = {*input, POLLIN, 0};
+        int ready = poll(&fd, *input < 0 ? 0u : 1u, timeout);
+        if (ready < 0 && errno == EINTR) continue;
+        if (ready < 0) return fail();
+        if (!ready) continue;
+        char bytes[512]; /* The v1 helper's bounded chunk size. */
+        ssize_t n = read(*input, bytes, sizeof bytes);
+        if (n < 0 && (errno == EAGAIN || errno == EINTR)) continue;
+        if (n < 0) return fail();
+        if (n == 0) {
+            (void)close(*input);
+            *input = -1;
+        } else if (!step(ctx, bytes, (size_t)n)) {
+            return fail_with(OS_E_INTR);
+        }
+    }
+}
+
+os_err os_run_capture(const char *const argv[], uint64_t deadline_ns,
+                      os_run_step step, void *ctx, int *exit_code)
+{
+    if (!argv || !os_path_is_absolute(argv[0]) || !step || !exit_code)
+        return fail_with(OS_E_INVAL);
+    if (os_now_ns() >= deadline_ns) return fail_with(OS_E_TIMEDOUT);
+    if (!step(ctx, NULL, 0)) return fail_with(OS_E_INTR);
+    int pipe_fd[2];
+    if (pipe2(pipe_fd, O_CLOEXEC) < 0) return fail();
+    int input = capture_fd(pipe_fd[0]);
+    int output = -1;
+    pid_t pid;
+    int err;
+    if (input < 0) {
+        err = errno;
+        (void)close(pipe_fd[1]);
+    } else {
+        output = capture_fd(pipe_fd[1]);
+        if (output < 0 || fcntl(input, F_SETFL, O_NONBLOCK) < 0) err = errno;
+        else err = capture_spawn(argv, output, &pid);
+    }
+    if (output >= 0) (void)close(output);
+    if (err) {
+        if (input >= 0) (void)close(input);
+        errno = err;
+        return fail();
+    }
+
+    os_err rc = capture_wait(pid, &input, deadline_ns, step, ctx);
+    int saved = errno;
+    if (input >= 0) (void)close(input);
+    /* ECHILD means status was consumed outside this contract. Its PID is
+     * no longer ours to signal. In every other case we still own the PID. */
+    if (rc == OS_E_IO && saved == ECHILD) {
+        errno = saved;
+        return rc;
+    }
+    (void)kill(-pid, SIGKILL);
+    int status;
+    pid_t got;
+    RETRY(got, waitpid(pid, &status, 0));
+    if (got < 0) return fail();
+    if (rc == OS_OK) *exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+    else errno = saved;
+    return rc;
 }
 
 /* ---- memory ------------------------------------------------------------- */

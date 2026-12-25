@@ -1,6 +1,7 @@
 /* Linux conformance tests for the OS boundary. */
 #include "os/os.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -8,6 +9,7 @@
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -969,6 +971,108 @@ static void case_sigpipe(void)
     CHECK(sigaction(SIGPIPE, &previous, NULL) == 0);
 }
 
+typedef struct capture_probe {
+    char reply[64]; /* Fits a decimal pid or the short shell replies below. */
+    size_t used, polls;
+    bool stop_on_reply, stop_after_close;
+} capture_probe;
+
+static bool capture_step(void *opaque, const char *bytes, size_t n)
+{
+    capture_probe *probe = opaque;
+    if (!n) {
+        ++probe->polls;
+        return !probe->stop_after_close || !probe->used || probe->polls < 4;
+    }
+    CHECK(n <= 512 && n < sizeof probe->reply - probe->used);
+    memcpy(probe->reply + probe->used, bytes, n);
+    probe->used += n;
+    return !probe->stop_on_reply;
+}
+
+static size_t open_fds(void)
+{
+    DIR *dir = opendir("/proc/self/fd");
+    CHECK(dir != NULL);
+    size_t count = 0;
+    while (readdir(dir)) ++count;
+    CHECK(closedir(dir) == 0);
+    return count;
+}
+
+static void capture_signal_mask(void *unused)
+{
+    (void)unused;
+    capture_probe probe = {0};
+    int code = -1;
+    const char *const mask[] = {"/bin/grep", "SigBlk", "/proc/self/status", NULL};
+    OK(os_run_capture(mask, os_now_ns() + HANG_GUARD_NS, capture_step, &probe, &code));
+    CHECK(code == 0 && !strcmp(probe.reply, "SigBlk:\t0000000000000000\n"));
+}
+
+static void case_capture(void)
+{
+    /* os blocks SIGPIPE on its own threads. A child must not inherit that. */
+    os_thread caller;
+    OK(os_thread_start(&caller, capture_signal_mask, NULL));
+    OK(os_thread_join(&caller));
+    size_t descriptors = open_fds();
+    capture_probe probe = {0};
+    int code = -1;
+    const char *const reply[] = {"/bin/sh", "-c",
+        "if read -r line; then exit 8; fi; printf reply; printf noise >&2; exit 7", NULL};
+    struct sigaction action = {.sa_handler = SIG_IGN};
+    CHECK(sigemptyset(&action.sa_mask) == 0);
+    CHECK(sigaction(SIGCHLD, &action, NULL) == 0);
+    OK(os_run_capture(reply, os_now_ns() + HANG_GUARD_NS, capture_step, &probe, &code));
+    CHECK(code == 7 && !strcmp(probe.reply, "reply") && probe.polls);
+    action.sa_handler = SIG_DFL;
+    action.sa_flags = SA_NOCLDWAIT;
+    CHECK(sigaction(SIGCHLD, &action, NULL) == 0);
+    probe = (capture_probe){0};
+    OK(os_run_capture(reply, os_now_ns() + HANG_GUARD_NS, capture_step, &probe, &code));
+    CHECK(code == 7 && !strcmp(probe.reply, "reply"));
+
+    const char *const early[] = {"/bin/sh", "-c", "printf early; exec 1>&-; exit 9", NULL};
+    probe = (capture_probe){0};
+    OK(os_run_capture(early, os_now_ns() + HANG_GUARD_NS, capture_step, &probe, &code));
+    CHECK(code == 9 && !strcmp(probe.reply, "early"));
+    const char *const closed[] = {"/bin/sh", "-c",
+        "printf closed; exec 1>&-; exec /bin/sleep 10", NULL};
+    probe = (capture_probe){.stop_after_close = true};
+    EXPECT(os_run_capture(closed, os_now_ns() + HANG_GUARD_NS, capture_step, &probe, &code), OS_E_INTR);
+    CHECK(!strcmp(probe.reply, "closed"));
+    char missing_path[OS_PATH_MAX];
+    join(missing_path, sizeof missing_path, work_root, "no-program");
+    const char *const missing[] = {missing_path, NULL};
+    probe = (capture_probe){0};
+    EXPECT(os_run_capture(missing, os_now_ns() + HANG_GUARD_NS, capture_step, &probe, &code), OS_E_NOENT);
+
+    /* Each sleeper uses the existing 10 s hang guard. Finish it by stopping
+     * on its reply, or by expiry after twenty 50 ms cancellation intervals
+     * so a loaded sanitizer host can still schedule it before the deadline. */
+    const char *const sleeper[] = {"/bin/sh", "-c",
+        "trap '' TERM; printf '%s\n' \"$$\"; exec /bin/sleep 10", NULL};
+    probe = (capture_probe){.stop_on_reply = true};
+    EXPECT(os_run_capture(sleeper, os_now_ns() + HANG_GUARD_NS, capture_step, &probe, &code), OS_E_INTR);
+    pid_t pid = (pid_t)strtol(probe.reply, NULL, 10);
+    int status;
+    CHECK(pid > 0 && waitpid(pid, &status, WNOHANG) == -1 && errno == ECHILD);
+
+    /* Adopt the grandchild in this fixture alone so the test can verify it
+     * was killed and reap it itself, even under a container init. */
+    CHECK(prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) == 0);
+    const char *const holds_pipe[] = {"/bin/sh", "-c",
+        "trap '' TERM; /bin/sleep 10 & printf '%s\n' \"$!\"", NULL};
+    probe = (capture_probe){0};
+    EXPECT(os_run_capture(holds_pipe, os_now_ns() + 1000 * MS, capture_step, &probe, &code), OS_E_TIMEDOUT);
+    pid = (pid_t)strtol(probe.reply, NULL, 10);
+    CHECK(pid > 0 && waitpid(pid, &status, 0) == pid && WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
+    CHECK(prctl(PR_SET_CHILD_SUBREAPER, 0, 0, 0, 0) == 0);
+    CHECK(waitpid(-1, &status, WNOHANG) == -1 && errno == ECHILD);
+    CHECK(open_fds() == descriptors);
+}
+
 static const struct {
     const char *name;
     void (*run)(void);
@@ -986,6 +1090,7 @@ static const struct {
     {"utf8", case_utf8},
     {"paths", case_paths},
     {"proc", case_proc},
+    {"capture", case_capture},
     /* Last, since it changes this test process's environment. */
     {"known_dirs", case_known_dirs},
 };

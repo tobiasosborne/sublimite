@@ -143,6 +143,13 @@ plat_native_poll       wave2-plat-spec # Consume Wayland presentation feedback.
 plat_native_cancel     wave2-plat-spec # Retire a named Wayland flight.
 plat_native_unbind     wave2-plat-spec # Release a native presentation lease.
 
+# W2 font implements the signed front door for the following service bead.
+font_embedded_data wave2-font-spec # Immutable vendored face bytes.
+font_bootstrap wave2-font-spec # Paint from the verified bakes before discovery.
+font_prepare wave2-font-spec # Prepare the sized replacement generation on BULK.
+font_ascii wave2-font-spec # Borrow a prepared sheet and its markers for render bind.
+font_resolve wave2-font-spec # Extend the supplied resident snapshot on BULK.
+font_compose wave2-font-spec # Produce one placed R8 tile on FOREGROUND.
 # Wave 2 layout publication and hit testing.
 layout_begin wave2-viewport-layout-spec # Bind an immutable text and intent.
 layout_cancel wave2-viewport-layout-spec # Discard private layout work.
