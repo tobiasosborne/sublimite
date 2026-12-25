@@ -51,8 +51,8 @@ Compaction waits for rotation (v2-0fv.30). The preview (v2-g1m) is described at 
   the journal by value before its file is replaced. Up to 64 KiB (G, `JOURNAL_SELF_CONTAINED_LIMIT`): an image cannot be
   rotated yet, so a larger one would only fill it. A larger text is saved without cover.
 * **Dependents are refused** (`OTHER_DEPENDENT`, naming the owner): a save whose rename takes the bytes of another mapped
-  text, or of a draft that failed only for lack of memory. Asked at admission, in the fence and before a direct save. Two mapped hard
-  links therefore save only after the other text is closed. The peer checkpoint of v2-27l's duty 2 has no caller.
+  text, or of a draft that failed only for lack of memory. Asked at admission, in the fence and before a direct save.
+  Two mapped hard links therefore save only after the other text is closed. The peer checkpoint of v2-27l's duty 2 has no caller.
 * **A journal that fails behind the rename** does not make the save fail. savectl then stands in FINISHING, where only
   records are missing. The app proves the file by itself (`SAVE_PROVE`): the inode that the fence was told, the length
   and the CRC of the whole admitted text, through `file_temp_recover`. Without the proof the file is looked at anew.
@@ -125,8 +125,9 @@ Compaction waits for rotation (v2-0fv.30). The preview (v2-g1m) is described at 
 
 ## Preview (v2-g1m)
 
-* **The window is a second client of `app_buffers`.** `app_window.c` turns events into the same calls the stream makes.
-  One loop serves both. A motion is answered by the frame it causes, so input behind a motion waits for that frame.
+* **The window is a second client of `app_buffers`.** `app_window.c` turns events into the same calls the stream
+  makes. One loop serves both. A motion is answered by the layout it causes, so input behind a motion waits for that
+  layout, not for its frame.
 * **Text reaches the page cache with its key and the disk within a second.** The first text since the last barrier starts
   1 s (G); then one VIEW record and one sync cover everything before them. Text typed meanwhile is owed the next one.
 * **A broken journal**: the row says so, every change is refused, and motions, save and quit work. A clean quit then
@@ -159,11 +160,17 @@ Compaction waits for rotation (v2-0fv.30). The preview (v2-g1m) is described at 
     both changed and protected has one question that names both, and one answer.
   * Ctrl+Enter is not in `cmd`'s table and means nothing without a question. `app_window` takes "an Enter key" from the
     table and adds the Ctrl.
+  * It can be answered only while the window shows all of it. The painter tells whether the row held the whole message, and
+    a window lower than three rows has no such row. Every new size, map or unmap takes "shown" back until the next frame
+    with the question is presented: X reports a frame as presented for an unmapped window too (M, Xvfb: mode COPY). A window
+    behind another one counts as shown. What cannot be answered can be withdrawn, or answered once the window is larger.
   * Where the text cannot be painted, the window's title is the place of the question; it counts as presented once plat
-    has taken it, since X gives no word on a title.
+    has taken it, since X gives no word on a title, and is told again after each new size or map. It does not stand in for
+    a row that is too narrow.
   * The row keeps the question before the position and the name. It needs its own length and 5 cells (the name's first
     cell, the modified mark, three spaces): 71 columns for the longest, 64 for a file changed and
-    protected, 44 for the two others. Narrower, its end is cut.
+    protected, 44 for the two others. Narrower, the row says "Widen the window to answer"
+    in its place and Ctrl+Enter does nothing.
   * The command stream has one parent that decides, so its SAVE agrees to the mode at once. A mouse alone cannot
     discard until the prompt of step 3.
 * **A save asked for while one runs follows it**, without consent, when the first left something unsaved or failed. A
@@ -185,19 +192,31 @@ Compaction waits for rotation (v2-0fv.30). The preview (v2-g1m) is described at 
   dry into a ring of plat's own capacity (P: 256, one paused, one close). A full ring stops listening to plat, which
   would otherwise wake every wait. Taking nothing from the ring is no progress, so a waiting editor sleeps.
 * **No command waits for a size.** A window with less than two chrome rows and one of text is bound as if it had them,
-  and the server clips. Without a frame a motion gets no answer and everything behind it waits.
-* **What the front of the ring may wait for**, and why the end of the wait never stands behind it:
-  the surface (read ahead); the renderer's opening, a pending answer (a frame: reader's, renderer's or font's wake; after
-  3 failed bindings (G) the motion is given up); the open of the file (its worker and the journal; when the journal
-  cannot record it, keys are dropped); a healthy journal's edit (the journal's own turns). On a journal that is not
-  healthy an edit that must wait is refused, since the repair may never come. One wait has no bound: an open on a file
-  system that never answers. No text of the user exists then, but a close pressed after a letter waits with it.
+  and the server clips. Without a layout a motion gets no answer and everything behind it waits.
+* **What the front of the ring may wait for**, and why the end of the wait never stands behind it: the surface (read
+  ahead); the renderer's opening, a pending answer (a layout: the reader's wake, and the renderer's or font's before
+  it can begin; after 3 failed bindings (G) the motion is given up); the open of the file (its worker and the journal;
+  when the journal cannot record it, keys are dropped); a healthy journal's edit (the journal's own turns). On a
+  journal that is not healthy an edit that must wait is refused, since the repair may never come. One wait has no
+  bound: an open on a file system that never answers. No text of the user exists then, but a close pressed after a
+  letter waits with it.
 * **The close button works more than once.** plat latched CLOSE for the window's life (wave2-plat-spec, terminal cells),
   which assumes that a close is never refused. It is now latched until it is read.
 * **Closing has a limit of 2 s (G)** from the moment the window begins to shut, twice plat's own. Past it the memory that
   other threads may still touch is left to the end of the process.
 * **The font size in the row is the one in use**: `config_settings.note` ends before the size, because `--font-size` and
   the limits of the display come after it. Ctrl+0 returns to the size at the start.
+* **A motion's answer is installed when the layout has it, painted or not.** Queued moves are then applied in one go and
+  only the last state is painted. After an accepted frame the window catches up with what is held at that moment, no
+  further, so a key that repeats still gives a frame each time.
+* **A frame draws the lines that changed.** The scene tags pixel lines as it tags rows, from the rows and from up to five
+  areas that change whatever the rows do (layers, old and new clip, old and new region). XShm draws and sends runs of
+  tagged lines; the bounding rectangle stays for a backend that wants one. Presenting still copies the whole pixmap.
+* **A click means the text that was on the screen when it came.** Its place is looked up on receipt, in the last accepted
+  picture once the renderer reports it shown, until then in the one before, of which the painter keeps the rows that
+  changed. The event then waits its turn like a key and is never dropped. Edits made before that turn carry the place along
+  (`app_trail`): the character that was hit, or the end of the line that was. When the view has moved meanwhile, it
+  scrolls just far enough to show the place. Moves in a row count as the last one.
 * **`--trace PATH`** records every key's receipt and submit and counts allocations between them, in the shipped binary.
   `check-run` uses it for Law 2 and G1. Without the option nothing is recorded or counted.
 * **Small changes in lower layers**, each with its test: `os_dir_create` (nothing else makes the data directory),

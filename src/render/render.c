@@ -92,6 +92,7 @@ static bool render_reserve(render *r)
     RENDER_RESERVE(packet.r8, l->tile_bytes, uint8_t);
     RENDER_RESERVE(scene.view.cells, l->cells, render_cell);
     RENDER_RESERVE(scene.view.row_frames, rows, uint32_t);
+    RENDER_RESERVE(scene.view.line_frames, l->client_height, uint32_t);
     RENDER_RESERVE(scene.view.region_rgb, l->region_pixels, uint32_t);
     RENDER_RESERVE(scene.view.installed, slots, render_resident);
     RENDER_RESERVE(sheet.tiles, l->sheet_slots, render_tile_view);

@@ -80,7 +80,7 @@ In the table **keep** preserves selection. **Move** applies the computed byte/af
 | DOWN | L supplies following row and column lookup. V chooses destination/edge affinity. | V move | one neighboring row + F |
 | PAGE_UP | V requests a fully visible page upward for caret and top. L resolves rows and preferred column. | V move | ≤ R row displacement per operand + F |
 | PAGE_DOWN | V requests a fully visible page downward for caret and top. L resolves rows and preferred column. | V move | ≤ R row displacement per operand + F |
-| HOME | V uses L's active row, first nonblank and current caret for smart Home. On a soft continuation use row.byte. | V move, leading at start | O(D) for visual Home + F |
+| HOME | V uses L's active row, first nonblank and current caret for smart Home. On a soft continuation use row.byte. L shows the row from column 0 where the whole target cluster fits there, else minimum reveal (v2-yah). | V move, leading at start | O(D) for visual Home + F |
 | END | V uses L's active row.end and successor kind. | V move, trailing at shared seam | O(D) + F |
 | DOC_HOME | V chooses BOF. | V move | O(1) + F |
 | DOC_END | V reads snapshot length. | V move | O(1) + F |

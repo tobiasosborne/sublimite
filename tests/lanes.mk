@@ -45,6 +45,7 @@ tests/app_save_test.c := san
 tests/app_session_test.c := san tsan
 tests/app_stream_test.c := san
 tests/app_test.c := san tsan
+tests/app_trail_test.c := san
 tests/base_test.c := san tsan
 tests/cmd_edits_test.c := san
 tests/cmd_keys_test.c := san
