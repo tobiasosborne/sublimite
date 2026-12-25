@@ -4,6 +4,8 @@
 #include "x11_xvfb.h"
 #include "plat/plat_native.h"
 #include <stdatomic.h>
+#include <fcntl.h>
+#include <xkbcommon/xkbcommon-x11.h>
 #include <string.h>
 #include <xcb/xcb.h>
 
@@ -38,19 +40,78 @@ xcb_void_cookie_t __wrap_xcb_change_window_attributes(xcb_connection_t *c, xcb_w
     return __real_xcb_change_window_attributes(c, w, mask, value);
 }
 
-static _Atomic bool f_stop_before_reply, f_stopped_in_reply;
+typedef enum { F_STALL_NONE, F_STALL_PROPERTY, F_STALL_KEYMAP } f_stall_kind;
+static _Atomic f_stall_kind f_stall;
+static _Atomic bool f_stopped_in_reply;
+
+static inline void f_stop_for_reply(xcb_connection_t *c, f_stall_kind kind)
+{
+    if (c != f_x && atomic_compare_exchange_strong(&f_stall, &kind, F_STALL_NONE)) {
+        REQUIRE(kill(xvfb_pid, SIGSTOP) == 0);
+        siginfo_t status;
+        REQUIRE(waitid(P_PID, (id_t)xvfb_pid, &status, WSTOPPED | WNOWAIT) == 0);
+        REQUIRE(status.si_pid == xvfb_pid && status.si_code == CLD_STOPPED);
+        atomic_store(&f_stopped_in_reply, true);
+    }
+}
+
 xcb_get_property_reply_t *__real_xcb_get_property_reply(xcb_connection_t *, xcb_get_property_cookie_t, xcb_generic_error_t **);
 xcb_get_property_reply_t *__wrap_xcb_get_property_reply(xcb_connection_t *, xcb_get_property_cookie_t, xcb_generic_error_t **);
 xcb_get_property_reply_t *__wrap_xcb_get_property_reply(xcb_connection_t *c, xcb_get_property_cookie_t cookie,
                                                        xcb_generic_error_t **error)
 {
-    if (c != f_x && atomic_exchange(&f_stop_before_reply, false)) {
-        REQUIRE(kill(xvfb_pid, SIGSTOP) == 0);
-        int status = 0;
-        REQUIRE(waitpid(xvfb_pid, &status, WUNTRACED) == xvfb_pid && WIFSTOPPED(status));
-        atomic_store(&f_stopped_in_reply, true);
-    }
+    f_stop_for_reply(c, F_STALL_PROPERTY);
     return __real_xcb_get_property_reply(c, cookie, error);
+}
+
+typedef enum xkb_keymap_compile_flags f_xkb_compile_flags;
+struct xkb_keymap *__real_xkb_x11_keymap_new_from_device(struct xkb_context *, xcb_connection_t *, int32_t, f_xkb_compile_flags);
+struct xkb_keymap *__wrap_xkb_x11_keymap_new_from_device(struct xkb_context *, xcb_connection_t *, int32_t, f_xkb_compile_flags);
+struct xkb_keymap *__wrap_xkb_x11_keymap_new_from_device(struct xkb_context *ctx, xcb_connection_t *c,
+                                                         int32_t device, f_xkb_compile_flags flags)
+{
+    f_stop_for_reply(c, F_STALL_KEYMAP);
+    return __real_xkb_x11_keymap_new_from_device(ctx, c, device, flags);
+}
+
+static _Thread_local uint64_t f_now_override;
+uint64_t __real_os_now_ns(void);
+uint64_t __wrap_os_now_ns(void);
+uint64_t __wrap_os_now_ns(void) { return f_now_override ? f_now_override : __real_os_now_ns(); }
+
+static _Atomic bool f_reuse_fd, f_reuse_ready, f_disconnect_continue;
+static int f_replacement[2];
+
+void __real_xcb_disconnect(xcb_connection_t *);
+void __wrap_xcb_disconnect(xcb_connection_t *);
+void __wrap_xcb_disconnect(xcb_connection_t *c)
+{
+    if (c == f_x || !atomic_exchange(&f_reuse_fd, false)) {
+        __real_xcb_disconnect(c);
+        return;
+    }
+    int fd = xcb_get_file_descriptor(c);
+    __real_xcb_disconnect(c);
+    int pair[2];
+    REQUIRE(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) == 0);
+    if (pair[1] == fd) {
+        f_replacement[0] = pair[1];
+        f_replacement[1] = pair[0];
+    } else {
+        if (pair[0] != fd) {
+            /* F_DUPFD never closes an occupied descriptor. */
+            REQUIRE(fcntl(pair[0], F_DUPFD_CLOEXEC, fd) == fd);
+            REQUIRE(close(pair[0]) == 0);
+        }
+        f_replacement[0] = fd;
+        f_replacement[1] = pair[1];
+    }
+    atomic_store(&f_reuse_ready, true);
+    uint64_t end = os_now_ns() + F_LIMIT;
+    while (!atomic_load(&f_disconnect_continue)) {
+        REQUIRE(os_now_ns() < end);
+        os_sleep_ns(UINT64_C(1000000));
+    }
 }
 
 static inline void f_put16(uint8_t *p, uint16_t value) { memcpy(p, &value, sizeof value); }

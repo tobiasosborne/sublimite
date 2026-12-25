@@ -28,6 +28,12 @@ STRING_FORMAT = re.compile(r'(?:[^%]|%s|%%)*')
 # product needs it, never because a test does: tests isolate through link-time
 # seams (tests/ipc_seam.h) or through these variables (docs/decisions/v2-0fv.20.md).
 PRODUCT_ENV = frozenset(('HOME', 'TMPDIR', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_RUNTIME_DIR'))
+# Backend addressing: X display, Wayland display name and inherited socket.
+PRODUCT_ENV |= frozenset(('DISPLAY', 'WAYLAND_DISPLAY', 'WAYLAND_SOCKET'))
+# XKB compose locale in effective POSIX precedence, followed by its default.
+PRODUCT_ENV |= frozenset(('LC_ALL', 'LC_CTYPE', 'LANG'))
+# Cursor theme name and requested nominal pixel size.
+PRODUCT_ENV |= frozenset(('XCURSOR_THEME', 'XCURSOR_SIZE'))
 ENV_READERS = frozenset(('getenv', 'secure_getenv', 'os_env_get'))
 IDENTITY_FIX = 'build app-identity paths from EDIT_APP_ID'
 ENV_FIX = 'shipped code reads only product variables; isolate tests through a link-time seam'

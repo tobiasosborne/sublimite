@@ -122,6 +122,13 @@ void os_sleep_ns(uint64_t ns)
 static void *thread_main(void *arg)
 {
     os_thread *t = arg;
+    sigset_t pipe_signal;
+    int rc = sigemptyset(&pipe_signal);
+    ASSERT(rc == 0);
+    rc = sigaddset(&pipe_signal, SIGPIPE);
+    ASSERT(rc == 0);
+    rc = pthread_sigmask(SIG_BLOCK, &pipe_signal, NULL);
+    ASSERT(rc == 0);
     t->fn(t->arg);
     return NULL;
 }
@@ -1210,6 +1217,14 @@ os_err os_stream_peer_uid(const os_stream *s, uint32_t *uid)
     *uid = (uint32_t)cred.uid;
     return OS_OK;
 }
+void os_socket_abort(int fd)
+{
+    int saved = errno;
+    int rc;
+    RETRY(rc, shutdown(fd, SHUT_RDWR));
+    errno = saved;
+}
+
 void os_stream_close(os_stream *s)
 {
     if (s->fd >= 0) close_quiet(s->fd);

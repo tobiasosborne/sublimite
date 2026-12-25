@@ -20,6 +20,8 @@ typedef void (*plat_dispatch)(plat *, const plat_startup *);
 
 plat_result plat_start(plat **out, const plat_startup *cfg, plat_dispatch dispatch);
 const os_wake *plat_owner_wake(const plat *p);
+void plat_owner_set_socket(plat *p, int fd);
+void plat_owner_disconnect(plat *p);
 void plat_owner_started(plat *p, plat_result result, const plat_native_target *target);
 bool plat_owner_stopping(plat *p);
 bool plat_owner_leased(plat *p);

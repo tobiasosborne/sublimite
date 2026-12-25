@@ -97,7 +97,8 @@ uint64_t os_now_ns(void);
 /* Restarts interrupted sleeps with the remaining time. */
 void os_sleep_ns(uint64_t ns);
 
-/* Keep the object alive and unmoved until a successful join. */
+/* Keep the object alive and unmoved until a successful join. The new
+ * thread blocks SIGPIPE before calling the supplied function. */
 typedef struct os_thread {
     pthread_t thread;
     void (*fn)(void *);
@@ -336,6 +337,11 @@ void os_vm_release(void *addr, size_t len);
 
 /* The real user ID, for endpoint names and ownership checks. */
 uint32_t os_user_id(void);
+
+/* Shut down both directions of a socket without closing its descriptor.
+ * Any thread, including while its owner is in I/O. The caller must pin the
+ * descriptor against close and reuse. Harmless when the peer has gone. */
+void os_socket_abort(int fd);
 
 /* ---- local streams (v2-0fv.13) ----
  * Unix-domain stream endpoints. Every descriptor is close-on-exec and

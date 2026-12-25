@@ -47,8 +47,8 @@ int main(void)
     ASSERT(x11_clock_map(&clock, UINT32_MAX - 1, 10000000) == 10000000);
     ASSERT(x11_clock_map(&clock, 2, 20000000) == 14000000);
     ASSERT(x11_clock_map(&clock, XCB_CURRENT_TIME, 21000000) == 21000000);
-    ASSERT(x11_dpi(0, false, 1, 0, 0, 0, 0) == 96);
-    ASSERT(x11_dpi(0, true, 1.5, 0, 0, 0, 0) == 144);
+    ASSERT(x11_dpi(0, false, 0, 0, 0, 0) == 96);
+    ASSERT(x11_dpi(0, true, 640, 480, 160, 120) == 96);
     x11_input_destroy(&in);
     xkb_context_unref(ctx);
     puts("x11 input: dead keys, compose, cancellation, overlength, AltGr, time wrap and DPI fallback passed");

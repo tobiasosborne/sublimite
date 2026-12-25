@@ -1,4 +1,4 @@
-/* x11_xi2_test.c - XI2 request bytes, QueryDevice parsing and smooth-scroll decoding from synthesised wire
+/* plat_xi2_test.c - XI2 request bytes, QueryDevice parsing and smooth-scroll decoding from synthesised wire
  * bytes (no X server), plus malformed-input resilience (P2.2). */
 #include "x11/xi2.h"
 #include <stdio.h>
@@ -318,7 +318,7 @@ int main(void) {
     for (size_t l = 0; l < n; l++) { uint8_t *c = malloc(l ? l : 1); memcpy(c, buf, l); xi2 y; memset(&y, 0, sizeof y); x11_xi2_parse_query_device(&y, c, l); free(c); }
     test_e6x20();
     test_live_device_changes();
-    if (g_fail) { puts("x11_xi2_test: FAILED"); return 1; }
-    puts("x11_xi2_test: ok");
+    if (g_fail) { puts("plat_xi2_test: FAILED"); return 1; }
+    puts("plat_xi2_test: ok");
     return 0;
 }

@@ -151,9 +151,15 @@ __cpu_model base # compiler runtime CPU feature bits (process-global)
 
 strstr                 * # find a substring in a caller-owned string
 
+# os: interruptible native socket ownership and worker signal masks.
+pthread_sigmask os # block SIGPIPE on os-created threads before the entry point
+shutdown os # interrupt a pinned socket without releasing the descriptor
+sigaddset os # select SIGPIPE for the worker mask
+
 # x11: window owner and its XCB/XKB protocol boundary.
+free x11 # release C heap replies, errors and events allocated by XCB
 hypot x11 # norm of the donor physical-size DPI calculation
-strtod x11 # parse the bounded X resource and XWayland scale values
+strtod x11 # parse bounded Xft.dpi resource values
 xcb_change_property x11 # XCB window owner protocol request, event or reply
 xcb_change_window_attributes x11 # XCB window owner protocol request, event or reply
 xcb_close_font x11 # XCB window owner protocol request, event or reply

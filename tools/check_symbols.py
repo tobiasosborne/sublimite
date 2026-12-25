@@ -48,6 +48,9 @@ def vendor_symbol(symbol):
 
 
 def symbol_module(symbol, layers):
+    # PE3: the public plat entry point belongs to the backend factory.
+    if symbol == 'plat_open' and 'plat_factory' in layers:
+        return 'plat_factory'
     if symbol == 'main':
         return 'main'
     if vendor_symbol(symbol):

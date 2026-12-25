@@ -1,6 +1,7 @@
 #include "plat/plat_owner.h"
 #include "x11/display.h"
 #include "x11/input.h"
+#include "x11/x11.h"
 #include "x11/xcursor.h"
 #include <stdlib.h>
 #include <string.h>
@@ -178,12 +179,6 @@ static void display_setup(x11_window *x)
     d->resources = XCB_ATOM_RESOURCE_MANAGER;
     d->desktop = atom(x->c, "_NET_CURRENT_DESKTOP");
     d->workarea = atom(x->c, "_NET_WORKAREA");
-    char scale[OS_NAME_MAX];
-    if (os_env_get("EDIT_DISPLAY_SCALE", scale, sizeof scale) == OS_OK) {
-        char *end;
-        double value = strtod(scale, &end);
-        if (end != scale && !*end) d->scale = value;
-    }
     static const char xwayland[] = "XWAYLAND";
     xcb_query_extension_reply_t *wl = xcb_query_extension_reply(x->c,
         xcb_query_extension(x->c, sizeof xwayland - 1, xwayland), NULL);
@@ -241,6 +236,7 @@ static plat_result setup(x11_window *x, const plat_startup *cfg, plat_native_tar
     x->c = xcb_connect(cfg->display, &target->u.x11.screen);
     int err = xcb_connection_has_error(x->c);
     if (err) return plat_x11_result(PLAT_NO_DISPLAY, err);
+    plat_owner_set_socket(x->p, xcb_get_file_descriptor(x->c));
     xcb_screen_iterator_t screens = xcb_setup_roots_iterator(xcb_get_setup(x->c));
     for (int i = 0; i < target->u.x11.screen && screens.rem; i++) xcb_screen_next(&screens);
     if (!screens.rem) return plat_x11_result(PLAT_NO_DISPLAY, XCB_CONN_CLOSED_INVALID_SCREEN);
@@ -388,7 +384,11 @@ static void display_changed(x11_window *x, uint64_t now)
 {
     plat_surface s = x->surface;
     x11_display_probe(&x->display, x->c, &x->screen, &s);
-    if (!xcb_connection_has_error(x->c)) surface_update(x, s, now);
+    if (xcb_connection_has_error(x->c)) return;
+    /* PE1: a notification orders the full value observed now, including
+     * when the server already returned to the previous value. */
+    x->surface = s;
+    plat_owner_event(x->p, (plat_event){.kind = PLAT_EV_SURFACE, .t0_ns = now, .u.surface = s});
 }
 
 static bool keyboard_event(x11_window *x, const xcb_generic_event_t *event, uint64_t now)
@@ -645,35 +645,17 @@ static void x11_owner(plat *p, const plat_startup *cfg)
     os_waitset_close(&ws);
     x11_input_destroy(&x.input);
     if (x.xkb) xkb_context_unref(x.xkb);
-    if (x.c) xcb_disconnect(x.c);
+    if (x.c) {
+        plat_owner_disconnect(p);
+        xcb_disconnect(x.c);
+    }
 }
 
-/* Backend selection lives at the leaf so the common plat implementation
- * imports no X11 symbol. */
-plat_result plat_open(plat **out, const plat_config *cfg)
+plat_result x11_open(plat **out, const plat_config *cfg, const char *display)
 {
-    if (!out || *out || !cfg) return (plat_result){.code = PLAT_INVALID};
-    char display[OS_PATH_MAX];
-    switch (cfg->backend) {
-    case PLAT_AUTO: case PLAT_X11: {
-        os_err error = os_env_get("DISPLAY", display, sizeof display);
-        if (error == OS_OK && display[0]) {
-            if (cfg->initial_w_px > UINT16_MAX || cfg->initial_h_px > UINT16_MAX)
-                return plat_x11_result(PLAT_INVALID, 0);
-            plat_startup s = {display, cfg->title ? cfg->title : "sublimité", cfg->initial_w_px, cfg->initial_h_px};
-            return plat_start(out, &s, x11_owner);
-        }
-        if (error == OS_E_RANGE) return plat_x11_result(PLAT_CAPACITY, 0);
-        if (cfg->backend == PLAT_X11) return plat_x11_result(PLAT_NO_DISPLAY, 0);
-        os_err wl = os_env_get("WAYLAND_DISPLAY", display, sizeof display);
-        if (wl != OS_E_RANGE && (wl != OS_OK || !display[0]))
-            wl = os_env_get("WAYLAND_SOCKET", display, sizeof display);
-        if (wl == OS_E_RANGE || (wl == OS_OK && display[0]))
-            return (plat_result){PLAT_UNSUPPORTED, PLAT_WAYLAND, 0};
-        return (plat_result){.code = PLAT_NO_DISPLAY};
-    }
-    case PLAT_WAYLAND:
-        return (plat_result){PLAT_UNSUPPORTED, PLAT_WAYLAND, 0};
-    }
-    return (plat_result){.code = PLAT_INVALID};
+    if (cfg->initial_w_px > UINT16_MAX || cfg->initial_h_px > UINT16_MAX)
+        return plat_x11_result(PLAT_INVALID, 0);
+    plat_startup startup = {display, cfg->title ? cfg->title : "sublimité",
+        cfg->initial_w_px, cfg->initial_h_px};
+    return plat_start(out, &startup, x11_owner);
 }

@@ -21,11 +21,10 @@ xcb_get_property_reply_t *x11_resources(xcb_connection_t *c, xcb_window_t root, 
     return NULL;
 }
 
-double x11_dpi(double xft, bool xwayland, double scale, uint32_t w, uint32_t h,
+double x11_dpi(double xft, bool xwayland, uint32_t w, uint32_t h,
                uint32_t mm_w, uint32_t mm_h)
 {
     if (isfinite(xft) && xft > 0) return xft;
-    if (xwayland && isfinite(96.0 * scale) && scale > 0) return 96.0 * scale;
     /* P: diagonal px per inch, invariant under rotation of both axes. */
     if (!xwayland && w && h && mm_w && mm_h)
         return hypot((double)w, (double)h) * 25.4 / hypot((double)mm_w, (double)mm_h);
@@ -129,7 +128,7 @@ void x11_display_probe(const x11_display *d, xcb_connection_t *c, const xcb_scre
     xcb_get_property_reply_t *r = x11_resources(c, screen->root, d->resources);
     double xft = r ? x11_xft_dpi(xcb_get_property_value(r), (size_t)xcb_get_property_value_length(r)) : 0;
     free(r);
-    out->dpi = x11_dpi(xft, d->xwayland, d->scale, m.w, m.h, m.mm_w, m.mm_h);
+    out->dpi = x11_dpi(xft, d->xwayland, m.w, m.h, m.mm_w, m.mm_h);
     out->refresh_ns = m.refresh_ns;
     out->work_w_px = m.w;
     out->work_h_px = m.h;

@@ -944,6 +944,31 @@ static void case_modes(void)
     os_dir_close(&dir);
 }
 
+static void write_broken_pipe(void *arg)
+{
+    int fd = *(const int *)arg;
+    CHECK(write(fd, "x", 1) == -1 && errno == EPIPE);
+}
+
+static void case_sigpipe(void)
+{
+    int pipefd[2];
+    CHECK(pipe(pipefd) == 0);
+    CHECK(close(pipefd[0]) == 0);
+    struct sigaction action = {.sa_handler = SIG_DFL}, previous;
+    CHECK(sigemptyset(&action.sa_mask) == 0);
+    CHECK(sigaction(SIGPIPE, &action, &previous) == 0);
+    sigset_t old_mask, sigpipe;
+    CHECK(sigemptyset(&sigpipe) == 0 && sigaddset(&sigpipe, SIGPIPE) == 0);
+    CHECK(pthread_sigmask(SIG_UNBLOCK, &sigpipe, &old_mask) == 0);
+    os_thread writer;
+    OK(os_thread_start(&writer, write_broken_pipe, &pipefd[1]));
+    OK(os_thread_join(&writer));
+    CHECK(close(pipefd[1]) == 0);
+    CHECK(pthread_sigmask(SIG_SETMASK, &old_mask, NULL) == 0);
+    CHECK(sigaction(SIGPIPE, &previous, NULL) == 0);
+}
+
 static const struct {
     const char *name;
     void (*run)(void);
@@ -951,6 +976,7 @@ static const struct {
     {"errors", case_errors},
     {"clocks", case_clocks},
     {"threads", case_threads},
+    {"sigpipe", case_sigpipe},
     {"wake", case_wake},
     {"files", case_files},
     {"modes", case_modes},

@@ -6,6 +6,8 @@
 
 enum { PLAT_COMMAND_CAP = PLAT_KEY_REPEAT + 1 };
 typedef enum { PLAT_STARTING, PLAT_RUNNING, PLAT_STOPPING, PLAT_RETIRED } plat_phase;
+typedef enum { PLAT_SOCKET_ABSENT, PLAT_SOCKET_OPEN, PLAT_SOCKET_ABORTED, PLAT_SOCKET_DISCONNECTING } plat_socket_state;
+#define PLAT_CLOSE_NS UINT64_C(1000000000) /* G: signed PE2 exit handoff. */
 typedef struct { bool latched; plat_event ready; } plat_terminal;
 struct plat_native_binding { plat *instance; };
 
@@ -18,6 +20,9 @@ struct plat {
     plat_dispatch dispatch;
     plat_result setup;
     plat_phase phase;
+    plat_socket_state socket_state;
+    int socket_fd;
+    uint64_t close_deadline;
     plat_native_target target;
     plat_native_binding binding;
     bool leased;
@@ -128,6 +133,23 @@ void plat_owner_started(plat *p, plat_result result, const plat_native_target *t
 }
 
 const os_wake *plat_owner_wake(const plat *p) { return &p->owner; }
+
+void plat_owner_set_socket(plat *p, int fd)
+{
+    os_mutex_lock(&p->lock);
+    ASSERT(p->socket_state == PLAT_SOCKET_ABSENT);
+    p->socket_fd = fd;
+    p->socket_state = PLAT_SOCKET_OPEN;
+    os_mutex_unlock(&p->lock);
+}
+
+void plat_owner_disconnect(plat *p)
+{
+    os_mutex_lock(&p->lock);
+    p->socket_state = PLAT_SOCKET_DISCONNECTING;
+    p->socket_fd = -1;
+    os_mutex_unlock(&p->lock);
+}
 
 bool plat_owner_stopping(plat *p)
 {
@@ -303,6 +325,17 @@ plat_result plat_close(plat **inout)
     os_mutex_lock(&p->lock);
     plat_phase phase = p->phase;
     if (phase == PLAT_RUNNING) p->phase = PLAT_STOPPING;
+    if (phase != PLAT_RETIRED) {
+        uint64_t now = os_now_ns();
+        if (!p->close_deadline) {
+            p->close_deadline = now > UINT64_MAX - PLAT_CLOSE_NS ? UINT64_MAX : now + PLAT_CLOSE_NS;
+        } else if (now >= p->close_deadline && p->socket_state == PLAT_SOCKET_OPEN) {
+            p->socket_state = PLAT_SOCKET_ABORTED;
+            /* Keep the descriptor pinned until shutdown returns. The
+             * connection owner withdraws it under this same lock. */
+            os_socket_abort(p->socket_fd);
+        }
+    }
     os_mutex_unlock(&p->lock);
     if (phase != PLAT_RETIRED) {
         if (phase == PLAT_RUNNING) os_wake_signal(&p->owner);

@@ -62,14 +62,14 @@ static void surface(void)
     f_resources("Xft.dpi: 144\n");
     f_button(1, true, -2, -3, 0);
     e = f_find(p, PLAT_EV_BUTTON);
-    REQUIRE(e.geometry.serial == s.id.serial + 1 && e.u.pointer.x_px == -2 && e.u.pointer.y_px == -3);
+    REQUIRE(e.geometry.serial == s.id.serial + 2 && e.u.pointer.x_px == -2 && e.u.pointer.y_px == -3);
     f_resize(400, 300);
     f_resize(401, 301);
     e = f_next(p);
     REQUIRE(e.kind == PLAT_EV_SURFACE && e.u.surface.pixel_w == 400 && e.u.surface.pixel_h == 300 &&
-            e.geometry.serial == s.id.serial + 2);
+            e.geometry.serial == s.id.serial + 3);
     e = f_next(p);
-    REQUIRE(e.kind == PLAT_EV_SURFACE && e.u.surface.pixel_w == 401 && e.geometry.serial == s.id.serial + 3);
+    REQUIRE(e.kind == PLAT_EV_SURFACE && e.u.surface.pixel_w == 401 && e.geometry.serial == s.id.serial + 4);
     REQUIRE(plat_em_px(12, 144, 99) == 24);
     REQUIRE(plat_em_px(0.01, 96, 99) == 1 && plat_em_px(DBL_MAX, DBL_MAX, 99) == 99);
     REQUIRE(plat_em_px(-1, 96, 99) == 0 && plat_em_px(12, 96, 0) == 0);
@@ -245,80 +245,156 @@ static void stress(void)
     f_fini();
 }
 
-/* Explicit reproductions of the contract questions. They assert the signed
- * goal, so a failed observation remains red and does not go in green lanes. */
-static void history(bool keyboard)
+static void history(bool keyboard, bool superseded)
 {
     f_init();
     plat *p = f_open();
-    (void)f_next(p);
+    uint64_t seq = f_next(p).seq;
     f_resources("Xft.dpi: 96\n");
-    (void)f_find(p, PLAT_EV_SURFACE);
+    REQUIRE(f_next(p).seq == ++seq);
     f_fill();
     f_owner_idle(1);
     if (keyboard) {
         f_map_change();
         f_key(38, true, 0);
-        xcb_generic_error_t *e = xcb_request_check(f_x,
-            xcb_change_keyboard_mapping_checked(f_x, 1, 38, 2, (const xcb_keysym_t[]){'a', 'A'}));
-        REQUIRE(!e);
+        f_key(38, false, 0);
+        if (superseded) {
+            xcb_generic_error_t *e = xcb_request_check(f_x,
+                xcb_change_keyboard_mapping_checked(f_x, 1, 38, 2, (const xcb_keysym_t[]){'a', 'A'}));
+            REQUIRE(!e);
+            f_key(38, true, 0);
+        }
     } else {
         f_resources("Xft.dpi: 144\n");
-        f_button(1, true, 1, 2, 0);
-        f_resources("Xft.dpi: 96\n");
+        f_button(1, true, -2, -3, 0);
+        if (superseded) f_resources("Xft.dpi: 96\n");
     }
-    for (unsigned i = 0; i < F_CREDITS; i++) REQUIRE(f_next(p).kind == PLAT_EV_BUTTON);
+    for (unsigned i = 0; i < F_CREDITS; i++) {
+        plat_event e = f_next(p);
+        REQUIRE(e.kind == PLAT_EV_BUTTON && e.seq == ++seq);
+    }
     plat_event e = f_next(p);
-    bool ok;
     if (keyboard) {
-        REQUIRE(e.kind == PLAT_EV_KEYMAP);
+        REQUIRE(e.kind == PLAT_EV_KEYMAP && e.seq == ++seq);
         e = f_next(p);
-        REQUIRE(e.kind == PLAT_EV_KEY);
-        fprintf(stderr, "intervening key text was '%c', expected 'z'\n", e.u.key.utf8[0]);
-        ok = e.u.key.utf8[0] == 'z';
+        REQUIRE(e.kind == PLAT_EV_KEY && e.seq == ++seq && e.u.key.action == PLAT_PRESS &&
+                e.u.key.utf8[0] == (superseded ? 'a' : 'z'));
+        e = f_next(p);
+        REQUIRE(e.kind == PLAT_EV_KEY && e.seq == ++seq && e.u.key.action == PLAT_RELEASE);
+        if (superseded) {
+            e = f_next(p);
+            REQUIRE(e.kind == PLAT_EV_KEYMAP && e.seq == ++seq);
+            e = f_next(p);
+            REQUIRE(e.kind == PLAT_EV_KEY && e.seq == ++seq && e.u.key.utf8[0] == 'a');
+        }
     } else {
-        fprintf(stderr, "first event after credits returned was kind %d, expected SURFACE at DPI 144\n", e.kind);
-        ok = e.kind == PLAT_EV_SURFACE && e.u.surface.dpi == 144;
+        REQUIRE(e.kind == PLAT_EV_SURFACE && e.seq == ++seq && e.u.surface.dpi == (superseded ? 96 : 144));
+        uint64_t serial = e.geometry.serial;
+        e = f_next(p);
+        REQUIRE(e.kind == PLAT_EV_BUTTON && e.seq == ++seq && e.geometry.serial == serial &&
+                e.u.pointer.x_px == -2 && e.u.pointer.y_px == -3);
+        if (superseded) {
+            e = f_next(p);
+            REQUIRE(e.kind == PLAT_EV_SURFACE && e.seq == ++seq &&
+                    e.geometry.serial == serial + 1 && e.u.surface.dpi == 96);
+        }
     }
     f_close(&p);
     f_fini();
-    REQUIRE(ok);
 }
 
-static void stalled_close(void)
+/* G: PE2's one-second absolute X close handoff. */
+#define F_CLOSE_NS UINT64_C(1000000000)
+
+static void stalled_close(f_stall_kind kind)
 {
     f_init();
     plat *p = f_open();
     (void)f_next(p);
-    atomic_store(&f_stop_before_reply, true);
-    f_resources("Xft.dpi: 144\n");
+    atomic_store(&f_stopped_in_reply, false);
+    atomic_store(&f_stall, kind);
+    if (kind == F_STALL_PROPERTY) {
+        static const char dpi[] = "Xft.dpi: 144\n";
+        xcb_change_property(f_x, XCB_PROP_MODE_REPLACE, f_root, XCB_ATOM_RESOURCE_MANAGER,
+            XCB_ATOM_STRING, 8, sizeof dpi - 1, dpi);
+    } else {
+        xcb_change_keyboard_mapping(f_x, 1, 38, 2, (const xcb_keysym_t[]){'z', 'Z'});
+    }
+    REQUIRE(xcb_flush(f_x) > 0);
     uint64_t end = os_now_ns() + F_LIMIT;
     while (!atomic_load(&f_stopped_in_reply)) {
         REQUIRE(os_now_ns() < end);
         os_sleep_ns(UINT64_C(1000000));
     }
-    plat_result r = plat_close(&p);
-    REQUIRE(r.code == PLAT_BUSY);
-    /* G: the signed X shutdown handoff gets a one-second absolute bound. */
-    os_sleep_ns(UINT64_C(1000000000));
-    bool ok = plat_close(&p).code == PLAT_OK;
-    fprintf(stderr, "close after 1 s with the server stopped: %s\n", ok ? "OK" : "BUSY");
+    REQUIRE(plat_close(&p).code == PLAT_BUSY);
+    os_sleep_ns(F_CLOSE_NS);
+    bool ok = false;
+    end = os_now_ns() + F_CLOSE_NS;
+    do {
+        if (plat_close(&p).code == PLAT_OK) { ok = true; break; }
+        os_sleep_ns(UINT64_C(1000000));
+    } while (os_now_ns() < end);
+    if (ok) {
+        siginfo_t status;
+        REQUIRE(waitid(P_PID, (id_t)xvfb_pid, &status, WSTOPPED | WNOWAIT | WNOHANG) == 0);
+        REQUIRE(status.si_pid == xvfb_pid && status.si_code == CLD_STOPPED);
+    }
     REQUIRE(kill(xvfb_pid, SIGCONT) == 0);
-    f_close(&p);
+    if (p) f_close(&p);
     f_fini();
     REQUIRE(ok);
 }
 
+static void reused_socket(void)
+{
+    f_init();
+    plat *p = f_open();
+    (void)f_next(p);
+    atomic_store(&f_reuse_fd, true);
+    uint64_t start = os_now_ns();
+    f_now_override = start;
+    REQUIRE(plat_close(&p).code == PLAT_BUSY);
+    f_now_override = 0;
+    uint64_t end = start + F_LIMIT;
+    while (!atomic_load(&f_reuse_ready)) {
+        REQUIRE(os_now_ns() < end);
+        os_sleep_ns(UINT64_C(1000000));
+    }
+    /* The owner has closed the fd but cannot report retirement yet. The
+     * UI's next call is exactly on the deadline, with that number reused. */
+    f_now_override = start + F_CLOSE_NS;
+    REQUIRE(plat_close(&p).code == PLAT_BUSY);
+    f_now_override = 0;
+    char byte;
+    REQUIRE(send(f_replacement[0], "x", 1, MSG_NOSIGNAL) == 1);
+    REQUIRE(recv(f_replacement[1], &byte, 1, MSG_DONTWAIT) == 1 && byte == 'x');
+    REQUIRE(close(f_replacement[0]) == 0 && close(f_replacement[1]) == 0);
+    atomic_store(&f_disconnect_continue, true);
+    f_close(&p);
+    f_fini();
+}
+
 int main(int argc, char **argv)
 {
-    if (argc == 2 && !strcmp(argv[1], "history-keymap")) { history(true); return 0; }
-    if (argc == 2 && !strcmp(argv[1], "history-dpi")) { history(false); return 0; }
-    if (argc == 2 && !strcmp(argv[1], "stalled-close")) { stalled_close(); return 0; }
+    if (argc == 2 && !strcmp(argv[1], "history-keymap")) { history(true, true); return 0; }
+    if (argc == 2 && !strcmp(argv[1], "history-dpi")) { history(false, true); return 0; }
+    if (argc == 2 && !strcmp(argv[1], "stalled-close")) { stalled_close(F_STALL_PROPERTY); return 0; }
+    if (argc == 2 && !strcmp(argv[1], "stalled-keymap")) { stalled_close(F_STALL_KEYMAP); return 0; }
+    if (argc == 2 && !strcmp(argv[1], "reused-socket")) { reused_socket(); return 0; }
     if (argc != 2 || !strcmp(argv[1], "unsupported")) unsupported();
     if (argc != 2 || !strcmp(argv[1], "surface")) surface();
     if (argc != 2 || !strcmp(argv[1], "pressure")) pressure();
     if (argc != 2 || !strcmp(argv[1], "pointer")) pointer_activation();
     if (argc != 2 || !strcmp(argv[1], "lost")) { lost(false); lost(true); }
     if (argc != 2 || !strcmp(argv[1], "stress")) stress();
+    if (argc != 2) {
+        history(true, true);
+        history(false, true);
+        history(true, false);
+        history(false, false);
+        stalled_close(F_STALL_PROPERTY);
+        stalled_close(F_STALL_KEYMAP);
+        reused_socket();
+    }
     puts("plat: selected fixtures passed");
 }
