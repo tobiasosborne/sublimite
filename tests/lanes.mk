@@ -3,6 +3,7 @@
 #     <path> := <lane> [<lane> ...]
 # Lanes: layers san law2 tsan fuzz. The Makefile derives each lane's list from
 # these lines; tools/check_layout.py rejects anything else in this file.
+fuzz/app_stream_fuzz.c := fuzz
 fuzz/base_fuzz.c := fuzz
 fuzz/config_toml_fuzz.c := fuzz
 fuzz/dnd_fuzz.c := fuzz
@@ -27,6 +28,9 @@ fuzz/undo_fuzz.c := fuzz
 fuzz/utf8_fuzz.c := fuzz
 fuzz/viewport_fuzz.c := fuzz
 fuzz/work_fuzz.c := fuzz
+tests/app_caret_test.c := san
+tests/app_conn_test.c := san
+tests/app_stream_test.c := san
 tests/base_test.c := san tsan
 tests/config_toml_test.c := san
 tests/dnd_test.c := san
