@@ -1,5 +1,6 @@
 /* check-layers L3: exercise the shipped factory through the UI front door. */
 #include "render_fixture.h"
+#include "plat/plat.h"
 #include "font/font.h"
 #include "font/font_async.h"
 
@@ -9,6 +10,9 @@ static bool public_null_progress(void)
     rf_init(&f);
     ASSERT(base_arena_init(&f.arena, (RF_ROWS + 1u) * os_page_size()) == 0);
     ASSERT(os_wake_init(&f.wake) == OS_OK);
+    render_setup xshm = f.setup;
+    xshm.driver = render_driver_xshm();
+    ASSERT(render_open(&f.arena, &xshm, &f.r) == RENDER_UNSUPPORTED && !f.r);
     ASSERT(render_open(&f.arena, &f.setup, &f.r) == RENDER_OK);
     ASSERT(render_bind(f.r, &f.binding, &f.sheet, NULL) == RENDER_OK);
 
@@ -30,6 +34,9 @@ static bool public_null_progress(void)
 
 int main(void)
 {
+    plat *window = NULL;
+    plat_config wayland = {.backend = PLAT_WAYLAND};
+    if (plat_open(&window, &wayland).code != PLAT_UNSUPPORTED || window) return 1;
     const font_sheet *cold = font_bootstrap(15);
     if (!cold || !cold->marker_r8[0].len || !font_embedded_data().len) return 1;
     /* One slot, one cell, and the landed font bench grants. */

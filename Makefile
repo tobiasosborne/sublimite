@@ -477,6 +477,13 @@ clean:
 DEP_DIRS := $(wildcard $(addprefix $(B)/,$(CFGS)))
 -include $(if $(DEP_DIRS),$(shell find $(DEP_DIRS) -name '*.d'))
 
+# Observe the parked owner and inject XI2 wire packets at XCB intake.
+PLAT_FIXTURE_WRAP := -Wl,--wrap=os_waitset_modify,--wrap=xcb_poll_for_event,--wrap=xcb_poll_for_reply,--wrap=xcb_change_window_attributes,--wrap=xcb_get_property_reply,--wrap=xkb_x11_keymap_new_from_device,--wrap=xcb_disconnect,--wrap=os_now_ns,--wrap=os_waitset_remove,--wrap=os_socket_abort
+LDFLAGS_plat_test := $(PLAT_FIXTURE_WRAP)
+LDFLAGS_law2_plat_test := $(REL_GUARD) $(PLAT_FIXTURE_WRAP)
+$(B)/rel/bench/plat_bench: $(B)/rel/bench/plat_bench.o $(call libs_desc,rel)
+	$(CC_RELEASE) $(REL_F) -pthread $^ $(PLAT_FIXTURE_WRAP) -Wl,--wrap=os_waitset_wait,--wrap=plat_owner_event $(LDLIBS) -o $@
+
 # W2 font: check every byte of the signed bakes independently of runtime raster.
 $(B)/atlasbake: tools/atlasbake.c $(B)/rel/src/font/embedded.o src/font/identity.h vendor/stb_truetype.h
 	$(CC_RELEASE) $(WARN) $(REL_F) $(INC) -isystem vendor -Wno-unused-function $(filter %.c %.o,$^) $(LDLIBS) -o $@
@@ -519,3 +526,11 @@ check-lints: check-tabs-exports
 .PHONY: check-tabs-exports
 check-tabs-exports: $(call libs_desc,rel) $(B)/rel/src/main.o
 	python3 -B tools/check_exports.py $(symbol_inputs) --module tabs
+
+# Raster transport witnesses interpose the real owner-side XCB intake.
+RASTER_TRANSPORT_WRAPS := xcb_present_select_input_checked xcb_shm_query_version_reply raster_draw_row xcb_sync_query_fence xcb_poll_for_reply os_now_ns xcb_poll_for_event xcb_poll_for_queued_event xcb_disconnect
+LDFLAGS_raster_transport_test := $(foreach s,$(RASTER_TRANSPORT_WRAPS),-Wl,--wrap=$(s))
+RASTER_LAW2_WRAPS := xcb_present_select_input_checked xcb_poll_for_event xcb_poll_for_queued_event
+LDFLAGS_law2_raster_test := $(REL_GUARD) $(foreach s,$(RASTER_LAW2_WRAPS),-Wl,--wrap=$(s))
+$(B)/rel/bench/raster_bench: $(B)/rel/bench/raster_bench.o $(call libs_of,rel,L3 L2 L1 L0)
+	$(CC_RELEASE) $(REL_F) -pthread $^ $(LDLIBS) -o $@

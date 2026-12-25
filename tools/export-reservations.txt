@@ -121,6 +121,28 @@ viewport_plan wave2-viewport-layout-spec # Layout computes clip rows and the Q8 
 viewport_rebase wave2-viewport-layout-spec # L5 transports anchors through committed replacements.
 viewport_wrap_default wave2-viewport-layout-spec # L5 chooses wrap behavior from the file name.
 
+# Signed L3 window and native presentation interfaces.
+plat_open          wave2-plat-spec # Start the selected window backend.
+plat_window        wave2-plat-spec # Submit copied window controls.
+plat_ready_fd      wave2-plat-spec # Wait on ordered intake and reply progress.
+plat_poll_reply    wave2-plat-spec # Dequeue a completion through independent readiness.
+plat_poll          wave2-plat-spec # Dequeue the next atomic platform event.
+plat_em_px         wave2-plat-spec # Convert configured point size at the surface DPI.
+plat_buf_new       wave2-plat-spec # Reserve a transferable value.
+plat_buf_bytes     wave2-plat-spec # Borrow sealed transfer bytes.
+plat_buf_release   wave2-plat-spec # Return a transfer obligation.
+plat_clip_set      wave2-plat-spec # Offer a selected clipboard value.
+plat_clip_request  wave2-plat-spec # Ask for the selected clipboard value.
+plat_cancel        wave2-plat-spec # Cancel a live transfer.
+plat_close         wave2-plat-spec # Retire the platform instance.
+plat_native_bind       wave2-plat-spec # Fund a presentation-owner lease.
+plat_native_target_get wave2-plat-spec # Resolve the selected native target within a lease.
+plat_native_arm        wave2-plat-spec # Arm Wayland presentation feedback.
+plat_native_ready_fd   wave2-plat-spec # Borrow Wayland presentation readiness.
+plat_native_poll       wave2-plat-spec # Consume Wayland presentation feedback.
+plat_native_cancel     wave2-plat-spec # Retire a named Wayland flight.
+plat_native_unbind     wave2-plat-spec # Release a native presentation lease.
+
 # W2 font implements the signed front door for the following service bead.
 font_embedded_data wave2-font-spec # Immutable vendored face bytes.
 font_bootstrap wave2-font-spec # Paint from the verified bakes before discovery.
@@ -166,3 +188,5 @@ tabs_step v2-4tr.5 # Ctrl+Tab and Ctrl+Shift+Tab.
 tabs_release v2-4tr.5 # The Ctrl release that ends the cycle.
 tabs_strip v2-4tr.5 # app_paint draws the strip row.
 tabs_hit v2-4tr.5 # L5 maps a pointer column to a tab.
+
+render_driver_xshm wave2-render-spec # Backend-facing public factory for the XShm owner.
