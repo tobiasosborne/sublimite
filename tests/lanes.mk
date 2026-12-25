@@ -66,3 +66,4 @@ tests/utf8_tables_test.c := san
 tests/utf8_test.c := san
 tests/viewport_test.c := san tsan
 tests/work_test.c := san tsan
+tests/layout_test.c := san tsan
