@@ -125,13 +125,21 @@ static void t_refusals(void)
     }
 }
 
-static size_t base_calls, refuse_call;
+static size_t base_calls, refuse_call, base_live;
+void __real_os_vm_release(void *p, size_t len);
+void __wrap_os_vm_release(void *p, size_t len)
+{
+    base_live--;
+    __real_os_vm_release(p, len);
+}
 os_err __real_os_vm_reserve(void **out, size_t len);
 os_err __wrap_os_vm_reserve(void **out, size_t len);
 os_err __wrap_os_vm_reserve(void **out, size_t len)
 {
     if (refuse_call && ++base_calls == refuse_call) return OS_E_NOMEM;
-    return __real_os_vm_reserve(out, len);
+    os_err e = __real_os_vm_reserve(out, len);
+    if (e == OS_OK) base_live++;
+    return e;
 }
 
 static void t_base(void)
@@ -687,6 +695,28 @@ static void t_embargo(void)
     }
 }
 
+/* The same with more members than the inline descriptors hold. */
+static void t_embargo_external(void)
+{
+    uint8_t bytes[256];
+    for (size_t i = 0; i < sizeof bytes; i++) bytes[i] = (uint8_t)i;
+    edit_fixture f;
+    map_owner m;
+    open_mapped(&f, &m, bytes, sizeof bytes, 7, small_journal());
+    ej_original(f.j, 7, bytes, sizeof bytes);
+    const edit_splice cut[] = {{200, 30, NULL, 0}, {100, 30, NULL, 0}, {10, 30, NULL, 0}};
+    ECHECK(ef_finish(f.edit, edit_apply_plan(f.edit, cut, 3, (edit_selection){0})) == EDIT_OK);
+    ef_submit(f.edit);
+    edit_result r = edit_replay(f.edit, UNDO_REPLAY_UNDO, 0);
+    while (!ej_info(f.j).open) r = edit_continue(f.edit, 0);
+    ECHECK(ej_embargo(f.j) == JOURNAL_OK);
+    ECHECK(ef_finish(f.edit, r) == EDIT_OK);
+    ef_submit(f.edit);
+    ef_text(f.edit, bytes, sizeof bytes);
+    ECHECK(ej_info(f.j).aborts == 1 && ej_info(f.j).inserts == 3 && ej_info(f.j).ranges == 0);
+    close_mapped(&f, &m);
+}
+
 /* A lost writeback cannot be repaired in this image, so a command that has
  * not committed gives the buffer back; a repairable gap keeps it. */
 static void t_lost(void)
@@ -1049,7 +1079,7 @@ int main(int argc, char **argv)
         {"replay-refusal", t_replay_refusal}, {"stream-conflict", t_stream_conflict_and_repair},
         {"selection-branch", t_selection_and_branch}, {"eviction", t_eviction},
         {"MUST-FIX-2", t_trace}, {"fence", t_fence}, {"bookmarks-burst", t_bookmarks},
-        {"bursts", t_bursts}, {"more", t_more}, {"one-record", t_one_record}, {"embargo", t_embargo}, {"lost", t_lost},
+        {"bursts", t_bursts}, {"more", t_more}, {"one-record", t_one_record}, {"embargo", t_embargo}, {"embargo-external", t_embargo_external}, {"lost", t_lost},
         {"abort-order", t_abort_order}, {"source-coordinates", t_source_coordinates}
     };
     ECHECK(argc <= 2);
@@ -1057,6 +1087,7 @@ int main(int argc, char **argv)
     for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) {
         if (argc > 1 && strcmp(argv[1], cases[i].name) != 0) continue;
         cases[i].run();
+        ECHECK(base_live == 0); /* every claim went back to base */
         printf("edit_test: %s passed\n", cases[i].name);
         ran++;
     }

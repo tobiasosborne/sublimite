@@ -469,10 +469,9 @@ static edit_result edit_fill(edit_buffer *b, edit_pending *p, edit_op op, uint8_
 
 static void edit_trim_bookmark(edit_bookmark *m, undo_history before, undo_history after)
 {
-    uint64_t start = after.evicted_groups;
-    uint64_t end = edit_position(after) + after.redo_groups;
+    /* Evicted, in the discarded redo, or the endpoint a join replaced. */
     uint64_t prior = edit_position(before);
-    if (m->reachable && (m->position < start || m->position > end || m->position > prior ||
+    if (m->reachable && (m->position < after.evicted_groups || m->position > prior ||
                          (m->position == prior && before.group_serial == after.group_serial)))
         m->reachable = false;
 }

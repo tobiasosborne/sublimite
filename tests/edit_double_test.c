@@ -228,11 +228,11 @@ static void open_both(size_t bytes, size_t records)
     uint8_t preamble[JOURNAL_PREAMBLE_BYTES];
     journal_preamble_encode(preamble, 0, 0);
     REQUIRE(pwrite(fd, preamble, sizeof preamble, 0) == (ssize_t)sizeof preamble);
-    os_file image = os_file_from_fd(fcntl(fd, F_DUPFD_CLOEXEC, 0));
+    os_file named = os_file_from_fd(fcntl(fd, F_DUPFD_CLOEXEC, 0));
     journal_writer_start start = {.file_end = JOURNAL_PREAMBLE_BYTES,
         .sequence = records ? UINT64_MAX - controls_seq - records : 0,
         .byte_limit = bytes ? JOURNAL_PREAMBLE_BYTES + controls + bytes : (uint64_t)INT64_MAX};
-    REQUIRE(journal_writer_open(&writer.j, &image, &start, pool) == JOURNAL_OK);
+    REQUIRE(journal_writer_open(&writer.j, &named, &start, pool) == JOURNAL_OK);
     REQUIRE(rig_owner(&writer) == EDIT_TEST_OWNER && rig_owner(&writer) == EDIT_TEST_PEER);
     journal_generation g = {.key = 1, .identity = {.volume = 1, .index_low = 1, .size = sizeof original},
                             .prefix_len = JOURNAL_PREFIX_BYTES,
