@@ -223,9 +223,12 @@ nothing), 2026-12-25.
 | receive (reload only, 6 calls) | p50 0.92 us, max 1.38 us | p50 1.33 us, max 3.95 us |
 | the tick that lands a reload (3) | max 44.51 us | max 7750.40 us |
 
-## 7. Lanes, 2026-12-25
+The fix round ran it again at load 21 beside other agents' lanes. Those figures are not probative and are not recorded.
 
-`make check-tsan` 0 (32 suites) and `make fuzz-smoke` 0 (29 fuzzers). `make check` 2: lints, layers (6), san (57) and law2
-(18) passed, then `check-contract` refused the display range this bead was given (`:200-:205`; the runner takes `:120` to
-`:199`). With `CONTRACT_CHECK_DISPLAYS=none` its 39 cases without a display pass and the 25 others are MISSING, so that
-lane is not green here. It has to be run once on a permitted display.
+## 7. Lanes, 2026-12-25, after the fix round
+
+On the merge with v2 at 6b4bb4e4, each lane by its own exit code: `check-lints` 0, `check-layers` 0 (6), `check-san` 0
+(61), `check-law2` 0 (19), `check-contract` 0 with displays `:192-:197` (64 PASS), `check-tsan` 0, `fuzz-smoke` 0. These
+are the parts of `make check`, run separately. `savectl_writer_test` under tsan, repeated: 0 of 12 runs failed. The fuzzer ran 32,445
+inputs clean on its final oracle; one earlier alarm was the oracle's, which took the deletion of an absent file for a
+foreign act (seed `keep-of-a-deleted-file`).
