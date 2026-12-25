@@ -48,6 +48,21 @@ os_err __wrap_os_vm_reserve(void **out, size_t bytes)
     if (on_ui && fault_reserve) { fault_reserve = false; return OS_E_NOMEM; }
     return __real_os_vm_reserve(out, bytes);
 }
+/* The bytes the disk of the user's files still takes; negative: no limit. The
+ * journal's records do not come this way. */
+static _Atomic int64_t disk_room = -1;
+os_err __real_os_file_write(os_file *f, const void *buf, size_t n, size_t *done);
+os_err __wrap_os_file_write(os_file *f, const void *buf, size_t n, size_t *done);
+os_err __wrap_os_file_write(os_file *f, const void *buf, size_t n, size_t *done)
+{
+    int64_t room = atomic_load(&disk_room);
+    if (room < 0) return __real_os_file_write(f, buf, n, done);
+    *done = 0;
+    if (room == 0) return OS_E_NOSPC;
+    os_err e = __real_os_file_write(f, buf, n < (size_t)room ? n : (size_t)room, done);
+    atomic_fetch_sub(&disk_room, (int64_t)*done);
+    return e;
+}
 os_err __real_os_dir_sync(os_dir *d);
 os_err __wrap_os_dir_sync(os_dir *d);
 os_err __wrap_os_dir_sync(os_dir *d)
@@ -701,7 +716,7 @@ static inline void rig_stop(rig_t *r)
     CHECK(count_names(r->dir, ".sublimite-v2-") == 0);
     CHECK(count_fds() == r->fds);
     remove_dir(r->dir);
-    CHECK(fault_dir_sync == 0 && fault_file_sync == 0 && fault_stat_path == 0 && fault_submit == 0 &&
+    CHECK(disk_room < 0 && fault_dir_sync == 0 && fault_file_sync == 0 && fault_stat_path == 0 && fault_submit == 0 &&
           fault_rename == RENAME_OK && foreign_step == 0);
 #ifdef SAVECTL_REAL_WRITER
     uint64_t deadline = os_now_ns() + UINT64_C(20000000000); /* a leaked request never ends */
