@@ -184,6 +184,7 @@ static void foreign(side *s, int k, uint8_t how)
     name *n = &s->names[k];
     pump(&R); /* a race with the last check before a rename is no finding */
     judge();
+    if ((how & 3) == 3 && !n->there) return; /* nothing to delete: no act, and an acceptance stands */
     switch (how & 3) {
     case 0:
     case 1: replace_file(n->path, word); break;
