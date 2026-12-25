@@ -148,3 +148,6 @@ __libc_malloc base # glibc allocation beneath the Law-2 interposer
 __libc_realloc base # glibc allocation beneath the Law-2 interposer
 __cpu_indicator_init base # compiler runtime CPU capability initialization (process-global)
 __cpu_model base # compiler runtime CPU feature bits (process-global)
+# font: bounded unwinding from the vendored outline reader.
+__longjmp_chk font # fortified unwind to the current thread's outline boundary
+_setjmp       font # establish the outline boundary

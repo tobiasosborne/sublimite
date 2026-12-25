@@ -33,6 +33,7 @@ tests/find_p1r_test.c := san
 tests/find_simd_filter_verify_test.c := san
 tests/find_test.c := san
 tests/find_timeout_test.c := san tsan
+tests/font_bounds_test.c := san tsan
 tests/font_bootstrap_test.c := san tsan
 tests/indent_test.c := san
 tests/ipc_test.c := san tsan
