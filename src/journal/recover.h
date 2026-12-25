@@ -145,6 +145,7 @@ struct journal_recovery {
     size_t proof_count;
     uint64_t *controls;
     size_t control_count;
+    size_t tabs;                    /* offset of the TABS that counts; 0: none */
     uint64_t highest_token, highest_id;
     journal_known known;
     /* recover.c */
@@ -173,6 +174,8 @@ _Static_assert(sizeof(checking_note) <= WORK_MSG_DATA, "a note is one message");
 
 /* Worker calls. Each leaves r->status, and w stops a long read. */
 void journal_recovery_load(journal_recovery *r);
+/* The first size bytes of file, and their plan; load is this for a name. */
+void journal_recovery_read(journal_recovery *r, uint64_t size);
 void journal_recovery_settle(journal_recovery *r);
 const char *journal_recovery_leaf(const journal_recovery *r);
 /* UI, at release: the reports were taken. */
@@ -184,6 +187,8 @@ journal_err journal_recovery_index(journal_recovery *r);
 void journal_recovery_choose(journal_recovery *r, lost_buffer *b, work_ctx *w);
 /* Reads n bytes at offset of p's file into window, or refuses the proof. */
 void journal_recovery_fetch(journal_recovery *r, proof *p, uint64_t offset, size_t n);
+/* The proof made of that GENERATION; NULL: none. */
+proof *journal_recovery_proof(const journal_recovery *r, uint64_t frame);
 /* The first command after covered. */
 const journal_operation *journal_recovery_suffix(const lost_buffer *b, uint64_t covered);
 

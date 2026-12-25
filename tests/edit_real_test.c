@@ -35,6 +35,7 @@ static work_pool *pool;
 /* ---- the faults ---- */
 static journal_record_type tear;
 static bool sync_fails;
+static journal_request *doomed; /* the barrier that will */
 static journal_err refuse_begin, refuse_member;
 static journal_condition said_state = JOURNAL_HEALTHY;
 
@@ -199,8 +200,11 @@ journal *ej_create(size_t bytes, size_t frames)
     journal_preamble_encode(preamble, 0, 0);
     REQUIRE(pwrite(fd, preamble, sizeof preamble, 0) == (ssize_t)sizeof preamble);
     os_file named = os_file_from_fd(fcntl(fd, F_DUPFD_CLOEXEC, 0));
+    /* (P) No record is shorter than its header, so with this many frames the
+     * bytes run out first, and the image may count from 1 as every real one. */
+    bool counted = frames < bytes / JOURNAL_HEADER_BYTES;
     journal_writer_start start = {.generation_high_water = SUITE_KEY - 1, .file_end = JOURNAL_PREAMBLE_BYTES,
-                                  .sequence = UINT64_MAX - CONTROLS - frames,
+                                  .sequence = counted ? UINT64_MAX - CONTROLS - frames : 0,
                                   .byte_limit = JOURNAL_PREAMBLE_BYTES + CONTROL_BYTES + bytes};
     REQUIRE(journal_writer_open(&one.r.j, &named, &start, pool) == JOURNAL_OK);
     REQUIRE(rig_owner(&one.r) == EDIT_TEST_OWNER && rig_owner(&one.r) == EDIT_TEST_PEER);
@@ -260,19 +264,39 @@ void ej_health(journal *j, journal_condition state)
         said_state = state;
         return;
     }
-    journal_request *q;
-    (void)ej_info(j);
-    sync_fails = true;
-    REQUIRE(journal_sync(j, NULL, (journal_position){1, one.sequence, one.at}, &q) == JOURNAL_OK);
-    REQUIRE(rig_wait(&one.r, q).status == JOURNAL_IO);
-    __real_journal_request_release(q);
+    if (!doomed) ej_doomed(j);
+    REQUIRE(rig_wait(&one.r, doomed).status == JOURNAL_IO);
+    __real_journal_request_release(doomed);
+    doomed = NULL;
     sync_fails = false;
     REQUIRE(journal_state(j) == JOURNAL_WRITEBACK_LOST);
 }
 
-/* Only rotation makes one (L2-2b-3). */
+void ej_doomed(journal *j)
+{
+    (void)ej_info(j);
+    sync_fails = true;
+    REQUIRE(journal_sync(j, NULL, (journal_position){1, one.sequence, one.at}, &doomed) == JOURNAL_OK);
+    journal_service(j); /* sealed and sent before a record can be torn */
+}
+
+/* The writer's own (v2-0fv.30). It gets a folder for it only here: the suite's
+ * images are memfds, and the first switch gives them a name. */
 bool ej_fresh_image(journal *j)
 {
-    (void)j;
-    return false;
+    char folder[] = "build/edit-real-XXXXXX", leaf[64];
+    REQUIRE(mkdtemp(folder) != NULL);
+    os_dir dir = OS_DIR_INIT;
+    REQUIRE(os_dir_open(&dir, folder) == OS_OK);
+    journal_writer_name(j, &dir, "image", (os_identity){0});
+    for (journal_err e; (e = journal_reconcile(j)) != JOURNAL_OK;) {
+        REQUIRE(e == JOURNAL_WAIT);
+        rig_turn(&one.r);
+        os_sleep_ns(20000);
+    }
+    close(one.r.fd);
+    REQUIRE(snprintf(leaf, sizeof leaf, "%s/image", folder) < (int)sizeof leaf);
+    one.r.fd = open(leaf, O_RDONLY | O_CLOEXEC);
+    REQUIRE(one.r.fd >= 0 && unlink(leaf) == 0 && rmdir(folder) == 0);
+    return true;
 }

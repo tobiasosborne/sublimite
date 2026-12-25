@@ -16,7 +16,9 @@ sync, and not one byte of the named image changes.
 - **A sealed end that never went out** belonged to the image before, so the switch forgets it. Otherwise the next barrier
   would come back with an old epoch and count as a lost writeback.
 - **In memory** a repair stays in memory, and LIMIT gives way with nothing open too: no rotation comes to make room.
-  `journal_rotate` has to answer SUPERSEDED there (v2-0fv.30, ordinary rotation).
+  `journal_rotate` answers SUPERSEDED there.
+- **A rotation under way** ends first: the move says WAIT until `journal_service` has given the rotation up or finished it. If
+  the rotation is stuck at a name nobody can see, its request ends with IO; if at its directory, with OK, like every barrier.
 - **DURABLE** then means only that the record is in memory.
 
 ## 2. The start in memory (`journal_recover_to_memory`)
@@ -99,6 +101,8 @@ save goes on.
 The way back: after each of the 21 cases of the full disk, and at once inside each of the 7 points; a failure at every write,
 sync and rename in turn; the rename that lies, seen and unseen; three kinds of foreign file with a failure at each of the three
 renames; and a copy of the directory in front of every step, started from as after a kill. 14 planted faults were all found.
+A rotation in front of the move is tried at four points, and
+one more after the way back.
 `journal_writer_fuzz` has both moves as calls (11,394 runs without a finding, 2026-12-25).
 
 What a save needs after the move, seen there: with PREPARED torn or its barrier lost it ends CANCELLED and the second request

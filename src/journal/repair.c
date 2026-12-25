@@ -95,23 +95,19 @@ static bool tail_is_torn(const uint8_t *p, size_t n, uint64_t stream, uint64_t s
     return true;
 }
 
-static os_err read_image(journal_recovery *r)
+static os_err read_image(journal_recovery *r, uint64_t size)
 {
-    os_stat st;
-    os_err e = os_file_stat(&r->file, &st);
-    if (e != OS_OK) return e;
-    r->named = st.id;
-    if (st.kind != OS_KIND_FILE) return OS_E_INVAL;
-    if (!st.size) return OS_OK;
-    if (st.size > SIZE_MAX || base_arena_init(&r->image_memory, (size_t)st.size)) return OS_E_NOMEM;
-    uint8_t *to = base_arena_alloc(&r->image_memory, (size_t)st.size, 1);
+    if (!size) return OS_OK;
+    if (size > SIZE_MAX || base_arena_init(&r->image_memory, (size_t)size)) return OS_E_NOMEM;
+    uint8_t *to = base_arena_alloc(&r->image_memory, (size_t)size, 1);
+    os_err e = OS_OK;
     size_t at = 0;
-    for (size_t got = 1; e == OS_OK && got && at < st.size; at += got)
-        if ((e = os_file_pread(&r->file, to + at, (size_t)st.size - at, at, &got)) != OS_OK) got = 0;
+    for (size_t got = 1; e == OS_OK && got && at < size; at += got)
+        if ((e = os_file_pread(&r->file, to + at, (size_t)size - at, at, &got)) != OS_OK) got = 0;
     r->image = to; /* what there is of it */
     r->size = at;
     if (e != OS_OK) return e;
-    return at == st.size ? OS_OK : OS_E_IO; /* it shrank: somebody else writes it */
+    return at == size ? OS_OK : OS_E_IO; /* it shrank: somebody else writes it */
 }
 
 static void fail(journal_recovery *r, os_err e)
@@ -120,20 +116,12 @@ static void fail(journal_recovery *r, os_err e)
     r->native_error = e;
 }
 
-void journal_recovery_load(journal_recovery *r)
+void journal_recovery_read(journal_recovery *r, uint64_t size)
 {
-    char parent[OS_PATH_MAX];
-    bool memory = r->to == IMAGE_IN_MEMORY, whole = true;
-    (void)parent_of(r->path, parent);
-    os_err e = os_dir_open(&r->dir, parent);
-    if (e == OS_OK)
-        e = os_file_open_at(&r->file, &r->dir, leaf_of(r->path),
-                            (memory ? OS_OPEN_READ : OS_OPEN_RDWR) | OS_OPEN_NOFOLLOW | OS_OPEN_NONBLOCK);
-    if (e == OS_E_NOENT && (os_dir_is_open(&r->dir) || memory)) return; /* IMAGE_ABSENT */
-    if (e == OS_OK) e = read_image(r);
-    if (e != OS_OK && e != OS_E_NOMEM && memory) { /* what could be read has to do */
+    os_err e = read_image(r, size);
+    bool whole = e == OS_OK;
+    if (!whole && e != OS_E_NOMEM && r->to == IMAGE_IN_MEMORY) { /* what could be read has to do */
         r->verdict = IMAGE_DAMAGED;
-        whole = false;
         e = OS_OK;
     }
     if (e != OS_OK) {
@@ -164,6 +152,25 @@ void journal_recovery_load(journal_recovery *r)
     case JOURNAL_CODEC_NO_SPACE: r->status = JOURNAL_NOMEM; return;
     }
     if (!whole) r->verdict = IMAGE_DAMAGED; /* also when it stops between two records */
+}
+
+void journal_recovery_load(journal_recovery *r)
+{
+    char parent[OS_PATH_MAX];
+    bool memory = r->to == IMAGE_IN_MEMORY;
+    (void)parent_of(r->path, parent);
+    os_err e = os_dir_open(&r->dir, parent);
+    if (e == OS_OK)
+        e = os_file_open_at(&r->file, &r->dir, leaf_of(r->path),
+                            (memory ? OS_OPEN_READ : OS_OPEN_RDWR) | OS_OPEN_NOFOLLOW | OS_OPEN_NONBLOCK);
+    if (e == OS_E_NOENT && (os_dir_is_open(&r->dir) || memory)) return; /* IMAGE_ABSENT */
+    os_stat st;
+    if (e == OS_OK) e = os_file_stat(&r->file, &st);
+    if (e == OS_OK) r->named = st.id;
+    if (e == OS_OK && st.kind != OS_KIND_FILE) e = OS_E_INVAL;
+    if (e == OS_OK) journal_recovery_read(r, st.size);
+    else if (memory && e != OS_E_NOMEM) r->verdict = IMAGE_DAMAGED; /* nothing of it can be read */
+    else fail(r, e);
 }
 
 /* text at to; returns its end. Admission bounded the path and the leaf, so

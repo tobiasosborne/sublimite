@@ -1134,6 +1134,75 @@ static void t_back_killed(void)
     }
 }
 
+/* ---- beside an ordinary rotation ---- */
+
+/* The disk refuses at some point of a rotation, or after one, and the image
+ * moves. The rotation's request ends, every text goes on, and back on the disk
+ * no file is taken for a foreign one and the next rotation works. */
+static void t_rotation(void)
+{
+    enum { KEY_TORN, NAME_UNSEEN, DIR_UNSYNCED, ROTATED, POINTS };
+    static const struct { journal_err status; journal_publication publication; } ends[POINTS] = {
+        [KEY_TORN] = {JOURNAL_IO, JOURNAL_ABSENT_EFFECT}, [NAME_UNSEEN] = {JOURNAL_IO, JOURNAL_ABSENT_EFFECT},
+        [DIR_UNSYNCED] = {JOURNAL_OK, JOURNAL_DURABLE}, [ROTATED] = {JOURNAL_OK, JOURNAL_DURABLE}};
+    for (int at = 0; at < POINTS; at++) {
+        session s;
+        place p = place_new();
+        session_start(&s, pool, reserve, p.path, 0);
+        journal *j = s.r.j;
+        a_id = rig_owner(&s.r);
+        submit_insert(&s.r, a_id, 0, "abc");
+        journal_request *old = key(&s.r, a_id, 3, 'd'), *turn = NULL, *held_key = NULL;
+        rename_blinds = at == NAME_UNSEEN;
+        dir_fails = at == DIR_UNSYNCED;
+        disk_full = at == KEY_TORN; /* for the worker as well */
+        disk_room = 7;
+        REQUIRE(journal_rotate(j, &turn) == JOURNAL_OK);
+        if (at == KEY_TORN) {
+            held_key = key(&s.r, a_id, 0, 'x');
+            REQUIRE(journal_state(j) == JOURNAL_GAP);
+            /* The worker's answer is in, and no turn has ended the rotation. */
+            for (int i = 0; i < 100; i++) {
+                (void)work_mailbox_drain(pool, session_route, j);
+                os_sleep_ns(200000);
+            }
+            REQUIRE(journal_to_memory(j) == JOURNAL_WAIT);
+        } else {
+            journal_condition stuck = at == NAME_UNSEEN ? JOURNAL_NAME_UNCERTAIN
+                                    : at == DIR_UNSYNCED ? JOURNAL_PARENT_PENDING : JOURNAL_HEALTHY;
+            for (int i = 0; i < 200 && (journal_state(j) != stuck || journal_runnable(j) || i < 100); i++) {
+                session_turn(&s);
+                os_sleep_ns(200000);
+            }
+            REQUIRE(journal_state(j) == stuck);
+        }
+        /* A move that fails leaves everything where it was. */
+        if (at != KEY_TORN) {
+            refuse_memory = true;
+            REQUIRE(move_in(&s) == JOURNAL_NOMEM && !journal_in_memory(j));
+            refuse_memory = false;
+        }
+        REQUIRE(move_in(&s) == JOURNAL_OK && journal_state(j) == JOURNAL_HEALTHY);
+        journal_result got = journal_request_result(turn);
+        REQUIRE(got.status == ends[at].status && got.publication == ends[at].publication);
+        journal_request_release(turn);
+        if (held_key) journal_request_release(held_key);
+        else submit_insert(&s.r, a_id, 0, "x");
+        REQUIRE(journal_rotate(j, &turn) == JOURNAL_SUPERSEDED); /* nothing to gain in memory */
+        disk_full = rename_blinds = rename_unseen = dir_fails = false;
+        judge_memory(&p, look_abcd);
+        REQUIRE(move_out(&s, 0) == JOURNAL_OK && journal_kept_aside(j) == NULL);
+        back_on_disk(&s, &p, look_abcd);
+        REQUIRE(journal_request_result(old).publication == JOURNAL_DURABLE);
+        journal_request_release(old);
+        REQUIRE(journal_rotate(j, &turn) == JOURNAL_OK && session_finish(&s, turn).status == JOURNAL_OK);
+        submit_delete(&s.r, a_id, 0, 1);
+        back_on_disk(&s, &p, look_undone);
+        session_close(&s);
+        place_remove(&p);
+    }
+}
+
 /* ---- two processes: the lock beside the image, and a kill ---- */
 
 typedef enum child_kind { CHILD_SMALL, CHILD_IN_MEMORY, CHILD_BACK } child_kind;
@@ -1225,7 +1294,7 @@ int main(void)
         {"start", t_start}, {"start_damaged", t_start_damaged}, {"start_absent", t_start_absent},
         {"start_copies", t_start_copies}, {"start_refused", t_start_refused},
         {"back_fails", t_back_fails}, {"back_rename", t_back_rename}, {"back_aside", t_back_aside},
-        {"back_killed", t_back_killed},
+        {"back_killed", t_back_killed}, {"rotation", t_rotation},
     };
     const char *only = getenv("ONLY");
     REQUIRE(piece_reserve_create(&reserve) == PIECE_OK);

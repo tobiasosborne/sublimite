@@ -49,3 +49,63 @@ copy would keep the last free bytes (found by savectl's author).
 - ENOSPC and every other failed write leave a held frame. That is a gap, not a LIMIT, and the number does not move.
 - LIMIT cannot occur at the terminal record: from PREPARED on its bytes, request and barrier are reserved (A37). The test
   fills the image to the last byte and ends the save without a raise.
+
+## 3. Ordinary rotation
+
+`journal_rotate` lends the image to a worker, which writes what a start needs of it into `<leaf>.new` (`compact.c`). The old
+image serves on; only the switch itself, from the rename to the directory sync, admits nothing.
+
+- **One opinion on what an image means.** The worker reads the old image with the reader and the rule of choice of a start,
+  writes the result, and reads its own image back through them. The writer takes its tables from that second reading, as a
+  start would. So rotation cannot differ from recovery without both being wrong.
+- **When it is refused or given up.** WAIT while a save, command, checkpoint or barrier is open. SUPERSEDED if anything was
+  admitted while the worker wrote: the end of the image, both high-waters and every open thing are compared before the rename.
+- **What each origin becomes.** A file it was opened from, or a finished save: GENERATION and BASE, then the later commands. A
+  checkpoint: the same text by value, then the later commands. A text that stood by value although it was saved keeps doing
+  so: the proven file is read once more into a checkpoint.
+- **A saved text's mark from a checkpoint is dropped.** To carry it, the image would need a BASE of another text at the same
+  boundary, and the next PREPARED would then be unresolved. Unknown costs a prompt.
+- **What is left behind.** Finished and cancelled saves, buffers the newest TABS leaves out, keys nothing refers to. The
+  header says what SOURCE means afterwards.
+- **Positions.** Whatever a position named before the rotation is in the prefix the rotation wrote, so it maps to the end of
+  that prefix. What was durable stays durable during the switch, since both images hold it.
+- **Quitting.** `journal_close` waits for a rotation under way, but not for one whose name or directory never answers: both
+  images hold every record.
+- **The limit** counts from the end of the new image, as at a start.
+
+The advisor's rulings of 2026-12-25 on this section (they complete A40):
+
+1. `journal_rotation_blocked` lends `path` until the rotation request is released. For a request that did not end with SOURCE it
+   returns false and leaves `*out` untouched.
+2. The declaration in the new image may differ from the old one in mtime and ctime (the exception to section 6 of the header)
+   only if the file is proven: its identity matches strictly, or its whole content was read through one descriptor and matched a
+   recorded whole-content witness, with equal stats before and after. A stat alone never brings new times into the image. A file
+   with neither proof is the SOURCE case.
+3. The 64 MiB of growth count from the size right after the last successful rotation. After SOURCE or SUPERSEDED growth alone
+   triggers nothing. My addition: a start does not know that size and counts from 0. Otherwise a user who types less than
+   64 MiB a day would never rotate. The cost is one rotation per start for an image that is honestly larger.
+4. Not here: a rotation is refused while the image is in memory (v2-a9c).
+
+A limit of this design: a saved file longer than its witness prefix has no CRC of its whole content after a rotation, because
+GENERATION carries only the prefix. If its ctime moves later (chmod, a hard link), the next start cannot prove it. Before the
+rotation the PREPARED could. The wire has no place for that CRC, and this bead does not change the wire.
+
+## 4. The self-contained size
+
+`JOURNAL_SELF_CONTAINED_LIMIT` is v1's split at the pin, `FILE_PREFIX_MAX` = 1 MiB inclusive (G). One such checkpoint is
+1,059,068 B framed (P), and 63 of them fit into the rotation budget, so nothing calls for a smaller number. What the session does
+with it is erratum 9, now in the header; the journal itself does not act on it.
+
+Tracked, not a source of the constant: from the key to the durable COMMIT p50 7.6 ms, max 8.2 ms, 40 runs with a key every
+millisecond (M)[AC, load 11.4], 41 MiB written of a 64 MiB cap (`journal_bench --small 40 --cap-mib 64`).
+
+## 5. Where the inherited open items stand
+
+- **A barrier that ends in an older image** cannot happen: no switch starts while a barrier runs, and none runs during a switch.
+- **A torn record that reconciles as absent** does not happen in this writer: it holds the frame and completes it, in the old
+  image or in the copy.
+- **Recovery with an open save** is a start's business (v2-0fv.29). Rotation waits until the save is closed.
+- **The save order across a rotation**: `rotate_then_save` and the kill trace `rotate` save before and after a rotation.
+- **A chmod before and after a rotation** (v2-5ps): `rotate_chmod` and `rotate_proof`.
+- **The edit kernel on a fresh image** (v2-0fv.31, Open): its suite gets a real one now. A command that the loss ended begins
+  again in it, and a FINAL_PENDING whose record was torn when the writeback was lost is adopted once, by its first request.

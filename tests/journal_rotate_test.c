@@ -2,7 +2,7 @@
  * lost writeback or in a full image, and ordinary rotation. Real files, the
  * real writer; an image is judged by a restart through the signed calls, and
  * the expected text of every case is a literal in the case. */
-#include "journal_recover_fixture.h"
+#include "support/journal_rotate_model.h"
 
 static work_pool *pool;
 static piece_reserve *reserve;
@@ -17,7 +17,10 @@ static int fail_reserve = -1;
 static bool tear_next;              /* the next record write stops half way */
 static _Atomic bool barrier_waits, barrier_fails;
 static uint64_t flip_at = UINT64_MAX; /* a read shows another byte here */
+static const char *touch_during_read; /* its mode changes while the worker reads it */
+static const char *touch_at_write;    /* or when the worker writes the candidate */
 static enum { RENAME_AS_TOLD, RENAME_DONE_BUT_DENIED, RENAME_UNSEEN } rename_mode;
+static bool parent_denied;           /* no directory barrier succeeds */
 
 static bool step_fails(char what)
 {
@@ -39,6 +42,9 @@ os_err __wrap_os_file_pwrite(os_file *f, const void *b, size_t n, uint64_t at, s
 os_err __wrap_os_file_pwrite(os_file *f, const void *b, size_t n, uint64_t at, size_t *did)
 {
     count_bytes(n);
+    const char *touch = __atomic_exchange_n(&touch_at_write, NULL, __ATOMIC_SEQ_CST);
+    struct stat named;
+    if (touch) REQUIRE(stat(touch, &named) == 0 && chmod(touch, (named.st_mode & 0777) ^ 0100) == 0);
     return step_fails('W') ? OS_E_NOSPC : __real_os_file_pwrite(f, b, n, at, did);
 }
 os_err __real_os_file_pwrite_once(os_file *f, const void *b, size_t n, uint64_t at, size_t *did);
@@ -55,6 +61,12 @@ os_err __wrap_os_file_pread(const os_file *f, void *b, size_t n, uint64_t at, si
 os_err __wrap_os_file_pread(const os_file *f, void *b, size_t n, uint64_t at, size_t *did)
 {
     os_err e = __real_os_file_pread(f, b, n, at, did);
+    const char *touch = __atomic_load_n(&touch_during_read, __ATOMIC_SEQ_CST);
+    struct stat held, named;
+    if (touch && stat(touch, &named) == 0 && fstat(f->fd, &held) == 0 && held.st_ino == named.st_ino) {
+        REQUIRE(chmod(touch, (named.st_mode & 0777) ^ 0100) == 0);
+        __atomic_store_n(&touch_during_read, NULL, __ATOMIC_SEQ_CST);
+    }
     if (e == OS_OK && flip_at >= at && flip_at < at + *did) ((uint8_t *)b)[flip_at - at] ^= 1;
     return e;
 }
@@ -70,7 +82,7 @@ os_err __wrap_os_file_sync_data(os_file *f)
 }
 os_err __real_os_dir_sync(os_dir *d);
 os_err __wrap_os_dir_sync(os_dir *d);
-os_err __wrap_os_dir_sync(os_dir *d) { return step_fails('D') ? OS_E_IO : __real_os_dir_sync(d); }
+os_err __wrap_os_dir_sync(os_dir *d) { return step_fails('D') || parent_denied ? OS_E_IO : __real_os_dir_sync(d); }
 os_err __real_os_rename_at(const os_dir *a, const char *from, const os_dir *b, const char *to, os_rename_mode m);
 os_err __wrap_os_rename_at(const os_dir *a, const char *from, const os_dir *b, const char *to, os_rename_mode m);
 os_err __wrap_os_rename_at(const os_dir *a, const char *from, const os_dir *b, const char *to, os_rename_mode m)
@@ -600,6 +612,688 @@ static void t_full_not_raised(void)
     full_end(&l);
 }
 
+/* ---- ordinary rotation ---- */
+
+/* A barrier through everything there is, so that rotation may begin. */
+static void settle(session *s, uint64_t owner)
+{
+    submit_view(&s->r, owner, 1);
+    journal_request *q = NULL, *y = NULL;
+    const uint8_t view[5] = {1, 0, 0, 0, 1};
+    journal_record rec = {.type = JOURNAL_REC_VIEW, .owner = owner, .payload = view, .payload_len = sizeof view};
+    REQUIRE(journal_append(s->r.j, &rec, &q) == JOURNAL_OK);
+    REQUIRE(journal_sync(s->r.j, NULL, journal_request_result(q).position, &y) == JOURNAL_OK);
+    journal_request_release(q);
+    REQUIRE(session_finish(s, y).publication == JOURNAL_DURABLE);
+}
+
+/* A new session on the same journal, as after a crash of the last one. */
+static void reopen(session *s, const place *p)
+{
+    session_close(s);
+    session_start(s, pool, reserve, p->path, 0);
+}
+
+static uint64_t size_at(const char *path)
+{
+    struct stat st;
+    REQUIRE(stat(path, &st) == 0);
+    return (uint64_t)st.st_size;
+}
+
+/* A whole save of text, which must be owner's. */
+static void save_whole(session *s, saving *v, uint64_t owner, uint64_t displaced, const char *path, const char *text,
+                       uint64_t id)
+{
+    journal_request *y = NULL;
+    saving_begin(&s->r, v, owner, displaced, path, text, strlen(text), id);
+    (void)saving_prepared(&s->r, v);
+    REQUIRE(rename(v->temp, v->path) == 0);
+    (void)saving_declared(&s->r, v);
+    journal_result done = saving_finished(&s->r, v);
+    REQUIRE(journal_sync(s->r.j, v->cutoff, done.position, &y) == JOURNAL_OK);
+    REQUIRE(session_finish(s, y).publication == JOURNAL_DURABLE);
+    journal_cutoff_release(v->cutoff);
+}
+
+/* Five buffers, one of each kind of origin: a file and edits, a save and edits,
+ * a checkpoint and edits, commands from nothing, and only a view. */
+typedef struct five { session s; place p; uint64_t file, saved, value, empty, idle; saving v; } five;
+static void five_begin(five *f)
+{
+    f->p = place_new();
+    session_start(&f->s, pool, reserve, f->p.path, 0);
+    rig *r = &f->s.r;
+    const char *a = in_place(&f->p, "a"), *b = in_place(&f->p, "b");
+    put_file(a, "on disk", 7);
+    f->file = rig_owner(r);
+    f->saved = rig_owner(r);
+    f->value = rig_owner(r);
+    f->empty = rig_owner(r);
+    f->idle = rig_owner(r);
+    uint64_t key_a = submit_open(r, f->file, a, 11);
+    submit_delete(r, f->file, 0, 3);
+    submit_restore(r, f->file, 4, key_a, 0, 2);     /* "disk" + "on" */
+    submit_insert(r, f->saved, 0, "saved");
+    save_whole(&f->s, &f->v, f->saved, 0, b, "saved", 21);
+    submit_insert(r, f->saved, 5, "?");
+    submit_insert(r, f->value, 0, "junk");
+    (void)submit_checkpoint(&f->s, f->value, "junk", 4, 31, 0, NULL);
+    submit_insert(r, f->value, 4, "+");
+    submit_insert(r, f->empty, 0, "xyz");
+    submit_delete(r, f->empty, 1, 1);
+    submit_view(r, f->idle, 5);
+    const uint64_t ids[] = {f->idle, f->empty, f->value, f->saved, f->file};
+    submit_tabs(r, ids, 5);
+    for (int i = 0; i < 40; i++) submit_view(r, f->idle, (uint8_t)i); /* something to leave behind */
+    settle(&f->s, f->idle);
+}
+static void five_is(const five *f, session *s, const char *opened)
+{
+    REQUIRE(s->buffers == 5 && s->result.status == JOURNAL_OK);
+    REQUIRE(says(s, f->file, opened) && says(s, f->saved, "saved?") && says(s, f->value, "junk+") &&
+            says(s, f->empty, "xz") && says(s, f->idle, ""));
+    const journal_frame *view = session_control(s, f->idle, JOURNAL_REC_VIEW);
+    REQUIRE(view && view->payload[4] == 1);
+    REQUIRE(session_control(s, 0, JOURNAL_REC_TABS) != NULL);
+}
+static void five_end(five *f)
+{
+    session_close(&f->s);
+    place_remove(&f->p);
+}
+
+static void t_rotate(void)
+{
+    five f;
+    five_begin(&f);
+    journal_request *old = key(&f.s.r, f.file, 0, '-');
+    settle(&f.s, f.idle);
+    journal_position before = journal_request_result(old).position;
+    uint64_t inode = inode_at(f.p.path), size = size_at(f.p.path);
+    REQUIRE(journal_state(f.s.r.j) == JOURNAL_HEALTHY);
+    steps_reset();
+    journal_result got = rotated(&f.s);
+    REQUIRE(got.status == JOURNAL_OK && got.publication == JOURNAL_DURABLE && got.position.image_epoch == 2);
+    REQUIRE(!strcmp(steps, "WWSRD") || !strcmp(steps, "WSRD"));
+    REQUIRE(inode_at(f.p.path) != inode && size_at(f.p.path) < size && size_at(f.p.path) % JOURNAL_PAGE_BYTES == 0);
+    /* What the caller holds from before is covered by the new image. */
+    got = journal_request_result(old);
+    REQUIRE(got.publication == JOURNAL_DURABLE && got.position.image_epoch == 2);
+    journal_request *y = NULL;
+    REQUIRE(journal_sync(f.s.r.j, NULL, before, &y) == JOURNAL_OK);
+    REQUIRE(session_finish(&f.s, y).publication == JOURNAL_DURABLE);
+    journal_request_release(old);
+    submit_delete(&f.s.r, f.file, 0, 1);
+    submit_insert(&f.s.r, f.file, 6, ".");
+    reopen(&f.s, &f.p);
+    five_is(&f, &f.s, "diskon.");
+    /* Again and again: the second start and a rotated rotated image. */
+    settle(&f.s, f.idle);
+    REQUIRE(session_buffer(&f.s, f.idle) != NULL);
+    REQUIRE(rotated(&f.s).status == JOURNAL_OK && rotated(&f.s).status == JOURNAL_OK);
+    reopen(&f.s, &f.p);
+    five_is(&f, &f.s, "diskon.");
+    five_end(&f);
+}
+
+/* Whatever is open defers it, and nothing is claimed. */
+static void t_rotate_deferred(void)
+{
+    five f;
+    five_begin(&f);
+    rig *r = &f.s.r;
+    journal_request *q = NULL, *y = NULL;
+    journal_command *c = NULL;
+    REQUIRE(group_begin(r, f.file, 1, &c) == JOURNAL_OK);
+    REQUIRE(journal_rotate(r->j, &q) == JOURNAL_WAIT);
+    journal_command_abort(c);
+    saving v;
+    saving_begin(r, &v, f.empty, 0, in_place(&f.p, "c"), "xz", 2, 41);
+    REQUIRE(journal_rotate(r->j, &q) == JOURNAL_WAIT);
+    (void)saving_prepared(r, &v);
+    (void)submit_cancelled(r, f.empty, v.info.token, 0, 0);
+    REQUIRE(journal_rotate(r->j, &q) == JOURNAL_WAIT);
+    journal_cutoff_release(v.cutoff);
+    piece_tree *t = NULL;
+    piece_snapshot *snap = NULL;
+    REQUIRE(piece_open_copy(reserve, (const uint8_t *)"xz", 2, &t) == PIECE_OK && piece_snapshot_take(t, &snap) == PIECE_OK);
+    REQUIRE(journal_checkpoint_request(r->j, f.empty, snap, (journal_checkpoint_goal){.current_id = 41}, NULL, NULL,
+                                       NULL, &q) == JOURNAL_OK);
+    REQUIRE(journal_rotate(r->j, &y) == JOURNAL_WAIT);
+    journal_result got = session_finish(&f.s, q);
+    piece_snapshot_release(snap);
+    piece_close(t);
+    REQUIRE(journal_sync(r->j, NULL, got.position, &y) == JOURNAL_OK);
+    REQUIRE(journal_rotate(r->j, &q) == JOURNAL_WAIT);
+    session_turn(&f.s);
+    REQUIRE(journal_rotate(r->j, &q) == JOURNAL_WAIT);
+    REQUIRE(session_finish(&f.s, y).publication == JOURNAL_DURABLE);
+    refuse_jobs = 1;
+    REQUIRE(journal_rotate(r->j, &q) == JOURNAL_WAIT);
+    fail_reserve = 0;
+    REQUIRE(journal_rotate(r->j, &q) == JOURNAL_NOMEM);
+    REQUIRE(rotated(&f.s).status == JOURNAL_OK);
+    reopen(&f.s, &f.p);
+    five_is(&f, &f.s, "diskon");
+    five_end(&f);
+}
+
+/* Typing is never held up by the build, and what it wrote stays. */
+static void t_rotate_miss(void)
+{
+    five f;
+    five_begin(&f);
+    uint64_t inode = inode_at(f.p.path);
+    for (int how = 0; how < 4; how++) {
+        journal_request *q = NULL;
+        journal_command *open = NULL; /* and no record of it yet */
+        uint64_t fresh = 0;
+        REQUIRE(journal_rotate(f.s.r.j, &q) == JOURNAL_OK);
+        REQUIRE(journal_state(f.s.r.j) == JOURNAL_HEALTHY && journal_reconcile(f.s.r.j) == JOURNAL_OK);
+        if (how == 0) submit_insert(&f.s.r, f.file, 6, ".");
+        if (how == 1) REQUIRE(journal_new_owner(f.s.r.j, &fresh) == JOURNAL_OK);
+        if (how == 2) {
+            tear_next = true;
+            journal_request *held = key(&f.s.r, f.empty, 2, '!');
+            REQUIRE(journal_state(f.s.r.j) == JOURNAL_GAP);
+            REQUIRE(journal_reconcile(f.s.r.j) == JOURNAL_OK);
+            REQUIRE(journal_request_result(held).status == JOURNAL_OK);
+            journal_request_release(held);
+            submit_delete(&f.s.r, f.empty, 2, 1);
+        }
+        if (how == 3) open = key_begin(&f.s.r, f.empty, 1);
+        journal_result got = session_finish(&f.s, q);
+        REQUIRE(got.status == JOURNAL_SUPERSEDED && got.publication == JOURNAL_ABSENT_EFFECT);
+        REQUIRE(inode_at(f.p.path) == inode);
+        if (how == 3) {
+            fill_insert(open, 2, "!", 1);
+            journal_request_release(journal_command_final(open));
+            submit_delete(&f.s.r, f.empty, 2, 1);
+        }
+    }
+    settle(&f.s, f.idle);
+    REQUIRE(rotated(&f.s).status == JOURNAL_OK);
+    reopen(&f.s, &f.p);
+    five_is(&f, &f.s, "diskon.");
+    five_end(&f);
+}
+
+/* Any step may fail: before the rename the old image never stopped, after it
+ * only the directory is owed. */
+static void t_rotate_steps(void)
+{
+    unsigned failed = 0;
+    for (int n = 0;; n++) {
+        five f;
+        five_begin(&f);
+        uint64_t inode = inode_at(f.p.path);
+        journal_request *q = NULL;
+        steps_reset();
+        fail_step = n;
+        REQUIRE(journal_rotate(f.s.r.j, &q) == JOURNAL_OK);
+        bool parent = false;
+        while (journal_request_result(q).status == JOURNAL_WAIT) {
+            REQUIRE(journal_request_result(q).publication != JOURNAL_DURABLE);
+            session_turn(&f.s);
+            os_sleep_ns(20000);
+            if (journal_state(f.s.r.j) == JOURNAL_PARENT_PENDING) /* WAIT while the worker syncs it */
+                parent = journal_reconcile(f.s.r.j) == JOURNAL_IO || parent;
+        }
+        bool reached = fail_step < 0;
+        fail_step = -1;
+        journal_result got = journal_request_result(q);
+        journal_request_release(q);
+        if (reached && !parent) {
+            REQUIRE(got.status == JOURNAL_IO && got.native_error != 0 && inode_at(f.p.path) == inode);
+            submit_view(&f.s.r, f.idle, 1); /* it goes on at once */
+            settle(&f.s, f.idle);
+            REQUIRE(rotated(&f.s).status == JOURNAL_OK);
+        } else {
+            REQUIRE(got.status == JOURNAL_OK && got.publication == JOURNAL_DURABLE);
+        }
+        failed += reached;
+        reopen(&f.s, &f.p);
+        five_is(&f, &f.s, "diskon");
+        five_end(&f);
+        if (!reached) break;
+    }
+    REQUIRE(failed >= 4);
+
+    five f;
+    five_begin(&f);
+    rename_mode = RENAME_DONE_BUT_DENIED;
+    REQUIRE(rotated(&f.s).status == JOURNAL_OK);
+    rename_mode = RENAME_AS_TOLD;
+    settle(&f.s, f.idle);
+    rename_mode = RENAME_UNSEEN;
+    journal_request *q = NULL;
+    REQUIRE(journal_rotate(f.s.r.j, &q) == JOURNAL_OK);
+    while (journal_state(f.s.r.j) != JOURNAL_NAME_UNCERTAIN) session_turn(&f.s);
+    REQUIRE(try_key(&f.s, f.file) == JOURNAL_WAIT && journal_reconcile(f.s.r.j) == JOURNAL_IO);
+    rename_mode = RENAME_AS_TOLD;
+    REQUIRE(journal_reconcile(f.s.r.j) == JOURNAL_WAIT);
+    REQUIRE(session_finish(&f.s, q).status == JOURNAL_OK);
+    reopen(&f.s, &f.p);
+    five_is(&f, &f.s, "diskon");
+    five_end(&f);
+}
+
+/* A writeback that is lost while a rotation is built ends the rotation; the
+ * copy of it all comes first. */
+static void t_rotate_lost(void)
+{
+    five f;
+    five_begin(&f);
+    journal_request *q = NULL, *k = NULL;
+    REQUIRE(journal_rotate(f.s.r.j, &q) == JOURNAL_OK);
+    k = key(&f.s.r, f.file, 6, '.');
+    lose_writeback(&f.s, journal_request_result(k).position, NULL, NULL);
+    REQUIRE(mend(&f.s) == 0);
+    REQUIRE(session_finish(&f.s, q).status == JOURNAL_SUPERSEDED);
+    REQUIRE(journal_request_result(k).publication == JOURNAL_DURABLE);
+    journal_request_release(k);
+    REQUIRE(rotated(&f.s).status == JOURNAL_OK);
+    reopen(&f.s, &f.p);
+    five_is(&f, &f.s, "diskon.");
+    five_end(&f);
+}
+
+/* A text whose only origin is a save of a file that is gone cannot be carried.
+ * The answer names both; the image stays and grows past its limit. */
+static void t_rotate_blocked(void)
+{
+    five f;
+    five_begin(&f);
+    session_close(&f.s);
+    session_start(&f.s, pool, reserve, f.p.path, 65536);
+    const char *b = in_place(&f.p, "b");
+    static char large[6000];
+    memset(large, 'l', sizeof large - 1);
+    uint64_t owner = rig_owner(&f.s.r);
+    put_file(b, "x", 1);
+    (void)submit_open(&f.s.r, owner, b, 51);
+    submit_delete(&f.s.r, owner, 0, 1);
+    REQUIRE(sizeof large - 1 > JOURNAL_PREFIX_BYTES);
+    /* the text on disk only: an open, a save of it, then a stranger */
+    char *path = strdup(in_place(&f.p, "large"));
+    REQUIRE(path != NULL);
+    put_file(path, large, sizeof large - 1);
+    (void)submit_open(&f.s.r, owner, path, 52);
+    save_whole(&f.s, &f.v, owner, 0, path, large, 52);
+    put_foreign(path, "stranger", 8);
+    settle(&f.s, f.idle);
+    uint64_t inode = inode_at(f.p.path);
+    while (try_key(&f.s, f.value) == JOURNAL_OK) continue;
+    REQUIRE(journal_reconcile(f.s.r.j) == JOURNAL_OK && try_key(&f.s, f.value) == JOURNAL_LIMIT);
+    journal_request *q = NULL;
+    REQUIRE(journal_rotate(f.s.r.j, &q) == JOURNAL_OK);
+    journal_result got = session_wait(&f.s, q);
+    journal_blocked why = {0};
+    REQUIRE(got.status == JOURNAL_SOURCE && got.publication == JOURNAL_ABSENT_EFFECT);
+    REQUIRE(journal_rotation_blocked(q, &why) && why.owner == owner);
+    REQUIRE(why.path_len == strlen(path) && !memcmp(why.path, path, why.path_len));
+    journal_request_release(q);
+    REQUIRE(inode_at(f.p.path) == inode && size_at(f.p.path) <= 65536);
+    /* Typing goes on, a claim at a time. */
+    for (int i = 0; i < 100; i++) {
+        REQUIRE(try_key(&f.s, f.value) == JOURNAL_LIMIT && journal_reconcile(f.s.r.j) == JOURNAL_OK);
+        REQUIRE(try_key(&f.s, f.value) == JOURNAL_OK);
+    }
+    /* A checkpoint of the live text by value, then the rotation succeeds. */
+    piece_tree *t = NULL;
+    piece_snapshot *snap = NULL;
+    REQUIRE(piece_open_copy(reserve, (const uint8_t *)large, sizeof large - 1, &t) == PIECE_OK && piece_snapshot_take(t, &snap) == PIECE_OK);
+    journal_checkpoint_goal goal = {.current_id = 52};
+    journal_err e = journal_checkpoint_request(f.s.r.j, owner, snap, goal, NULL, NULL, NULL, &q);
+    if (e == JOURNAL_LIMIT) {
+        REQUIRE(journal_reconcile(f.s.r.j) == JOURNAL_OK);
+        e = journal_checkpoint_request(f.s.r.j, owner, snap, goal, NULL, NULL, NULL, &q);
+    }
+    REQUIRE(e == JOURNAL_OK && session_finish(&f.s, q).status == JOURNAL_OK);
+    piece_snapshot_release(snap);
+    piece_close(t);
+    uint64_t before = size_at(f.p.path);
+    REQUIRE(rotated(&f.s).status == JOURNAL_OK);
+    REQUIRE(size_at(f.p.path) < before && try_key(&f.s, f.value) == JOURNAL_OK);
+    reopen(&f.s, &f.p);
+    REQUIRE(f.s.result.status == JOURNAL_OK && says(&f.s, owner, large));
+    const journal_frame *target = session_control(&f.s, owner, JOURNAL_REC_TARGET);
+    journal_target at;
+    REQUIRE(target && journal_target_decode(target, &at) == JOURNAL_CODEC_OK && at.binding == JOURNAL_TARGET_BOUND);
+    REQUIRE(at.path_len == strlen(path) && !memcmp(at.path, path, at.path_len));
+    free(path);
+    five_end(&f);
+}
+
+/* A rotation that must end with SOURCE and name owner and path. */
+static void refused_for(session *s, const place *p, uint64_t owner, const char *path)
+{
+    journal_request *q = NULL;
+    journal_blocked why = {.owner = 99};
+    size_t before, after;
+    uint8_t *old = get_file(p->path, &before);
+    REQUIRE(journal_rotate(s->r.j, &q) == JOURNAL_OK);
+    REQUIRE(!journal_rotation_blocked(q, &why) && why.owner == 99 && !why.path);
+    REQUIRE(session_wait(s, q).status == JOURNAL_SOURCE);
+    REQUIRE(journal_rotation_blocked(q, &why) && why.owner == owner);
+    REQUIRE(why.path_len == strlen(path) && !memcmp(why.path, path, why.path_len));
+    journal_request_release(q);
+    uint8_t *now = get_file(p->path, &after);
+    REQUIRE(before == after && !memcmp(old, now, after));
+    free(old);
+    free(now);
+}
+
+/* A draft whose file is away blocks, whether or not the file was saved to, and
+ * no longer once the file is back. */
+static void t_rotate_unresolved(void)
+{
+    five f;
+    five_begin(&f);
+    const char *a = in_place(&f.p, "a"), *away = in_place(&f.p, "away");
+    REQUIRE(rename(a, away) == 0);
+    refused_for(&f.s, &f.p, f.file, a);
+    reopen(&f.s, &f.p);
+    REQUIRE(f.s.result.status == JOURNAL_SOURCE);
+    settle(&f.s, f.idle);
+    refused_for(&f.s, &f.p, f.file, a);
+    REQUIRE(rename(away, a) == 0); /* the ctime moves; the prefix is the whole file */
+    journal_request *q = NULL;
+    REQUIRE(journal_rotate(f.s.r.j, &q) == JOURNAL_OK);
+    journal_blocked why;
+    REQUIRE(session_wait(&f.s, q).status == JOURNAL_OK && !journal_rotation_blocked(q, &why));
+    journal_request_release(q);
+    reopen(&f.s, &f.p);
+    five_is(&f, &f.s, "diskon");
+    five_end(&f);
+}
+
+/* New times enter an image only with a proof (A40 and the ruling on it): the
+ * strict identity, or the whole content against a witness, read while nothing
+ * moved. A large file with an edit, after a mode change: */
+typedef enum chmod_case { WITNESSED, NO_WITNESS, READ_WHILE_IT_CHANGES, CHANGED_AFTER_THE_READ } chmod_case;
+static void t_rotate_proof(void)
+{
+    static char large[6000];
+    memset(large, 'l', sizeof large - 1);
+    for (int c = WITNESSED; c <= CHANGED_AFTER_THE_READ; c++) {
+        place p = place_new();
+        session s;
+        saving v;
+        session_start(&s, pool, reserve, p.path, 0);
+        uint64_t owner = rig_owner(&s.r), idle = rig_owner(&s.r);
+        const char *path = in_place(&p, "text");
+        put_file(path, large, sizeof large - 1);
+        (void)submit_open(&s.r, owner, path, 7);
+        if (c != NO_WITNESS) save_whole(&s, &v, owner, 0, path, large, 7);
+        submit_insert(&s.r, owner, 0, "x");
+        settle(&s, idle);
+        if (c == CHANGED_AFTER_THE_READ) touch_at_write = path;
+        else change_mode(path);
+        if (c == READ_WHILE_IT_CHANGES) touch_during_read = path;
+        if (c == WITNESSED) {
+            REQUIRE(rotated(&s).status == JOURNAL_OK);
+        } else if (c == CHANGED_AFTER_THE_READ) {
+            REQUIRE(rotated(&s).status == JOURNAL_SUPERSEDED && touch_at_write == NULL);
+        } else {
+            refused_for(&s, &p, owner, path);
+            REQUIRE(touch_during_read == NULL);
+        }
+        reopen(&s, &p);
+        found_buffer *b = session_buffer(&s, owner);
+        REQUIRE(b && (b->tree != NULL) == (c != NO_WITNESS));
+        session_close(&s);
+        place_remove(&p);
+    }
+}
+
+/* The save order goes on in a rotated image: a save right after the rotation,
+ * with nothing typed, of a buffer that is a file and of one that is a text. A
+ * start between PREPARED and FINISHED finds the text in either. */
+static void t_rotate_then_save(void)
+{
+    for (int which = 0; which < 3; which++) {
+        five f;
+        five_begin(&f);
+        uint64_t owner = which == 0 ? f.saved : which == 1 ? f.value : f.empty;
+        const char *text = which == 0 ? "saved" : which == 1 ? "junk" : "xz";
+        if (which == 0) submit_delete(&f.s.r, owner, 5, 1);
+        if (which == 0) save_whole(&f.s, &f.v, owner, f.v.info.new_key, in_place(&f.p, "b"), "saved", 21);
+        if (which == 1) submit_delete(&f.s.r, owner, 4, 1);
+        if (which == 1) (void)submit_checkpoint(&f.s, owner, "junk", 4, 32, 0, NULL);
+        settle(&f.s, f.idle);
+        REQUIRE(rotated(&f.s).status == JOURNAL_OK);
+        saving v;
+        saving_begin(&f.s.r, &v, owner, which == 0 ? f.v.info.new_key : 0, in_place(&f.p, "b"), text, strlen(text),
+                     which == 0 ? 21 : which == 1 ? 32 : 77);
+        (void)saving_prepared(&f.s.r, &v);
+        REQUIRE(rename(v.temp, v.path) == 0);
+        journal_cutoff_release(v.cutoff);
+        reopen(&f.s, &f.p); /* the text is proven by the witness alone if the buffer was a file */
+        found_buffer *b = session_buffer(&f.s, owner);
+        REQUIRE(f.s.result.status == (which == 0 ? JOURNAL_OK : f.s.result.status));
+        REQUIRE(b && b->pending && says(&f.s, owner, text));
+        v.cutoff = b->pending;
+        b->pending = NULL;
+        (void)saving_declared(&f.s.r, &v);
+        journal_request *y = NULL;
+        REQUIRE(journal_sync(f.s.r.j, v.cutoff, saving_finished(&f.s.r, &v).position, &y) == JOURNAL_OK);
+        REQUIRE(session_finish(&f.s, y).publication == JOURNAL_DURABLE);
+        journal_cutoff_release(v.cutoff);
+        settle(&f.s, f.idle);
+        if (which != 0) { /* the other buffer's file was replaced: its save is all that held the text */
+            journal_request *q = NULL;
+            REQUIRE(journal_rotate(f.s.r.j, &q) == JOURNAL_OK);
+            journal_result got = session_finish(&f.s, q);
+            REQUIRE(got.status == JOURNAL_OK || got.status == JOURNAL_SOURCE);
+        } else {
+            REQUIRE(rotated(&f.s).status == JOURNAL_OK);
+        }
+        reopen(&f.s, &f.p);
+        b = session_buffer(&f.s, owner);
+        REQUIRE(b && says(&f.s, owner, text) && b->current_id == b->saved_id);
+        five_end(&f);
+    }
+}
+
+/* A mode that changes before a rotation is taken over; one that changes after
+ * it is told from a rewrite only where the image still has the whole CRC. */
+static void t_rotate_chmod(void)
+{
+    static char large[6000];
+    memset(large, 'l', sizeof large - 1);
+    for (int small = 0; small < 2; small++) {
+        place p = place_new();
+        session s;
+        saving v;
+        session_start(&s, pool, reserve, p.path, 0);
+        uint64_t owner = rig_owner(&s.r), idle = rig_owner(&s.r);
+        const char *text = small ? "small" : large, *path = in_place(&p, "text");
+        put_file(path, text, strlen(text));
+        (void)submit_open(&s.r, owner, path, 7); /* so its text is nowhere by value */
+        save_whole(&s, &v, owner, 0, path, text, 7);
+        submit_insert(&s.r, owner, 0, "x");
+        change_mode(v.path);
+        settle(&s, idle);
+        REQUIRE(rotated(&s).status == JOURNAL_OK);
+        reopen(&s, &p);
+        found_buffer *b = session_buffer(&s, owner);
+        REQUIRE(b && b->tree && piece_length(piece_tree_view(b->tree)) == strlen(text) + 1 && b->saved_id == 7);
+        session_close(&s);
+        change_mode(v.path);
+        session_start(&s, pool, reserve, p.path, 0);
+        b = session_buffer(&s, owner);
+        REQUIRE(b && (b->tree != NULL) == (small != 0));
+        session_close(&s);
+        place_remove(&p);
+    }
+}
+
+/* The session relies on a text that the image holds by value. A save makes a
+ * file its origin, and rotation must not make it depend on that file alone. */
+static void t_rotate_stays_by_value(void)
+{
+    place p = place_new();
+    session s;
+    saving v;
+    session_start(&s, pool, reserve, p.path, 0);
+    uint64_t owner = rig_owner(&s.r);
+    submit_insert(&s.r, owner, 0, "mine");
+    save_whole(&s, &v, owner, 0, in_place(&p, "text"), "mine", 7);
+    settle(&s, owner);
+    REQUIRE(rotated(&s).status == JOURNAL_OK);
+    reopen(&s, &p);
+    REQUIRE(says(&s, owner, "mine") && session_buffer(&s, owner)->current_id == 7 && session_buffer(&s, owner)->saved_id == 7);
+    session_close(&s);
+    put_foreign(v.path, "theirs", 6);
+    session_start(&s, pool, reserve, p.path, 0);
+    REQUIRE(says(&s, owner, "mine") && session_buffer(&s, owner)->saved_id == 0);
+    session_close(&s);
+    place_remove(&p);
+}
+
+/* A text of the largest small size, as the session is told to treat it: after
+ * its first key it stands by value, no key waits for that, and from then on
+ * neither a restart nor a rotation needs the file. */
+static void t_self_contained(void)
+{
+    enum { WHOLE = JOURNAL_SELF_CONTAINED_LIMIT };
+    char *text = malloc(WHOLE + 3);
+    REQUIRE(text != NULL);
+    for (size_t i = 0; i < WHOLE + 3; i++) text[i] = (char)('a' + i % 23);
+    place p = place_new();
+    session s;
+    session_start(&s, pool, reserve, p.path, 0);
+    uint64_t owner = rig_owner(&s.r), idle = rig_owner(&s.r);
+    const char *path = in_place(&p, "small");
+    put_file(path, text + 1, WHOLE - 1);
+    submit_view(&s.r, idle, 1);
+    uint64_t key = submit_open(&s.r, owner, path, 7);
+    submit_insert(&s.r, owner, 0, "a"); /* text[0]: now at the limit, inclusive */
+    journal_generation value = generation_of(path, key);
+    value.flags = JOURNAL_GENERATION_VALUE_ONLY;
+    (void)submit_generation(&s.r, &value);
+    piece_tree *t = NULL;
+    piece_snapshot *snap = NULL;
+    journal_request *q = NULL, *y = NULL;
+    REQUIRE(piece_open_copy(s.reserve, (const uint8_t *)text, WHOLE, &t) == PIECE_OK && piece_snapshot_take(t, &snap) == PIECE_OK);
+    REQUIRE(journal_checkpoint_request(s.r.j, owner, snap, (journal_checkpoint_goal){.current_id = 8}, NULL, NULL,
+                                       NULL, &q) == JOURNAL_OK);
+    size_t typed = 0; /* between the literals, and each is acknowledged at once */
+    while (journal_request_result(q).status == JOURNAL_WAIT) {
+        session_turn(&s);
+        if (typed < 2) submit_insert(&s.r, owner, WHOLE + typed, (char[]){text[WHOLE + typed], 0}), typed++;
+        if (!journal_runnable(s.r.j)) os_sleep_ns(20000);
+    }
+    REQUIRE(typed == 2 && journal_request_result(q).status == JOURNAL_OK);
+    REQUIRE(journal_sync(s.r.j, NULL, journal_request_result(q).position, &y) == JOURNAL_OK);
+    journal_request_release(q);
+    REQUIRE(session_finish(&s, y).publication == JOURNAL_DURABLE);
+    piece_snapshot_release(snap);
+    piece_close(t);
+    REQUIRE(unlink(path) == 0);
+    for (int again = 0; again < 2; again++) {
+        reopen(&s, &p);
+        found_buffer *b = session_buffer(&s, owner);
+        REQUIRE(s.result.status == JOURNAL_OK && b && tree_is(b->tree, text, WHOLE + 2));
+        settle(&s, idle);
+        if (!again) REQUIRE(rotated(&s).status == JOURNAL_OK);
+    }
+    session_close(&s);
+    /* (P) The framed size beside the constant, and that the budget holds 63. */
+    uint64_t literals = (WHOLE + JOURNAL_LITERAL_LIMIT - 1) / JOURNAL_LITERAL_LIMIT;
+    uint64_t framed = WHOLE + literals * (JOURNAL_HEADER_BYTES + 8) + 3 * JOURNAL_HEADER_BYTES + 36;
+    REQUIRE(framed == 1059068 && JOURNAL_ROTATION_BUDGET / framed == 63);
+    place_remove(&p);
+    free(text);
+}
+
+/* Quitting while a rotation is under way: it ends first. If the name or the
+ * directory never answers, nothing is owed that waiting could still get: both
+ * images hold every record. */
+static void t_rotate_quit(void)
+{
+    for (int how = 0; how < 3; how++) {
+        five f;
+        five_begin(&f);
+        journal_request *q = NULL;
+        if (how == 1) rename_mode = RENAME_UNSEEN;
+        if (how == 2) parent_denied = true;
+        REQUIRE(journal_rotate(f.s.r.j, &q) == JOURNAL_OK);
+        if (how) while (journal_state(f.s.r.j) != (how == 1 ? JOURNAL_NAME_UNCERTAIN : JOURNAL_PARENT_PENDING) ||
+                        journal_runnable(f.s.r.j)) session_turn(&f.s);
+        REQUIRE(journal_close(f.s.r.j) == JOURNAL_WAIT); /* the caller still holds the request */
+        journal_request_release(q);
+        session_drop(&f.s);
+        unsigned turns = 0;
+        while (journal_close(f.s.r.j) != JOURNAL_OK) {
+            REQUIRE(turns++ < 2000); /* (E) 40 ms and more, for a worker's one small file */
+            session_turn(&f.s);
+            os_sleep_ns(20000);
+        }
+        close(f.s.r.fd);
+        rename_mode = RENAME_AS_TOLD;
+        parent_denied = false;
+        session_start(&f.s, pool, reserve, f.p.path, 0);
+        five_is(&f, &f.s, "diskon");
+        five_end(&f);
+    }
+}
+
+/* What TABS left out is gone, and nobody can type into the hole. */
+static void t_rotate_closed(void)
+{
+    five f;
+    five_begin(&f);
+    const uint64_t ids[] = {f.idle, f.empty, f.value, f.saved};
+    submit_tabs(&f.s.r, ids, 4);
+    settle(&f.s, f.idle);
+    REQUIRE(rotated(&f.s).status == JOURNAL_OK);
+    REQUIRE(try_key(&f.s, f.file) == JOURNAL_SOURCE);
+    journal_capture_info info;
+    journal_cutoff *cut = NULL;
+    REQUIRE(journal_capture(f.s.r.j, f.file, 0, 5, &info, &cut) == JOURNAL_SOURCE);
+    /* Its key is forgotten with it. A new open asks again. */
+    uint8_t payload[16];
+    size_t n = 0;
+    REQUIRE(journal_base_encode(payload, sizeof payload, &n, &(journal_base){1, 11}) == JOURNAL_CODEC_OK);
+    journal_record rec = {.type = JOURNAL_REC_BASE, .owner = f.file, .payload = payload, .payload_len = n};
+    journal_request *q = NULL;
+    REQUIRE(journal_append(f.s.r.j, &rec, &q) == JOURNAL_SOURCE);
+    REQUIRE(!journal_range_allowed(f.s.r.j, 1));
+    REQUIRE(submit_open(&f.s.r, f.file, in_place(&f.p, "a"), 12) > 2);
+    submit_insert(&f.s.r, f.file, 7, "!");
+    reopen(&f.s, &f.p);
+    REQUIRE(f.s.buffers == 5 && says(&f.s, f.file, "on disk!"));
+    five_end(&f);
+}
+
+/* ---- rotation against the flat model ---- */
+
+static void t_rotate_model(void)
+{
+    enum { CASES = 400 };
+    unsigned first = 0, last = CASES, carried = 0, blocked = 0;
+    const char *part = getenv("SEEDS");
+    if (part) REQUIRE(sscanf(part, "%u-%u", &first, &last) == 2);
+    model *m = malloc(sizeof *m);
+    REQUIRE(m != NULL);
+    for (unsigned i = first; i < last; i++) {
+        memset(m, 0, sizeof *m);
+        m->seed = i * UINT64_C(0x9e3779b97f4a7c15) + 1;
+        if (part) fprintf(stderr, "seed %u\n", i);
+        model_begin(m);
+        for (uint32_t more = 5 + pick(m, 120); more; more--) model_step(m);
+        if (model_rotate(m, pool, reserve)) carried++;
+        else blocked++;
+        model_end(m);
+    }
+    free(m);
+    printf("rotate_model: %u images rotated, %u blocked by an unresolved text\n", carried, blocked);
+    if (!part) REQUIRE(carried > CASES / 4 && blocked > 0);
+}
+
 int main(void)
 {
     static const struct { const char *name; void (*run)(void); } all[] = {
@@ -607,18 +1301,26 @@ int main(void)
         {"lost_refused", t_lost_refused}, {"lost_name", t_lost_name}, {"lost_given_up", t_lost_given_up},
         {"lost_again", t_lost_again}, {"full_prepared", t_full_prepared}, {"full_conflict", t_full_conflict},
         {"full_terminal", t_full_terminal}, {"full_not_raised", t_full_not_raised},
+        {"rotate", t_rotate}, {"rotate_deferred", t_rotate_deferred}, {"rotate_miss", t_rotate_miss},
+        {"rotate_steps", t_rotate_steps}, {"rotate_lost", t_rotate_lost}, {"rotate_blocked", t_rotate_blocked},
+        {"rotate_unresolved", t_rotate_unresolved}, {"rotate_then_save", t_rotate_then_save},
+        {"rotate_chmod", t_rotate_chmod}, {"rotate_proof", t_rotate_proof}, {"rotate_stays_by_value", t_rotate_stays_by_value},
+        {"rotate_closed", t_rotate_closed}, {"rotate_quit", t_rotate_quit}, {"self_contained", t_self_contained}, {"rotate_model", t_rotate_model},
     };
     const char *only = getenv("ONLY");
     pool = fixture_pool();
     REQUIRE(piece_reserve_create(&reserve) == PIECE_OK);
+    unsigned ran = 0;
     for (size_t i = 0; i < sizeof all / sizeof *all; i++) {
         if (only && strcmp(only, all[i].name)) continue;
+        ran++;
         all[i].run();
         REQUIRE(fail_step < 0 && refuse_jobs == 0 && fail_reserve < 0);
     }
     work_pool_shutdown(pool);
     free(pool);
     piece_reserve_destroy(reserve);
+    REQUIRE(ran > 0); /* ONLY names a case */
     printf("journal_rotate_test: ok, %llu bytes written\n", (unsigned long long)written);
     return 0;
 }
