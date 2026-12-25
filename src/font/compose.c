@@ -102,6 +102,8 @@ font_rc font_plan_key(const font_family *family, font_key key, size_t *visits, f
 
     /* Emoji shaping uses the original key, then projects only if no
      * supported substitution settles the key for that eligible face. */
+    size_t best_prefix = 0;
+    plan->query = cp[0];
     for (size_t i = 0; i < family->count; ++i) {
         const font_face *face = family->faces + i;
         size_t n = shape(face, key, visits, plan->glyphs);
@@ -120,8 +122,11 @@ font_rc font_plan_key(const font_family *family, font_key key, size_t *visits, f
             plan->count = count;
             return FONT_OK;
         }
+        if (j > best_prefix) {
+            best_prefix = j;
+            plan->query = cp[j];
+        }
     }
-    plan->query = cp[0];
     return FONT_NEED_FACE;
 }
 

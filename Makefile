@@ -450,3 +450,6 @@ $(B)/atlasbake: tools/atlasbake.c $(B)/rel/src/font/embedded.o
 check-font-bakes: $(B)/atlasbake
 	$(B)/atlasbake
 check-lints: check-font-bakes
+
+# Font discovery tests disable the helper at the process boundary.
+LDFLAGS_font_system_test := -Wl,--wrap=posix_spawn

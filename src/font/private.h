@@ -21,7 +21,13 @@ typedef struct font_draw_budget {
     size_t outlines, edges, visits;
 } font_draw_budget;
 
+typedef struct font_bank {
+    base_arena *arena;
+    const font_family *latest; /* only the serialized BULK writer reads this */
+} font_bank;
+
 struct font_family {
+    font_bank *bank;
     font_sheet sheet;
     font_limits limits;
     font_face *faces;
@@ -37,8 +43,6 @@ font_rc font_face_cell(const font_face *, font_cell *);
 font_rc font_face_draw(const font_face *, uint32_t gid, const font_cell *,
                        uint8_t *tile, size_t width, size_t stride, base_arena *,
                        font_draw_budget *, font_metric *);
-font_rc font_load_file(base_arena *, font_bytes path, size_t byte_limit,
-                       work_ctx *, font_bytes *);
 
 typedef struct font_match {
     char path[OS_PATH_MAX];

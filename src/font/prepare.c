@@ -33,14 +33,32 @@ static font_rc explicit_file(font_bytes file, font_match *out)
     return FONT_OK;
 }
 
-font_rc font_load_file(base_arena *bank, font_bytes path, size_t byte_limit,
-                       work_ctx *worker, font_bytes *out)
+static bool same_contents(os_file *fd, font_bytes resident, work_ctx *worker)
+{
+    /* The donor helper streams bounded 512-byte I/O chunks. Check duplicate
+     * file contents without charging them against the persistent face grant. */
+    uint8_t copy[512];
+    for (size_t at = 0; at < resident.len;) {
+        if (worker && work_should_stop(worker)) return false;
+        size_t remain = resident.len - at, got;
+        size_t count = remain < sizeof copy ? remain : sizeof copy;
+        if (os_file_pread(fd, copy, count, at, &got) != OS_OK ||
+            !got || memcmp(copy, resident.data + at, got))
+            return false;
+        at += got;
+    }
+    return true;
+}
+
+static font_rc font_load_file(base_arena *bank, const font_family *family,
+                              const font_match *match, work_ctx *worker,
+                              font_bytes *out, bool *duplicate)
 {
     if (worker && work_should_stop(worker)) return FONT_CANCELLED;
     char copy[OS_PATH_MAX];
-    if (!path.len || path.len >= sizeof copy) return FONT_INVALID;
-    memcpy(copy, path.data, path.len);
-    copy[path.len] = 0;
+    size_t path_len = strlen(match->path);
+    if (!path_len || path_len >= sizeof copy) return FONT_INVALID;
+    memcpy(copy, match->path, path_len + 1);
     char *sep = strrchr(copy, '/');
     const char *leaf = sep ? sep + 1 : copy;
     if (sep) *sep = 0;
@@ -55,12 +73,26 @@ font_rc font_load_file(base_arena *bank, font_bytes path, size_t byte_limit,
     font_rc rc = FONT_INVALID;
     os_stat st;
     if (os_file_stat(&fd, &st) != OS_OK || st.kind != OS_KIND_FILE || !st.size) goto done;
+    for (size_t i = 0; i < family->count; ++i) {
+        const font_face *face = family->faces + i;
+        if (face->index == match->index && face->bytes.len == st.size &&
+            same_contents(&fd, face->bytes, worker)) {
+            *duplicate = true;
+            rc = FONT_OK;
+            goto done;
+        }
+    }
+    if (worker && work_should_stop(worker)) {
+        rc = FONT_CANCELLED;
+        goto done;
+    }
     if (st.size > INT_MAX) {
         rc = FONT_LIMIT;
         goto done;
     }
     rc = FONT_CAPACITY;
-    if (st.size > byte_limit) goto done;
+    if (family->count == family->limits.faces ||
+        st.size > family->limits.face_bytes - family->bytes) goto done;
     size_t size = (size_t)st.size;
     uint8_t *data = base_arena_alloc(bank, size, 1);
     if (!data) goto done;
@@ -177,21 +209,11 @@ static font_rc font_add(base_arena *bank, font_family *family, const font_match 
     font_bytes bytes = font_embedded_data();
     font_rc rc = FONT_OK;
     if (match) {
-        rc = font_load_file(bank, (font_bytes){(const uint8_t *)match->path, strlen(match->path)},
-                            family->limits.face_bytes - family->bytes, worker, &bytes);
+        bool duplicate = false;
+        rc = font_load_file(bank, family, match, worker, &bytes, &duplicate);
+        if (rc != FONT_OK || duplicate) return rc;
     }
     uint32_t index = match ? match->index : 0;
-    if (rc == FONT_OK) {
-        for (size_t i = 0; i < family->count; ++i) {
-            const font_face *prev = family->faces + i;
-            if (prev->index == index && prev->bytes.len == bytes.len &&
-                !memcmp(prev->bytes.data, bytes.data, bytes.len)) {
-                base_arena_reset_to_mark(bank, entry);
-                return FONT_OK;
-            }
-        }
-        if (family->count == family->limits.faces) rc = FONT_CAPACITY;
-    }
     font_face face;
     if (rc == FONT_OK) rc = font_face_validate(&face, bytes, index, worker);
     if (rc == FONT_OK) rc = font_face_size(&face, px, family->sizing);
@@ -222,11 +244,13 @@ font_rc font_prepare(base_arena *bank, const font_request *req, const font_limit
         return FONT_INVALID;
     if (worker && work_should_stop(worker)) return FONT_CANCELLED;
     size_t entry = base_arena_mark(bank);
+    font_bank *owner = base_arena_alloc(bank, sizeof *owner, _Alignof(font_bank));
     font_family *family = base_arena_alloc(bank, sizeof *family, _Alignof(font_family));
     font_face *faces = base_arena_alloc(bank, limits->faces * sizeof *faces, _Alignof(font_face));
     font_rc rc = FONT_CAPACITY;
-    if (!family || !faces) goto fail;
-    *family = (font_family){.limits = *limits, .faces = faces, .sizing = req->sizing};
+    if (!owner || !family || !faces) goto fail;
+    *owner = (font_bank){.arena = bank, .latest = family};
+    *family = (font_family){.bank = owner, .limits = *limits, .faces = faces, .sizing = req->sizing};
     font_notice chosen = {FONT_OK, 0};
     font_match match = {0};
     if (req->file.len || req->family.len) {
@@ -279,4 +303,86 @@ fail:
 const font_sheet *font_ascii(const font_family *family)
 {
     return family ? &family->sheet : NULL;
+}
+
+static font_rc font_match_scalar(uint32_t cp, font_presentation presentation,
+                                 work_ctx *worker, font_match *match)
+{
+    static const char prefix[] = ":charset=";
+    static const char suffix[] = ":color=false:lang=und-zsye";
+    static const char hex[] = "0123456789abcdef";
+    /* Unicode scalars use at most six hexadecimal digits. */
+    char pattern[sizeof prefix - 1 + 6 + sizeof suffix];
+    size_t n = sizeof prefix - 1;
+    memcpy(pattern, prefix, n);
+    for (unsigned shift = 20; ; shift -= 4) {
+        pattern[n++] = hex[(cp >> shift) & 15u];
+        if (!shift) break;
+    }
+    size_t suffix_size = presentation == FONT_EMOJI ? sizeof suffix : sizeof ":color=false";
+    memcpy(pattern + n, suffix, suffix_size - 1);
+    pattern[n + suffix_size - 1] = 0;
+    return font_match_pattern(pattern, (font_bytes){0}, worker, match);
+}
+
+font_rc font_resolve(base_arena *bank, const font_family *loaded, font_key key,
+                     work_ctx *bulk, const font_family **extended)
+{
+    if (!extended) return FONT_INVALID;
+    *extended = NULL;
+    if (key.cluster.len > FONT_KEY_MAX_BYTES) return FONT_LIMIT;
+    if (!bank || !loaded || loaded->bank->arena != bank) return FONT_INVALID;
+    if (bulk && work_should_stop(bulk)) return FONT_CANCELLED;
+    size_t entry = base_arena_mark(bank);
+    font_bank *owner = loaded->bank;
+    const font_family *current = owner->latest;
+    font_family next = *current;
+    uint32_t tried[FONT_KEY_MAX_BYTES];
+    size_t attempts = 0;
+    font_rc rc;
+    for (;;) {
+        if (bulk && work_should_stop(bulk)) {
+            rc = FONT_CANCELLED;
+            break;
+        }
+        font_plan plan;
+        size_t visits = next.limits.max_shape_visits;
+        rc = font_plan_key(&next, key, &visits, &plan);
+        if (rc == FONT_OK || rc == FONT_EMPTY) {
+            if (next.count == current->count) {
+                *extended = current;
+                return FONT_OK;
+            }
+            font_family *snapshot = base_arena_alloc(bank, sizeof *snapshot, _Alignof(font_family));
+            if (!snapshot) {
+                rc = FONT_CAPACITY;
+                break;
+            }
+            *snapshot = next;
+            owner->latest = *extended = snapshot;
+            return FONT_OK;
+        }
+        if (rc != FONT_NEED_FACE) break;
+        /* One bounded helper answer per scalar for this exact key request.
+         * These records are private until the successful snapshot commit. */
+        size_t i = 0;
+        while (i < attempts && tried[i] != plan.query) ++i;
+        if (i < attempts || attempts == FONT_KEY_MAX_BYTES) {
+            rc = FONT_MISSING;
+            break;
+        }
+        tried[attempts++] = plan.query;
+        font_match match;
+        rc = font_match_scalar(plan.query, key.presentation, bulk, &match);
+        if (rc != FONT_OK) break;
+        size_t before = next.count;
+        rc = font_add(bank, &next, &match, false, current->sheet.px, bulk);
+        if (rc != FONT_OK) break;
+        if (next.count == before || !font_face_glyph(next.faces + before, plan.query)) {
+            rc = FONT_MISSING;
+            break;
+        }
+    }
+    base_arena_reset_to_mark(bank, entry);
+    return rc;
 }

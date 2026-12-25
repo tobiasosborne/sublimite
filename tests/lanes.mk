@@ -38,6 +38,7 @@ tests/font_compose_test.c := san tsan
 tests/font_gsub_test.c := san tsan
 tests/font_bootstrap_test.c := san tsan
 tests/font_selection_test.c := san tsan
+tests/font_system_test.c := san tsan
 tests/indent_test.c := san
 tests/ipc_test.c := san tsan
 tests/isolation_test.c := san
