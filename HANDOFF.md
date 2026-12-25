@@ -6,8 +6,8 @@ Read order: this file → `CLAUDE.md` → `docs/PLAN_V2.md` → `docs/decisions/
 
 - v2 replaces v1. v1 is in cold maintenance: no v1 work (A32).
 - **Goal:** the earliest X11 editor Tobias can use, without giving up crash safety. The scope of the first trial is A32.
-- Landed today: 1.34 file follow-up (v2-4xk), 2.2 render (v2-jj1), 2.3 viewport (v2-1sg). Details are in the
-  [worklog](docs/worklog/2026-12-25.md).
+- Landed on 2026-12-25: 1.34 file follow-up, 1.35 checkpoint abort, 2.2 render, 2.3 viewport, 2.4 layout, 2.5 guard by
+  thread, 2.6 font. Details are in the [worklog](docs/worklog/2026-12-25.md).
 - All Wave 1 and Wave 2 contracts are signed. Do not write a new spec where one exists. If code shows a signed text is
   wrong, amend it with the evidence.
 
@@ -30,7 +30,9 @@ has a brief in `docs/briefs/`. `bd list --status in_progress` names what is runn
 
 | Branch | What it is |
 |---|---|
-| `t3/implement-font` ceb533d | Font. First review: DO NOT LAND, four small items; the send-back brief is `docs/briefs/W2-font-sendback.md`. |
+| `t3/implement-x11-platform-window` 251f325 | X11 window (v2-4tr.3), first round. The follow-up runs: errata PE1 to PE4 in the plat spec, `docs/briefs/W2-plat-window-followup.md`. |
+| `t3/implement-tab-strip-module` 0a3b91b | Tabs (v2-4tr.5), finished, in landing review. |
+| (no push yet) | 2b-1 writer (v2-0fv.28) and font_async (v2-4tr.2), running. |
 | `t3/implement-edit-core` dd58ba7 | edit-core, to be finished after 2b-1. Only `tests/lanes.mk` conflicts. |
 | `t3/journal-runtime` a94af15 | Journal runtime from before A28. A source of parts, not a base. |
 | `t3/wip-2b1-append-bench` c0a571e | Append latency bench. **Its default run writes over 1 TB. Do not run or land it as it is.** |
@@ -40,7 +42,7 @@ WRITING checks custody's `file_temp.source` again (v2-4xk, F5); spec errata 1, 3
 
 ## Open with the advisor
 
-- Nothing. If layout still has a must-fix after its one send-back round, its counter-example goes to the advisor.
+- Nothing.
 
 ## Open for Tobias
 
@@ -58,6 +60,18 @@ WRITING checks custody's `file_temp.source` again (v2-4xk, F5); spec errata 1, 3
    `.beads/issues.jsonl`. The repository is public. The `owner` field is dropped on purpose, because it holds an email
    address. The tool refuses to write if any address is left in any field.
 5. Delete the remote wip branch once its content is confirmed on v2. Never force-push. Never touch `main`.
+
+**When a must-fix is open after the send-back round** (left by it or added by it), the coordinator may land their own
+repair without asking the advisor only if all of these hold (advisor, 2026-12-25):
+
+1. It is a few lines and changes no signed text, public header contract or wire format.
+2. Its test failed first and passes now, and every lane exits 0 on the final tree.
+3. The reviewer, who did not write it, has read the actual repair, not only the idea, and agrees.
+4. It is not in the crash-safety chain: file, journal, undo, edit, savectl, app_session, or the `os` functions they use
+   for writing, syncing and fault handling. Those go to the advisor.
+5. It is the first such repair on that landing. If it uncovers or causes another must-fix, stop and bring the case.
+
+Record each use in the review file, and list the uses in the next message to the advisor.
 
 ## Facts
 
