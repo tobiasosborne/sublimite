@@ -171,6 +171,10 @@ code point whose Emoji_Presentation is No (❤ and ‼ among them), and the test
 not from a hand list. If v1 at the pin sends bare ❤ or ‼ to the emoji font, that is a v1 rendering difference to
 record, not a behaviour to carry.
 
+Erratum (coordinator, 2026-12-25; evidence docs/decisions/v2-4tr.1.md). "Width 1" cannot hold for the whole set. Twelve
+code points with Emoji_Presentation = No, U+3030 WAVY DASH among them, are East Asian Wide, and L1 gives them width 2 as
+Unicode does. Cell width always comes from L1. The rule on the font stands: bare, they are drawn from the text font.
+
 ## A17. Wave 3 acceptance line for session restore and tabs: opening or restoring N tabs is O(N) total
 
 From R4 (v2-he7.17, docs/decisions/v2-he7.17.md, measured (M) [AC, load 0.67]): v1's per-open handoff cost grows
@@ -251,8 +255,8 @@ comparison (v2 is 0.47 % above it: the 96 B per page a 400 B slot leaves). Re-de
 - Q6 accepted as the design: one os_file_pwrite_once per encoded journal record on the UI thread (the contract is that a
   drawn edit survives a kill; a worker design must fence the draw on the worker's write anyway). Wave 1 exit number:
   input-to-submit median and tail with the append, during ordinary typing and under heavy writeback from another
-  process, stamped [bat]/[AC] + load. If the tail fails G1, the comparison is a preallocated shared mapping of the
-  journal segment, not a worker.
+  process, stamped [bat]/[AC] + load. (Amended by A35: ~~If the tail fails G1, the comparison is a preallocated shared
+  mapping of the journal segment, not a worker.~~ The mapping stalled for up to 648 ms.)
 - Q12 accepted: on OS_E_NOSPC a mapped open or reload is refused visibly. OS_FAULT_SLOTS = 256 is derived from the copy
   threshold (only files at or above it are mapped; v1 256 MiB, so a 257th distinct mapping needs at least 64 GiB of
   open files (P)), written beside the constant in os.h; L2 file's copy threshold carries the note that the slot count
@@ -588,3 +592,22 @@ The viewport walker accepts a caret inside a cluster and does not correct it (E1
   same function for the sources that first enter there.
 - Acceptance includes five U+1F1E6 with the caret at byte 4, arriving once through an edit and once through session
   restore.
+
+## A35. The append stays on the UI thread; a saturated disk is a recorded exception to G1 (advisor, 2026-12-25; docs/decisions/v2-0fv.28-append.md)
+- A28 rule 1 stands: the UI thread appends to the named journal. When another process saturates the disk, an append can
+  stall for 100 ms or more (M). That delays text and loses none. The G1 regression test runs without a saturating writer
+  and says so.
+- A22 (Q6): the shared mapping is struck. It stalled for up to 648 ms (M), in the same kernel waits.
+- A tmpfs tail that a worker copies to the named journal is the only tested candidate that avoided the stall. It is NOT
+  the agreed fallback. Recovery would join two files, and a kill followed by a logout could lose the uncopied tail, so it
+  weakens the crash contract. Taking it needs a new design and the advisor's signature. If it is reopened, compare it
+  with a worker that appends to the named journal under a bounded, stated lag.
+- The writer appends through one internal function with a trace span. It also keeps a per-session count of appends above
+  8 ms and the maximum, so that a stall survives the trace ring wrapping and the trial can report it. One such append is
+  a data point to look at with its load. It does not reopen the design by itself.
+- Not yet measured: many small syncs from other processes (git, package installs, databases), the ordinary developer
+  load. 2b-1's bench has an arm for it. It goes to the advisor if more than 1 in 1,000 keys waits above 8 ms.
+
+## A36. Every bench, fuzz or torture job states a cap on total bytes written (advisor, 2026-12-25)
+A cap on file size and run time is not enough: the runs behind A35 wrote about 3 TB. Every brief gives a total. No further
+disk-saturating run on Tobias's laptop without the advisor's agreement.

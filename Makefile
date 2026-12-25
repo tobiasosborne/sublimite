@@ -456,3 +456,14 @@ LDFLAGS_font_system_test := -Wl,--wrap=posix_spawn
 
 $(B)/rel/bench/font_bench: $(B)/rel/bench/font_bench.o $(call libs_of,rel,L3 L1 L0)
 	$(CC_RELEASE) $(REL_F) -pthread $^ $(LDLIBS) -o $@
+# Layout injects backing-poll outcomes through the standard piece fixtures.
+LDFLAGS_layout_test := -Wl,--wrap=os_vm_reserve,--wrap=os_vm_release,--wrap=os_fault_poll
+
+LDFLAGS_law2_layout_test := $(REL_GUARD)
+$(B)/rel/bench/layout_bench: $(B)/rel/bench/layout_bench.o $(call libs_of,rel,L4 L1 L0)
+	$(CC_RELEASE) $(REL_F) -pthread $^ $(LDLIBS) -o $@
+check-lints: check-layout-exports
+.PHONY: check-layout-exports
+check-layout-exports: $(call libs_desc,rel) $(B)/rel/src/main.o
+	python3 -B tools/check_exports.py $(symbol_inputs) --module layout
+$(foreach c,rel san tsan,$(eval $(B)/$(c)/tests/layout_test: $(B)/$(c)/src/layout/layout_test_hooks.o))

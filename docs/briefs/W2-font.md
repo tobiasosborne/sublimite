@@ -27,6 +27,7 @@ Acceptance, each a test, red first:
   all-zero bitmap settles EMPTY; A16 bare against VS16 presentation; selection, missing family notice, fallback order.
 - The marker (layout question S7, coordinator 2026-12-25): marker_r8[0] and [1] have visible ink for every sheet,
   including a custom face whose question mark has no ink.
+  The sheet's own entry for `?` carries the same art in that case (font spec, erratum of 2026-12-25).
 - Work caps are asserted by counts (outlines, edges, shaping visits, scratch bytes), never by time.
 - Every refusal leaves the arena at its entry mark.
 - Fuzzers for the face bytes and for shaping, with the v1 seeds, registered in the smoke lane.

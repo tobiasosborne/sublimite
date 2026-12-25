@@ -36,6 +36,11 @@ On INIT/worker, validate ranges using checked offsets before handing immutable b
 
 An explicit file wins over family; parse optional decimal `#index` with bounds and require index zero on an ordinary face. Exact primary family selection must resolve to that family, validate as monospace and fit admitted metrics. Empty selection uses embedded; invalid or missing custom primary selects embedded with a reported selection result. For a different size or face, build the full ASCII sheet on the worker before activation. Resolve configured fallbacks in declaration order, skip/report unusable entries, deduplicate by loaded face identity including collection index. For text, try the primary, then the configured chain, then already loaded compatible faces and a bounded system coverage lookup. Emoji requests try presentation-compatible monochrome emoji art in that order with whole-cluster GSUB first; a text-only primary's base-scalar cmap hit cannot preempt the emoji request. If no substitution exists, project with the pinned artwork rules, preserving the original layout width. Use an exact, generation-scoped negative result only after exhausting eligible faces. Missing system discovery leaves the embedded primary usable. Capacity, cancellation and malformed files have distinct outcomes from absent coverage. Cap the number of faces and *aggregate* loaded bytes; reuse only immutable loaded bytes/index within a generation. Never consult the filesystem or fontconfig from lookup. A two-face CJK/emoji pair cannot represent a configured chain or multiple TTC faces for one script.
 
+**Erratum (coordinator, 2026-12-25, from layout's question S7).** If the primary face's question mark has no ink, the
+visible marker art is also the ASCII sheet's entry for `?`, and `ascii_metrics` describes it. Layout paints invalid bytes
+and the visible part of a clipped wide cluster from that entry, and has no other marker. A literal `?` in the text then
+shows the same art.
+
 ## Admission, pressure and physical retirement
 
 The UI alone mutates the index, ready-image directory and free list. Reserve one fixed double-cell tile per entry with a checked stride. Narrow images expose only the left cell. Arithmetic slot assignment removes adjacency searches and compaction. EMPTY and permanent missing may occupy key records even though their cells sample no runtime tile.
