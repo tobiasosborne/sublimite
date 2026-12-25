@@ -29,8 +29,8 @@ typedef struct {
     xi2 xi;
     xcb_cursor_t cursors[2];
     plat_cursor cursor;
-    bool focused, activate_pending, mapped;
-    uint32_t last_time, blink_ms;
+    bool focused, activate_pending, mapped, ungrab_keymap;
+    uint32_t last_time, blink_ms, xi_query;
     uint64_t blink_next;
     int native_error;
 } x11_window;
@@ -101,6 +101,42 @@ static unsigned xi_send(xcb_connection_t *c, uint8_t *bytes, size_t len, bool re
     return xcb_send_request(c, XCB_REQUEST_RAW | XCB_REQUEST_CHECKED, v + 2, &request);
 }
 
+static void xi_devices(x11_window *x, uint8_t *reply)
+{
+    if (!reply) return;
+    uint32_t len;
+    memcpy(&len, reply + 4, sizeof len);
+    (void)x11_xi2_parse_query_device(&x->xi, reply, 32u + (size_t)len * 4u);
+    free(reply);
+}
+
+/* Scroll totals ran on while the pointer was elsewhere. Forget them and ask
+ * for the present ones. The owner does not wait for the answer. */
+static bool xi_enter(x11_window *x)
+{
+    x11_xi2_enter(&x->xi);
+    if (!x->xi.active) return true;
+    if (x->xi_query) xcb_discard_reply(x->c, x->xi_query);
+    uint8_t bytes[8];
+    size_t n = x11_xi2_build_query_device(x->xi.opcode, bytes, 1); /* P: XIAllMasterDevices */
+    x->xi_query = xi_send(x->c, bytes, n, true);
+    return xcb_flush(x->c) > 0;
+}
+
+/* The answer holds from its place in the stream. A packet the server sent
+ * before it carries an older total and must not be compared with it. A packet
+ * sent after it proves that it has arrived. */
+static void xi_answer(x11_window *x, uint32_t sequence)
+{
+    if (!x->xi_query || (int32_t)(sequence - x->xi_query) < 0) return;
+    void *reply = NULL;
+    xcb_generic_error_t *error = NULL;
+    if (!xcb_poll_for_reply(x->c, x->xi_query, &reply, &error)) return;
+    x->xi_query = 0;
+    xi_devices(x, reply);
+    free(error);
+}
+
 static void xi_setup(x11_window *x)
 {
     static const char name[] = "XInputExtension";
@@ -120,13 +156,7 @@ static void xi_setup(x11_window *x)
     free(reply);
     if (major < XI2_MIN_MAJOR || (major == XI2_MIN_MAJOR && minor < XI2_MIN_MINOR)) return;
     n = x11_xi2_build_query_device(x->xi.opcode, bytes, 0);
-    reply = xcb_wait_for_reply(x->c, xi_send(x->c, bytes, n, true), NULL);
-    if (reply) {
-        uint32_t len;
-        memcpy(&len, reply + 4, sizeof len);
-        (void)x11_xi2_parse_query_device(&x->xi, reply, 32u + (size_t)len * 4u);
-        free(reply);
-    }
+    xi_devices(x, xcb_wait_for_reply(x->c, xi_send(x->c, bytes, n, true), NULL));
     n = x11_xi2_build_select_events(x->xi.opcode, bytes, x->window);
     xcb_generic_error_t *error = xcb_request_check(x->c, (xcb_void_cookie_t){xi_send(x->c, bytes, n, false)});
     x->xi.active = !error && !xcb_connection_has_error(x->c);
@@ -260,7 +290,8 @@ static plat_result setup(x11_window *x, const plat_startup *cfg, plat_native_tar
     uint32_t values[] = {0, 0, XCB_EVENT_MASK_EXPOSURE | XCB_EVENT_MASK_STRUCTURE_NOTIFY |
         XCB_EVENT_MASK_FOCUS_CHANGE | XCB_EVENT_MASK_KEY_PRESS | XCB_EVENT_MASK_KEY_RELEASE |
         XCB_EVENT_MASK_BUTTON_PRESS | XCB_EVENT_MASK_BUTTON_RELEASE | XCB_EVENT_MASK_POINTER_MOTION |
-        XCB_EVENT_MASK_LEAVE_WINDOW | XCB_EVENT_MASK_PROPERTY_CHANGE, map};
+        XCB_EVENT_MASK_ENTER_WINDOW | XCB_EVENT_MASK_LEAVE_WINDOW | XCB_EVENT_MASK_KEYMAP_STATE |
+        XCB_EVENT_MASK_PROPERTY_CHANGE, map};
     if (!checked(x, xcb_create_window_checked(x->c, target->u.x11.depth, x->window, x->screen.root, 0, 0,
             (uint16_t)w, (uint16_t)h, 0, XCB_WINDOW_CLASS_INPUT_OUTPUT, target->u.x11.visual,
             XCB_CW_BACK_PIXEL | XCB_CW_BORDER_PIXEL | XCB_CW_EVENT_MASK | XCB_CW_COLORMAP, values))) goto failed;
@@ -462,7 +493,11 @@ static bool dispatch(x11_window *x, const xcb_generic_event_t *event)
     }
     case XCB_FOCUS_IN: case XCB_FOCUS_OUT: {
         const xcb_focus_in_event_t *e = (const xcb_focus_in_event_t *)event;
-        if (e->event != x->window || !x11_focus_relevant(e->mode, e->detail)) return true;
+        if (e->event != x->window) return true;
+        /* The server sends KeymapNotify directly after every FocusIn. */
+        x->ungrab_keymap = type == XCB_FOCUS_IN && e->mode == XCB_NOTIFY_MODE_UNGRAB;
+        if (type == XCB_FOCUS_OUT && e->mode == XCB_NOTIFY_MODE_GRAB) x11_input_grab(&x->input);
+        if (!x11_focus_relevant(e->mode, e->detail)) return true;
         x11_input_focus_reset(&x->input);
         x->focused = type == XCB_FOCUS_IN;
         blink_arm(x, now);
@@ -470,6 +505,13 @@ static bool dispatch(x11_window *x, const xcb_generic_event_t *event)
         out.u.focused = x->focused;
         break;
     }
+    case XCB_KEYMAP_NOTIFY:
+        if (x->ungrab_keymap) {
+            const xcb_keymap_notify_event_t *e = (const xcb_keymap_notify_event_t *)event;
+            x11_input_ungrab(&x->input, e->keys);
+            x->ungrab_keymap = false;
+        }
+        return true;
     case XCB_CLIENT_MESSAGE: {
         const xcb_client_message_event_t *m = (const xcb_client_message_event_t *)event;
         if (m->window != x->window || m->format != 32 || m->type != x->wm_protocols ||
@@ -490,6 +532,12 @@ static bool dispatch(x11_window *x, const xcb_generic_event_t *event)
         if (e->time) x->last_time = e->time;
         if (!x11_input_button(&x->input, e, type == XCB_BUTTON_PRESS, now, &out)) return true;
         break;
+    }
+    case XCB_ENTER_NOTIFY: {
+        const xcb_enter_notify_event_t *e = (const xcb_enter_notify_event_t *)event;
+        x->ungrab_keymap = false; /* Enter also generates its own KeymapNotify. */
+        /* Every mode: a pointer grab takes the wheel away without a move. */
+        return e->event != x->window || xi_enter(x);
     }
     case XCB_LEAVE_NOTIFY: {
         const xcb_leave_notify_event_t *e = (const xcb_leave_notify_event_t *)event;
@@ -513,6 +561,7 @@ static bool dispatch(x11_window *x, const xcb_generic_event_t *event)
     case XCB_GE_GENERIC: {
         const xcb_ge_generic_event_t *e = (const xcb_ge_generic_event_t *)event;
         xi2_result r;
+        xi_answer(x, e->full_sequence);
         if (x->xi.active && e->extension == x->xi.opcode &&
             x11_xi2_decode(&x->xi, (const uint8_t *)event, 36u + (size_t)e->length * 4u, true, &r)) {
             if (!r.device_changed && r.time_ms) x->last_time = r.time_ms;

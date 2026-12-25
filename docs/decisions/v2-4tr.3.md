@@ -129,3 +129,48 @@ outside the platform budget.
 Font discovery (v2-4tr.1) landed first and starts `fc-match` with `os_run_capture` from a worker. With this bead every
 `os` thread blocks SIGPIPE, and a child inherits the mask of the thread that starts it. `os_run_capture` therefore gives
 the child an empty mask. Test: `capture_signal_mask` in `tests/os_test.c`, red first.
+
+## Send-back round after the landing review
+
+The review is docs/reviews/wave2-plat-window-landing-opus.md, the brief docs/briefs/W2-plat-window-sendback.md. The
+partial repair 3bffca01 was used in part. What differs from it is said below.
+
+**Keyboard grabs (M1).** A focus event of mode WhileGrabbed is a focus change and is reported. FocusOut with mode Grab
+ends repeat, compose and held keys and gives no event. The window now also selects KeymapState: the server sends
+KeymapNotify directly after every FocusIn, so the owner learns which keys are down when a grab ends, without a request.
+- A key held since before the grab gives no second press and no repeat, and its release is delivered.
+- A key released during the grab is simply up. The consumer sees no release for it.
+- A key pressed during the grab is not marked down; only its release is consumed, unless a press comes first. The
+  partial repair marked it down. That loses a keystroke: a hotkey client that grabs a key synchronously and replays it
+  makes the server send FocusOut, FocusIn, a KeymapNotify with the key already down, and then the press (`grabs 6`).
+- A keymap change inside the grab, as a layout hotkey makes, keeps the record of the held keys.
+
+A client that grabs with our own window as the grab window causes no focus event at all. That case is not covered.
+
+**Scrolling elsewhere (M2).** Every EnterNotify clears the base of every scroll axis, in any mode, because a pointer
+grab by a menu takes the wheel away without a move. The owner then sends one XIQueryDevice and does not wait. The answer
+holds from its place in the stream: a packet with an older sequence number is not compared with it, since the owner
+would then scroll backwards. The first notch after entry counts when the server sent it after the query. When it was sent
+earlier, or its source is not the one the query names, it sets the base and scrolls nothing. A DeviceChanged gives the
+base as well. This is not v1's behaviour: v1 has the jump. The query's answer now replaces only the sources it names, as
+DeviceChanged does.
+
+**Tests (T1, T2).** The pressure fixture returns one credit at a time and sees the owner fill the queue again before it
+returns the next, so the press and the repeat are admitted before anything else is sent. Commands that follow an observed
+effect accept BUSY until the slot is back.
+
+| Item | Red | Green |
+|---|---|---|
+| M1 | On the reviewed `src/x11`, `plat_test grabs N`: rows 0, 1, 2, 3 and 5 exit 1. On 3bffca01 rows 5 and 6 exit 1. The keymap change inside a grab stopped `plat_input_test`. | All seven rows and `plat_input_test` |
+| M2 | On the reviewed code, `plat_test scroll-entry N`: rows 0 to 3 exit 1. On 3bffca01 rows 0 and 1 exit 1. | All four rows and `plat_xi2_test` |
+| T1 | Reviewed test with 200 µs between the two dequeues: 18 of 20 fail | New test with 200 µs at each step: 0 of 20 fail |
+| T2 | Reviewed test with 2 ms before the slot returns: 19 of 20 fail | New test with the same delay: 0 of 20 fail |
+
+Keys, focus, grabs and pointer moves in these tests are real server events (XTEST, GrabKeyboard, GrabKey, GrabPointer,
+SetInputFocus). The server's own key repeat is stood in for by a sent event; with the real one, 2 s of holding gives one
+press. Scroll packets and the content of the query's answer are made in the fixture, because Xvfb has no scroll axes; the
+query itself, its sequence number and its arrival are real. A physical wheel or touchpad was not tried.
+
+`plat_test` ran 200 times each in release, ASan with UBSan, and TSan, eight at once, next to a build: 600 of 600 passed.
+An earlier loop failed about one run in five, by a fault in the new scroll test: it had not waited until the server had
+sent the two early notches. A round trip before the credits return makes that certain.

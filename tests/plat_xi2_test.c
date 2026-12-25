@@ -239,6 +239,23 @@ static void test_live_device_changes(void) {
     CHECK(sum_dy(&x, 12, 8, &value, 1, NULL) == 256, "§25 intervening first motion uses class seed");
     value = 4;
     CHECK(sum_dy(&x, 12, 8, &value, 1, NULL) == 256, "§25 changed-source live history advances");
+    /* The pointer enters: no base until a snapshot or a first packet gives one. */
+    x11_xi2_enter(&x);
+    value = 34;
+    CHECK(sum_dy(&x, 12, 8, &value, 1, NULL) == 0, "entry: the first packet is the base");
+    value = 35;
+    CHECK(sum_dy(&x, 12, 8, &value, 1, NULL) == 256, "entry: the second packet scrolls");
+    x11_xi2_enter(&x);
+    classes[0].val = 60;
+    n = mk_query_cls(q, classes, 2, 4, 0);
+    CHECK(x11_xi2_parse_query_device(&x, q, n) == 1 && x.ndev == 1, "entry: query");
+    value = 61;
+    CHECK(sum_dy(&x, 12, 8, &value, 1, NULL) == 256, "entry: the queried total is the base");
+    /* A query that names another source leaves this one alone. */
+    n = mk_master_slave(q, true);
+    CHECK(x11_xi2_parse_query_device(&x, q, n) == 1 && x.ndev == 2, "query for another source");
+    value = 62;
+    CHECK(sum_dy(&x, 12, 8, &value, 1, NULL) == 256, "query for another source keeps this history");
 }
 int main(void) {
     uint8_t buf[512], req[20];

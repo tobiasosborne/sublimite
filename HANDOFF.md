@@ -7,7 +7,7 @@ Read order: this file → `CLAUDE.md` → `docs/PLAN_V2.md` → `docs/decisions/
 - v2 replaces v1. v1 is in cold maintenance: no v1 work (A32).
 - **Goal:** the earliest X11 editor Tobias can use, without giving up crash safety. The scope of the first trial is A32.
 - Landed on 2026-12-25: 1.34 file follow-up, 1.35 checkpoint abort, 2.2 render, 2.3 viewport, 2.4 layout, 2.5 guard by
-  thread, 2.6 font, 2.7 tabs. Details are in the [worklog](docs/worklog/2026-12-25.md).
+  thread, 2.6 font, 2.7 tabs, 1.36 journal writer (2b-1). Details are in the [worklog](docs/worklog/2026-12-25.md).
 - All Wave 1 and Wave 2 contracts are signed. Do not write a new spec where one exists. If code shows a signed text is
   wrong, amend it with the evidence.
 
@@ -21,8 +21,10 @@ Read order: this file → `CLAUDE.md` → `docs/PLAN_V2.md` → `docs/decisions/
 
 ## In flight
 
-Two tracks run side by side: Track A (Opus) is the journal and headless editor, Track B (Sol) is the window. Each bead
-has a brief in `docs/briefs/`. `bd list --status in_progress` names what is running. Order of work:
+Work runs in parallel against signed headers and LANDS in dependency order (advisor, 2026-12-25). No signed, unblocked bead
+waits for a worker. Wave 1 beads that need code not yet on v2 start from branch `t3/wave1-base` (v2, the journal writer, the
+edit-core wip, the signed `savectl.h`); it is never landed itself. Each bead has a brief in `docs/briefs/`.
+`bd list --status in_progress` names what is running. Landing order:
 
 - Track A: 2b-1 writer, finish edit-core, 2b-2 recovery, EDIT-INTEGRATION, 2b-3, L2-3, savectl, minimal L5, Wave 1 gate.
 - Track B: layout, font, guard by thread, plat window (X11), font_async, XShm raster, plat clipboard, tabs and app_paint.
@@ -30,29 +32,38 @@ has a brief in `docs/briefs/`. `bd list --status in_progress` names what is runn
 
 | Branch | What it is |
 |---|---|
-| `t3/implement-x11-platform-window` e9d9d8c | X11 window (v2-4tr.3), finished, in landing review as local `t3/land-plat-window` 25558b2 (merged with v2; children start with an empty signal mask). |
-| `t3/implement-journal-writer` 827f675 | 2b-1 journal writer (v2-0fv.28), finished, in landing review as local `t3/land-journal-writer` e6eb9d7. |
-| (no push yet) | font_async (v2-4tr.2), running. Next in Track B: raster, `docs/briefs/W2-raster.md`, after the plat window lands. |
-| `t3/implement-edit-core` dd58ba7 | edit-core, to be finished after 2b-1. Only `tests/lanes.mk` conflicts. |
+| `t3/wave1-base` 867aca85 | Common starting point for Wave 1 jobs. Never landed. Refresh it from v2 once 2b-1 and edit-core land. `journal_sync` has A37's payer in the signature, not its crediting. |
+| `t3/implement-x11-platform-window` 3bffca01 | X11 window (v2-4tr.3), in its one fix round, now on Opus: the Codex filter stopped Sol (`docs/briefs/W2-plat-window-sendback.md`). |
+| (no push yet) | Running from v2: 2b-2 recovery (v2-0fv.29, `L2-2b2-journal-recovery.md`). Running from `t3/wave1-base`, told to merge v2 now that 1.36 has landed: edit-core finish (v2-4ht, `edit-core-finish.md`), savectl (v2-0fv.32, `L2-4-savectl.md`), minimal L5 (v2-0fv.34, `L5-minimal.md`). Running from v2: app_paint (v2-4tr.6, `W2-app-paint.md`, on top of font_async). |
+| `t3/implement-xshm-raster` 4f681d20 | XShm presenter (v2-4tr.4), finished, in landing review round 1. It stands on the unlanded window (824298a5): land the window first, then merge v2 and run the lanes. Known: full frames miss 5 ms (tracked); a server stopped inside the first connect holds close up (backlog). |
+| `t3/implement-font-async` b9af31b0 | font_async (v2-4tr.2), finished and merged with v2, round 1 done: one MAJOR (more characters than slots never settle). Lanes were green at 7b89b661. Fixed; the last look and the lanes on the merged tree run. The trial gets 8,192 slots per bank, a setting. Lands as 2.9. |
+| (not started) | Running from v2: keys and commands part A (v2-4tr.7, `L4-cmd-keys.md`); part B follows in the same thread when L5's buffers and app_paint have headers. Next in line: clipboard (`W2-plat-clipboard.md`) when the window lands. |
+| `t3/implement-edit-core` dd58ba7 | edit-core's first pass, already merged into `t3/wave1-base`. |
 | `t3/journal-runtime` a94af15 | Journal runtime from before A28. A source of parts, not a base. |
 | `t3/wip-2b1-append-bench` c0a571e | Append latency bench. **Its default run writes over 1 TB. Do not run or land it as it is.** |
-
-Savectl's brief must carry: remove the file module's own async save pipeline (`file_save_begin` and its job slot);
-WRITING checks custody's `file_temp.source` again (v2-4xk, F5); spec errata 1, 3, 5 and 8; the custody hand-over gap.
 
 ## Open with the advisor
 
 - Nothing.
 
+**What the orchestrator decides alone (advisor, 2026-12-25).** A signed text and a brief disagree, or code shows a signed text to
+be wrong, and no text can be lost: take your recommendation, fix the text in place, list it in the next report. Go to the
+advisor only for the crash-safety chain (file, journal, undo, edit, savectl, session), an item rejected after round 2, or
+something Tobias would notice in use or that changes scope.
+
+Decided this way, for the next report: the symbol lint lets raster define the signed name `render_driver_xshm`.
+
 ## Open for Tobias
 
+- Preview window without crash recovery, yes or no? The path and what it throws away went to the advisor on 2026-12-25, who agrees with it. Do not file or build its bead before Tobias answers.
 - v2-b4y: when a mapped source is unverifiable or changed, offer to export what is on screen to a new name?
 
 ## How a landing works
 
-1. One review by an agent that did not write the code (Opus or Sol; Sol for nothing that writes fault or kill tests,
-   the Codex filter stops those jobs). A send-back needs a correctness counter-example. At most one send-back round.
-   Notes go to one backlog bead per review.
+1. One review by an agent that did not write the code (Opus or Sol; Sol for nothing that writes fault or kill tests or
+   forged replies, the Codex filter stops those jobs). Law 8 of CLAUDE.md has the severities and the two-round limit.
+   Round 1 with only MINORs and NITs: land. Otherwise one fix round and one re-check, by the same reviewer. Round 2 reads
+   the fixes and what they touch; it does not reopen the module. No review for docs, briefs and test-only changes.
 2. Merge onto current v2. On the merged tree `make check`, `make check-tsan` and `make fuzz-smoke` exit 0, seen without
    a pipe. The lanes may run side by side once the binaries are built.
 3. Commit `<wave>.<n>: <summary> (bd-xyz)`, push `v2`, close the bead with the evidence.
@@ -61,17 +72,10 @@ WRITING checks custody's `file_temp.source` again (v2-4xk, F5); spec errata 1, 3
    address. The tool refuses to write if any address is left in any field.
 5. Delete the remote wip branch once its content is confirmed on v2. Never force-push. Never touch `main`.
 
-**When a must-fix is open after the send-back round** (left by it or added by it), the coordinator may land their own
-repair without asking the advisor only if all of these hold (advisor, 2026-12-25):
-
-1. It is a few lines and changes no signed text, public header contract or wire format.
-2. Its test failed first and passes now, and every lane exits 0 on the final tree.
-3. The reviewer, who did not write it, has read the actual repair, not only the idea, and agrees.
-4. It is not in the crash-safety chain: file, journal, undo, edit, savectl, app_session, or the `os` functions they use
-   for writing, syncing and fault handling. Those go to the advisor.
-5. It is the first such repair on that landing. If it uncovers or causes another must-fix, stop and bring the case.
-
-Record each use in the review file, and list the uses in the next message to the advisor.
+**A BLOCKER or MAJOR after round 2: rejected.** It does not land and does not go round again. Send the advisor the finding
+and one recommendation: repair, reassign, redesign or cut. The advisor decides once. If the answer is repair, the evidence
+is a test that failed first plus green lanes, with no further review. (Tobias, 2026-12-25. This replaces the one-send-back
+rule and the coordinator's standing authority.)
 
 ## Facts
 

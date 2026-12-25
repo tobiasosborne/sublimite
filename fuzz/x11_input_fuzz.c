@@ -36,7 +36,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         uint16_t state = (uint16_t)((uint16_t)data[i + 2] | ((uint16_t)(data[i + 3] & 3u) << 13));
         now += UINT64_C(1000000) * data[i + 3]; /* P: one byte of elapsed milliseconds. */
         xcb_key_press_event_t key = {.detail = data[i + 1], .state = state, .time = (uint32_t)(now / 1000000)};
-        switch (op % 6) {
+        switch (op % 8) {
         case 0: case 1:
             if (x11_input_key(&in, &key, op % 2 == 0, now, &e)) check_key(&e);
             break;
@@ -59,10 +59,23 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
             (void)x11_input_button(&in, &button, (op & 8u) != 0, now, &e);
             break;
         }
+        case 6:
+            x11_input_grab(&in);
+            ASSERT(!x11_repeat_deadline(&in));
+            break;
+        case 7: {
+            uint8_t keys[31];
+            for (size_t k = 0; k < sizeof keys; k++) keys[k] = data[i + 1 + k % 3];
+            x11_input_ungrab(&in, keys);
+            /* The fate of every key that is still down is settled. */
+            for (size_t k = 0; k < sizeof keys; k++) ASSERT((in.down[k + 1] | in.swallowed[k + 1]) == keys[k]);
+            break;
+        }
         }
     }
     xi2 xi = {.opcode = size > 1 ? data[1] : 0};
     (void)x11_xi2_parse_query_device(&xi, data, size);
+    x11_xi2_enter(&xi);
     xi2_result r;
     plat_event events[2];
     if (x11_xi2_decode(&xi, data, size, false, &r)) (void)x11_xi2_events(&in, &r, now, events);

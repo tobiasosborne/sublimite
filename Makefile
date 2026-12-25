@@ -230,6 +230,11 @@ LDFLAGS_find_timeout_test := -Wl,--wrap=work_should_stop
 # journal codec (L2-2a): CRC32C hardware/portable selection is forced in the
 # suite through the base CPU predicate (no env switch, harvest 2.3).
 LDFLAGS_journal_codec_test := -Wl,--wrap=base_cpu_has_sse42
+# journal writer (v2-0fv.28): torn and slow writes, failed barriers, another
+# inode, a faulted source and a full pool are injected at the module seams.
+LDFLAGS_journal_ledger_test := -Wl,--wrap=os_file_pwrite_once,--wrap=os_file_sync_data,--wrap=work_submit,--wrap=base_pool_init
+LDFLAGS_journal_test := -Wl,--wrap=os_file_pwrite_once,--wrap=os_file_sync_data,--wrap=os_file_stat,--wrap=os_fault_poll,--wrap=work_submit,--wrap=base_pool_init
+$(B)/fuzz/journal_writer_fuzz: private LDLIBS += -Wl,--wrap=os_file_pwrite_once,--wrap=os_file_sync_data,--wrap=work_submit
 # Render probes inspect the real owner slot and retained scene.
 render_hooks = $(B)/$(1)/src/render/render_test_hooks.o $(B)/$(1)/src/render/render_null_test_hooks.o
 $(foreach c,rel san tsan,$(eval $(B)/$(c)/tests/render_test: $(call render_hooks,$(c))))
@@ -293,6 +298,9 @@ $(B)/rel/bench/undo_bench: $(B)/rel/bench/undo_bench.o $(call libs_of,rel,L1 L0)
 	$(CC_RELEASE) $(REL_F) -pthread $^ $(LDLIBS) -o $@
 
 $(B)/rel/bench/file_bench: $(B)/rel/bench/file_bench.o $(call libs_of,rel,L2 L1 L0)
+	$(CC_RELEASE) $(REL_F) -pthread $^ $(LDLIBS) -o $@
+
+$(B)/rel/bench/journal_bench: $(B)/rel/bench/journal_bench.o $(call libs_of,rel,L2 L1 L0)
 	$(CC_RELEASE) $(REL_F) -pthread $^ $(LDLIBS) -o $@
 
 $(B)/rel/bench/render_bench: $(B)/rel/bench/render_bench.o $(call libs_of,rel,L3 L2 L1 L0)
@@ -444,7 +452,7 @@ DEP_DIRS := $(wildcard $(addprefix $(B)/,$(CFGS)))
 -include $(if $(DEP_DIRS),$(shell find $(DEP_DIRS) -name '*.d'))
 
 # Observe the parked owner and inject XI2 wire packets at XCB intake.
-PLAT_FIXTURE_WRAP := -Wl,--wrap=os_waitset_modify,--wrap=xcb_poll_for_event,--wrap=xcb_change_window_attributes,--wrap=xcb_get_property_reply,--wrap=xkb_x11_keymap_new_from_device,--wrap=xcb_disconnect,--wrap=os_now_ns,--wrap=os_waitset_remove,--wrap=os_socket_abort
+PLAT_FIXTURE_WRAP := -Wl,--wrap=os_waitset_modify,--wrap=xcb_poll_for_event,--wrap=xcb_poll_for_reply,--wrap=xcb_change_window_attributes,--wrap=xcb_get_property_reply,--wrap=xkb_x11_keymap_new_from_device,--wrap=xcb_disconnect,--wrap=os_now_ns,--wrap=os_waitset_remove,--wrap=os_socket_abort
 LDFLAGS_plat_test := $(PLAT_FIXTURE_WRAP)
 LDFLAGS_law2_plat_test := $(REL_GUARD) $(PLAT_FIXTURE_WRAP)
 $(B)/rel/bench/plat_bench: $(B)/rel/bench/plat_bench.o $(call libs_desc,rel)
@@ -474,6 +482,14 @@ check-lints: check-layout-exports
 check-layout-exports: $(call libs_desc,rel) $(B)/rel/src/main.o
 	python3 -B tools/check_exports.py $(symbol_inputs) --module layout
 $(foreach c,rel san tsan,$(eval $(B)/$(c)/tests/layout_test: $(B)/$(c)/src/layout/layout_test_hooks.o))
+
+# Font async meters the real UI path and stages worker interleavings at its API seams.
+$(foreach c,rel san tsan,$(eval $(B)/$(c)/tests/font_async_test: $(B)/$(c)/src/font/font_async_test_hooks.o))
+LDFLAGS_font_async_test := -Wl,--wrap=font_prepare,--wrap=font_compose,--wrap=font_resolve,--wrap=work_publish
+LDFLAGS_law2_font_test := $(REL_GUARD)
+
+$(B)/rel/bench/font_async_bench: $(B)/rel/bench/font_async_bench.o $(call libs_of,rel,L3 L1 L0)
+	$(CC_RELEASE) $(REL_F) -pthread $^ $(LDLIBS) -o $@
 
 # Tabs: the work count comes from the hooks variant (v2-4tr.5).
 $(foreach c,rel san tsan,$(eval $(B)/$(c)/tests/tabs_test: $(B)/$(c)/src/tabs/tabs_test_hooks.o))

@@ -8,6 +8,7 @@
 #include <xkbcommon/xkbcommon-x11.h>
 #include <string.h>
 #include <xcb/xcb.h>
+#include <xcb/xcbext.h>
 
 #define REQUIRE(x) do { if (!(x)) { fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #x); exit(1); } } while (0)
 enum { F_CREDITS = 256 }; /* G: signed ordinary FIFO size. */
@@ -28,7 +29,7 @@ os_err __wrap_os_waitset_modify(os_waitset *ws, int fd, unsigned mask, uint64_t 
 /* Hook only the copy delivered by xcb to the owner. Core SendEvent cannot
  * carry an XGE variable-length payload. Root/client traffic still runs
  * through the private live server and the owner uses the shipped XI decoder. */
-static uint8_t f_xi_opcode;
+static uint8_t f_xi_opcode, f_xtest_opcode;
 static xcb_atom_t f_xi_marker;
 static _Atomic unsigned f_cursor_requests;
 
@@ -136,25 +137,35 @@ void __wrap_xcb_disconnect(xcb_connection_t *c)
 static inline void f_put16(uint8_t *p, uint16_t value) { memcpy(p, &value, sizeof value); }
 static inline void f_put32(uint8_t *p, uint32_t value) { memcpy(p, &value, sizeof value); }
 
-static inline xcb_generic_event_t *f_xi_packet(uint32_t form)
+/* P: one ValuatorClass (44 bytes) with the device's running total and one
+ * vertical ScrollClass (24 bytes), 1 unit per notch, for source 123. */
+enum { F_XI_CLASSES = 68 };
+static inline void f_xi_classes(uint8_t *b, uint32_t total)
+{
+    f_put16(b, 2); f_put16(b + 2, 11);
+    f_put16(b + 4, 123); f_put16(b + 6, 3);
+    f_put32(b + 28, total);
+    f_put16(b + 44, 3); f_put16(b + 46, 6);
+    f_put16(b + 48, 123); f_put16(b + 50, 3);
+    f_put16(b + 52, 1); f_put32(b + 60, 1);
+}
+
+static inline xcb_generic_event_t *f_xi_packet(uint32_t form, uint32_t total, uint32_t sequence)
 {
     /* P: XGE prefix incl. xcb's extra full_sequence word, XI2
      * DeviceChanged or DeviceEvent payloads in the donor's wire layout. */
-    size_t wire = form == 1 ? 100u : form == 2 ? 104u : 84u;
+    size_t wire = form == 1 ? 32u + F_XI_CLASSES : form == 2 ? 104u : 84u;
     uint8_t *b = calloc(1, wire + 4);
     REQUIRE(b);
     b[0] = XCB_GE_GENERIC;
     b[1] = f_xi_opcode;
     f_put32(b + 4, (uint32_t)(wire - 32) / 4u);
     f_put16(b + 8, form == 1 ? 1 : form == 2 ? 6 : 4);
+    f_put32(b + 32, sequence);
     if (form == 1) {
         f_put16(b + 16, 2);
         f_put16(b + 18, 123); /* synthetic master source */
-        f_put16(b + 36, 2); f_put16(b + 38, 11); /* ValuatorClass */
-        f_put16(b + 40, 123); f_put16(b + 42, 3);
-        f_put16(b + 80, 3); f_put16(b + 82, 6); /* ScrollClass, 1 unit/notch */
-        f_put16(b + 84, 123); f_put16(b + 86, 3);
-        f_put16(b + 88, 1); f_put32(b + 96, 1);
+        f_xi_classes(b + 36, total);
     } else {
         f_put32(b + 16, 5);
         f_put32(b + 44, 12u << 16);
@@ -167,10 +178,36 @@ static inline xcb_generic_event_t *f_xi_packet(uint32_t form)
         b[84] = 2; /* button 1 held */
         if (form == 2) {
             b[88] = 9; /* X and scroll axis 3 */
-            f_put32(b + 100, 1);
+            f_put32(b + 100, total);
         }
     }
     return (xcb_generic_event_t *)b;
+}
+
+/* Xvfb has no device with scroll axes. When armed, the owner's device query
+ * is answered with source 123 and the total the test says the device has. */
+static _Atomic bool f_xi_known;
+static _Atomic uint32_t f_xi_total;
+
+int __real_xcb_poll_for_reply(xcb_connection_t *, unsigned int, void **, xcb_generic_error_t **);
+int __wrap_xcb_poll_for_reply(xcb_connection_t *, unsigned int, void **, xcb_generic_error_t **);
+int __wrap_xcb_poll_for_reply(xcb_connection_t *c, unsigned int request, void **reply, xcb_generic_error_t **error)
+{
+    int done = __real_xcb_poll_for_reply(c, request, reply, error);
+    if (!done || c == f_x || !atomic_load(&f_xi_known)) return done;
+    REQUIRE(*reply);
+    free(*reply);
+    /* P: 32-byte reply header, 12-byte XIDeviceInfo without a name. */
+    size_t len = 32u + 12u + F_XI_CLASSES;
+    uint8_t *b = calloc(1, len);
+    REQUIRE(b);
+    b[0] = 1;
+    f_put32(b + 4, (uint32_t)(len - 32) / 4u);
+    f_put16(b + 8, 1);
+    f_put16(b + 32, 2); f_put16(b + 34, 1); f_put16(b + 38, 2); /* master pointer, two classes */
+    f_xi_classes(b + 44, atomic_load(&f_xi_total));
+    *reply = b;
+    return done;
 }
 
 xcb_generic_event_t *__real_xcb_poll_for_event(xcb_connection_t *c);
@@ -182,7 +219,9 @@ xcb_generic_event_t *__wrap_xcb_poll_for_event(xcb_connection_t *c)
     if ((e->response_type & 0x7fu) == XCB_CLIENT_MESSAGE) {
         const xcb_client_message_event_t *m = (const xcb_client_message_event_t *)e;
         if (m->type == f_xi_marker) {
-            uint32_t form = m->data.data32[0];
+            uint32_t form = m->data.data32[0], total = m->data.data32[1];
+            bool answered = m->data.data32[2] != 0;
+            uint32_t sequence = e->full_sequence;
             xcb_window_t window = m->window;
             free(e);
             if (form == 4) {
@@ -193,7 +232,14 @@ xcb_generic_event_t *__wrap_xcb_poll_for_event(xcb_connection_t *c)
                 memcpy(packet, &button, sizeof button);
                 return packet;
             }
-            return f_xi_packet(form);
+            if (answered) {
+                /* The packet stands for one the server sent after it had
+                 * answered every request the owner made so far. */
+                xcb_get_input_focus_cookie_t cookie = xcb_get_input_focus(c);
+                free(xcb_get_input_focus_reply(c, cookie, NULL));
+                sequence = cookie.sequence;
+            }
+            return f_xi_packet(form, total, sequence);
         }
     }
     return e;
@@ -222,6 +268,8 @@ static inline void f_init(void)
     REQUIRE(!xcb_connection_has_error(f_x));
     f_root = xcb_setup_roots_iterator(xcb_get_setup(f_x)).data->root;
     f_xi_opcode = f_extension("XInputExtension");
+    f_xtest_opcode = f_extension("XTEST");
+    atomic_store(&f_xi_known, false);
     f_xi_marker = f_atom("_SUBLIMITE_TEST_XGE");
     atomic_store(&f_cursor_requests, 0);
 }
@@ -277,6 +325,19 @@ static inline plat_event f_find(plat *p, plat_event_kind kind)
     return (plat_event){0};
 }
 
+/* BUSY is legal until the owner has returned the operation's slot, which it
+ * does after the effect other clients can see. */
+static inline void f_command(plat *p, plat_window_cmd cmd)
+{
+    uint64_t end = os_now_ns() + F_LIMIT;
+    plat_code code;
+    while ((code = plat_window(p, &cmd).code) == PLAT_BUSY) {
+        REQUIRE(os_now_ns() < end);
+        os_sleep_ns(UINT64_C(1000000));
+    }
+    REQUIRE(code == PLAT_OK);
+}
+
 static inline bool f_quiet(plat *p)
 {
     /* E: one 10 Hz pressure-fixture period plus scheduling margin. */
@@ -329,11 +390,26 @@ static inline void f_send(const void *ev, size_t size)
     REQUIRE(xcb_flush(f_x) > 0);
 }
 
-static inline void f_xi_send(uint32_t form)
+static inline void f_xi_message(uint32_t form, uint32_t total, bool answered)
 {
     xcb_client_message_event_t m = {.response_type = XCB_CLIENT_MESSAGE, .format = 32,
-        .window = f_window, .type = f_xi_marker, .data.data32 = {form}};
+        .window = f_window, .type = f_xi_marker, .data.data32 = {form, total, answered}};
     f_send(&m, sizeof m);
+}
+
+static inline void f_xi_send(uint32_t form) { f_xi_message(form, form == 2 ? 1u : 0u, false); }
+
+/* Real device input. P: XTestFakeInput is minor 2 and 36 bytes long. */
+static inline void f_fake(uint8_t type, uint8_t code, int16_t px, int16_t py)
+{
+    uint8_t b[36] = {f_xtest_opcode, 2, 0, 0, type, code};
+    f_put16(b + 2, sizeof b / 4u);
+    memcpy(b + 24, &px, sizeof px);
+    memcpy(b + 26, &py, sizeof py);
+    struct iovec v[3] = {{0}, {0}, {b, sizeof b}};
+    xcb_protocol_request_t request = {1, NULL, f_xtest_opcode, 1};
+    xcb_void_cookie_t cookie = {xcb_send_request(f_x, XCB_REQUEST_RAW | XCB_REQUEST_CHECKED, v + 2, &request)};
+    REQUIRE(!xcb_request_check(f_x, cookie));
 }
 
 static inline void f_key(uint8_t code, bool down, uint16_t mods)

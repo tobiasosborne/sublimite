@@ -94,7 +94,15 @@ static void seed_axes(xi2 *table, const axis_values *values) {
                 }
 }
 
-/* All-or-nothing parse; setup snapshots have no live history to merge. */
+/* A snapshot replaces the sources it names. The others keep their history. */
+static void merge(xi2 *table, const xi2 *fresh) {
+    for (uint32_t i = 0; i < fresh->ndev; i++) {
+        xi2_dev *dest = dev_for(table, fresh->dev[i].source);
+        if (dest) *dest = fresh->dev[i];
+    }
+}
+
+/* All-or-nothing parse. */
 int x11_xi2_parse_query_device(xi2 *x, const uint8_t *r, size_t len) {
     if (len < 32 || r[0] != 1) return -1;
     size_t total = 32 + (size_t)get32(r + 4) * 4;
@@ -114,8 +122,17 @@ int x11_xi2_parse_query_device(xi2 *x, const uint8_t *r, size_t len) {
     seed_axes(&table, &values);
     int found = 0;
     for (uint32_t i = 0; i < table.ndev; i++) found += (int)table.dev[i].naxes;
-    *x = table;
+    merge(x, &table);
     return found;
+}
+
+void x11_xi2_enter(xi2 *x) {
+    for (uint32_t i = 0; i < x->ndev; i++)
+        for (uint32_t k = 0; k < x->dev[i].naxes; k++) {
+            xi2_axis *axis = &x->dev[i].axis[k];
+            axis->last_ok = false;
+            axis->rem = 0;
+        }
 }
 
 #define DEV_HDR 80u
@@ -144,11 +161,7 @@ bool x11_xi2_decode(xi2 *x, const uint8_t *ev, size_t len, bool xcb_layout, xi2_
                 for (uint32_t k = 0; k < table.dev[i].naxes; k++) {
                     table.dev[i].axis[k].last_ok = false; table.dev[i].axis[k].rem = 0;
                 }
-        for (uint32_t i = 0; i < changed.ndev; i++) {
-            xi2_dev *dest = dev_for(&table, changed.dev[i].source);
-            if (!dest) continue;
-            *dest = changed.dev[i];
-        }
+        merge(&table, &changed);
         *x = table;
         r->device_changed = true; r->source = source; r->time_ms = get32(ev + 12);
         return true;

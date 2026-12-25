@@ -26,7 +26,8 @@ typedef struct x11_input {
     uint32_t mod_idx[7];            /* PLAT_MOD bit order; XKB_MOD_INVALID if absent */
     x11_clock clock;
     uint8_t down[32];               /* keycode bitmap: keys currently held (drops server repeats) */
-    uint8_t swallowed[32];          /* keycodes whose press was consumed by compose: their release is consumed too */
+    uint8_t swallowed[32];          /* keycodes whose press never reached the consumer: their release is consumed too */
+    uint8_t grab_down[32], grab_swallowed[32]; /* the two maps as another client's keyboard grab began */
     uint32_t rep_delay_ms, rep_rate_hz;
     bool     rep_active;
     uint32_t rep_key;               /* keycode being repeated */
@@ -61,11 +62,17 @@ uint32_t x11_input_buttons(const x11_input *in, uint32_t state);
 bool x11_input_button(x11_input *in, const xcb_button_press_event_t *ev, bool press, uint64_t now_ns,
                       plat_event *out);
 
-/* Focus events with grab modes (NotifyGrab/Ungrab/WhileGrabbed) or pointer-only detail do not change keyboard
- * focus: false for those. mode/detail are the X FocusIn/FocusOut fields. */
+/* Focus events of mode NotifyGrab/Ungrab or pointer-only detail do not change keyboard focus: false for those.
+ * mode/detail are the X FocusIn/FocusOut fields. */
 bool x11_focus_relevant(uint8_t mode, uint8_t detail);
 /* Forget held keys, repeat and compose state (real focus change). */
 void x11_input_focus_reset(x11_input *in);
+/* Another client took the keyboard (FocusOut, mode Grab): the same reset, but the keys held now are remembered. */
+void x11_input_grab(x11_input *in);
+/* The grab ended with focus still here. keys is KeymapNotify's map of keycodes 8..255, which the server sends right
+ * after the FocusIn. A remembered key that is still down gives no second press, no repeat, and its release. The
+ * release of any other key that is down is consumed, unless a press comes first. */
+void x11_input_ungrab(x11_input *in, const uint8_t keys[31]);
 /* Turn a decoded XI2 event into a button or motion-then-wheel; returns count (0..2). XI_DeviceChanged carries no
  * input modifiers and yields 0 events without touching the clock map or xkb state. */
 int x11_xi2_events(x11_input *in, const xi2_result *r, uint64_t now_ns, plat_event out[2]);

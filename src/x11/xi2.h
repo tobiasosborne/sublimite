@@ -43,8 +43,9 @@ size_t x11_xi2_build_query_device(uint8_t opcode, uint8_t *out, uint16_t devicei
 size_t x11_xi2_build_select_events(uint8_t opcode, uint8_t *out, uint32_t window);
 
 /* Parse a full QueryDevice reply (32-byte header + body); records scroll classes and seeds each axis's history
- * from the ValuatorClass current value. Returns scroll classes found (>=0) or -1 on malformed input. All-or-nothing:
- * on -1 the table in *x is untouched. Never reads out of bounds. */
+ * from the ValuatorClass current value. Sources the reply does not name keep theirs. Returns scroll
+ * classes found (>=0) or -1 on malformed input. All-or-nothing: on -1 the table in *x is untouched. Never reads out
+ * of bounds. */
 int x11_xi2_parse_query_device(xi2 *x, const uint8_t *reply, size_t len);
 typedef struct xi2_result {
     bool device_changed;               /* rescan; affected axes seeded or invalidated */
@@ -59,6 +60,10 @@ typedef struct xi2_result {
     uint32_t buttons;                  /* bit n-1 = button n */
     uint32_t mods;                     /* X modifier mask (effective) | group << 13 */
 } xi2_result;
+
+/* The pointer entered: the totals moved while other windows had it. Until a query, a DeviceChanged or a first
+ * packet gives an axis its base again, it scrolls nothing. */
+void x11_xi2_enter(xi2 *x);
 
 /* Decode one raw generic event. Wire layout is 32 + 4*length bytes; libxcb's xcb_poll_for_event inserts a 4-byte
  * full_sequence after byte 32 of GE events, so pass xcb_layout=true with len = 36 + 4*length for those. Returns
