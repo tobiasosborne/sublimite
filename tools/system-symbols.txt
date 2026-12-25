@@ -77,6 +77,7 @@ inotify_rm_watch       os # end a directory watch at its last hold (os_watch_rem
 listen                 os # listen on a bound local stream endpoint
 lstat                  os # path metadata without following the final symlink
 madvise                os # Linux mapping advice
+mkdir                  os # the application's own data directory
 mmap                   os # create an address space mapping
 munmap                 os # release an address space mapping
 nanosleep              os # relative monotonic sleep
@@ -139,6 +140,7 @@ waitpid                os # reap the reserved child before returning
 # abort and dup lines go when Wave 3 hl supplies a base allocator
 # (docs/decisions/v2-he7.24.md).
 __assert_fail          vendor_ts # upstream <assert.h>: tree-sitter runtime and grammar scanner invariants
+__fprintf_chk          app # app_main: usage and the reason a session ended, before and after the loop
 __fprintf_chk          vendor_ts # fortified fprintf: dot-graph output, allocation-failure message
 __snprintf_chk         vendor_ts # fortified snprintf: ts_subtree_string node names
 __vsnprintf_chk        vendor_ts # fortified vsnprintf: ts_lexer debug log formatting
@@ -153,6 +155,7 @@ fwrite                 vendor_ts # dot-graph string output (fputs lowered by the
 malloc                 vendor_ts # ts_current_malloc default allocator
 realloc                vendor_ts # ts_current_realloc default allocator
 snprintf               vendor_ts # ts_subtree_string node names
+stderr                 app # app_main: as __fprintf_chk
 stderr                 vendor_ts # default dot-graph stream and allocation-failure message
 # config: the harvested TOML parser's float conversion. libm, no kernel
 # entry, but it may set the calling thread's errno, so it is granted to

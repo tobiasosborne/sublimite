@@ -6,10 +6,8 @@
 #include "os/os.h"
 
 #define FONT_SIZE "font.size"
-#define DEFAULT "font size 10 pt"
-#define NOTE_UNREADABLE "config.toml cannot be read: " DEFAULT
-#define NOTE_INVALID "config.toml may hold only font.size, in points above 0: " DEFAULT
-_Static_assert((int)CONFIG_FONT_POINTS == 10, "the notes name the default");
+#define NOTE_UNREADABLE "config.toml cannot be read: font size "
+#define NOTE_INVALID "config.toml may hold only font.size, in points above 0: font size "
 
 /* The parser's room follows from the one setting: one name, and one entry
  * (duplicates and other keys are refused anyway). A page of file (P, 4096)
