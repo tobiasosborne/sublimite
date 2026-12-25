@@ -257,7 +257,9 @@ font_rc font_prepare(base_arena *bank, const font_request *req, const font_limit
     font_face *faces = base_arena_alloc(bank, limits->faces * sizeof *faces, _Alignof(font_face));
     font_rc rc = FONT_CAPACITY;
     if (!owner || !family || !faces) goto fail;
-    *owner = (font_bank){.arena = bank, .latest = family};
+    owner->arena = bank;
+    owner->latest = family;
+    owner->coverage.state = FONT_COVERAGE_UNASKED;
     *family = (font_family){.bank = owner, .limits = *limits, .faces = faces, .sizing = req->sizing};
     font_notice chosen = {FONT_OK, 0};
     font_match match = {0};
@@ -361,6 +363,15 @@ font_rc font_resolve(base_arena *bank, const font_family *loaded, font_key key,
             break;
         }
         tried[attempts++] = plan.query;
+        font_coverage *all = &owner->coverage;
+        if (all->state == FONT_COVERAGE_UNASKED && font_ask_coverage(all, bulk) != FONT_OK) {
+            rc = FONT_CANCELLED;
+            break;
+        }
+        if (all->state == FONT_COVERAGE_KNOWN && !(all->any[plan.query / 8u] >> plan.query % 8u & 1u)) {
+            rc = FONT_MISSING;
+            break;
+        }
         font_match match;
         rc = font_match_scalar(plan.query, key.presentation, bulk, &match);
         if (rc != FONT_OK) break;

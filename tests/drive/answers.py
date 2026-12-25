@@ -22,6 +22,7 @@ from screen import Screen
 
 HOWS = (*KINDS, "close")        # what a question can be about
 REPLACE, DISCARD, NOTHING = "Ctrl+Enter replaces it", "Ctrl+Enter discards", "Ctrl+S asks again"
+HUMAN_S = .2    # (E) a person's quickest reaction to a sight; to read a question takes longer
 
 
 def status(editor):
@@ -29,7 +30,9 @@ def status(editor):
 
 
 def says(editor, *parts):
-    """Waits until the status row holds one of `parts`; the row."""
+    """Waits until the status row holds one of `parts`; the row. A question is then left on the screen
+    for as long as a person needs at least, and until the editor has nothing left to do. The screen has
+    the picture before the editor hears of it, and only a key after that is an answer (v2-34a)."""
     row = ""
 
     def said():
@@ -38,6 +41,9 @@ def says(editor, *parts):
         return any(part in row for part in parts)
 
     need(editor.comes(lambda: editor.alive() and said()), f"the status row says {row!r}, not {' or '.join(parts)!r}")
+    if "Ctrl+Enter" in row:
+        time.sleep(HUMAN_S)
+        editor.idle()
     return row
 
 
@@ -75,10 +81,11 @@ def pressed(editor, chord):
     return row
 
 
-def too_early(editor, act):
+def too_early(editor, act, seen=lambda: None):
     """After `act`, ANSWER is pressed again and again until the question is on the screen: that is, once
     before each step the screen takes. None of them may count. The number of them, and the row at the
-    one that ended the editor or changed the file, or None.
+    one that ended the editor or changed the file, or None. Then `seen()` was done with the question on the
+    screen, before the server took anything from an editor that has just heard of it.
 
     The server and the editor take turns here. While the editor runs, the server keeps what it asks for;
     then the editor stands still, as on a crowded machine, and the server does all that waits and takes
@@ -94,6 +101,7 @@ def too_early(editor, act):
                 return len(rows), rows[-1]
             row = status(editor)
             if "Ctrl+Enter" in row:
+                seen()
                 return len(rows), None
             editor.process.send_signal(signal.SIGSTOP)
             rows.append(row)
@@ -282,14 +290,20 @@ def unseen_question(editor):
         editor.idle()
 
     def back(how):
-        """The window comes back, and ANSWER is pressed until the question shows."""
+        """The window comes back, and ANSWER is pressed until the question shows, and once more at that
+        moment. The editor cannot know yet that this one came after the picture, so it may count or not.
+        If not, the question still stands, and the next one, a person's time later, has to count."""
         def comes():
             editor.window.map()
             editor.focus(True)
 
-        steps, row = too_early(editor, comes)
+        steps, row = too_early(editor, comes, lambda: editor.key(ANSWER))
         if row is None:
-            left(editor, f" after the window came back ({how})")
+            code = editor.ends()
+            need(code in (None, 0), f"ANSWER after the window came back ({how}) ended it with status {code}")
+            if code is None:
+                says(editor, DISCARD)
+                left(editor, f" a person's time after the window came back ({how})")
         else:
             wrong.append(f"{how}: ANSWER counted as the window came back, at press {steps}, when the row said {row!r}")
 

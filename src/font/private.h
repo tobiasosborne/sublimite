@@ -21,9 +21,19 @@ typedef struct font_draw_budget {
     size_t outlines, edges, visits;
 } font_draw_budget;
 
+/* Every character some font of the system has, from one question to
+ * fontconfig (v2-cac). It only spares questions about characters no font has;
+ * fc-match alone chooses a font. UNREADABLE says nothing about any character. */
+typedef enum { FONT_COVERAGE_UNASKED, FONT_COVERAGE_KNOWN, FONT_COVERAGE_UNREADABLE } font_coverage_state;
+typedef struct font_coverage {
+    font_coverage_state state;
+    uint8_t any[0x110000 / 8]; /* one bit for each code point; read only when KNOWN */
+} font_coverage;
+
 typedef struct font_bank {
     base_arena *arena;
     const font_family *latest; /* only the serialized BULK writer reads this */
+    font_coverage coverage;    /* the same writer's */
 } font_bank;
 
 struct font_family {
@@ -51,6 +61,8 @@ typedef struct font_match {
 } font_match;
 
 font_rc font_match_family(font_bytes name, work_ctx *, font_match *);
+/* OK with the state set, or CANCELLED with it left UNASKED. */
+font_rc font_ask_coverage(font_coverage *, work_ctx *);
 font_rc font_match_scalar(uint32_t cp, font_presentation, work_ctx *, font_match *);
 bool font_index(font_bytes decimal, uint32_t *);
 

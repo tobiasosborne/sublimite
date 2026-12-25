@@ -8,6 +8,7 @@ typedef struct charset_reply {
     size_t len;
     uint32_t after; /* Ranges are emitted in ascending order. */
     bool covered, ended;
+    uint8_t *any; /* or NULL: a bit to set for each character of the ranges */
 } charset_reply;
 
 static bool charset_hex(const char *s, size_t n, uint32_t *out)
@@ -43,6 +44,8 @@ static bool charset_feed(charset_reply *state, uint32_t scalar, char ch)
         if (first < state->after || last < first) return false;
         state->after = last + 1;
         state->covered |= scalar >= first && scalar <= last;
+        for (uint32_t cp = first; state->any && cp <= last; ++cp)
+            state->any[cp / 8u] |= (uint8_t)(1u << cp % 8u);
         state->len = 0;
     } else if (ch != '\n' || state->after) {
         return false;
@@ -84,6 +87,12 @@ static bool capture_step(void *opaque, const char *bytes, size_t n)
     return true;
 }
 
+/* Preserve the v1 helper's 30-second elapsed deadline. */
+static uint64_t helper_deadline(void)
+{
+    return os_now_ns() + UINT64_C(30000000000);
+}
+
 static font_rc capture(const char *pattern, uint32_t scalar, work_ctx *worker, char *out, size_t cap)
 {
     const char *format = scalar ? "%{file}\n%{index}\n%{family}\n%{color}\n%{charset}\n" :
@@ -92,8 +101,7 @@ static font_rc capture(const char *pattern, uint32_t scalar, work_ctx *worker, c
     match_reply reply = {.data = out, .cap = cap, .scalar = scalar,
                          .worker = worker, .refusal = FONT_INVALID};
     int status = 0;
-    /* Preserve the v1 helper's 30-second elapsed deadline. */
-    os_err rc = os_run_capture(argv, os_now_ns() + UINT64_C(30000000000), capture_step, &reply, &status);
+    os_err rc = os_run_capture(argv, helper_deadline(), capture_step, &reply, &status);
     if (rc == OS_E_INTR) return reply.refusal;
     if (rc == OS_E_TIMEDOUT) return FONT_LIMIT;
     if (rc == OS_E_NOENT || rc == OS_E_NOTDIR || status) return FONT_MISSING;
@@ -102,6 +110,44 @@ static font_rc capture(const char *pattern, uint32_t scalar, work_ctx *worker, c
     out[reply.used] = '\0';
     if (scalar && !reply.charset.ended) return FONT_INVALID;
     return scalar && !reply.charset.covered ? FONT_MISSING : FONT_OK;
+}
+
+typedef struct list_reply {
+    charset_reply line;
+    work_ctx *worker;
+    bool cancelled, some;
+} list_reply;
+
+static bool list_step(void *opaque, const char *bytes, size_t n)
+{
+    list_reply *reply = opaque;
+    if (reply->worker && work_should_stop(reply->worker)) {
+        reply->cancelled = true;
+        return false;
+    }
+    for (size_t i = 0; i < n; ++i) {
+        charset_reply *line = &reply->line;
+        if (bytes[i] == '\n' && !line->len && !line->after) continue; /* a font without characters */
+        if (!charset_feed(line, 0, bytes[i])) return false;
+        if (!line->ended) continue;
+        *line = (charset_reply){.any = line->any};
+        reply->some = true;
+    }
+    return true;
+}
+
+font_rc font_ask_coverage(font_coverage *coverage, work_ctx *worker)
+{
+    /* Only the charset element: fontconfig then lists equal sets once. */
+    static const char *const argv[] = {"/usr/bin/fc-list", "-f", "%{charset}\n", ":", "charset", NULL};
+    list_reply reply = {.line = {.any = coverage->any}, .worker = worker};
+    int status = 0;
+    memset(coverage->any, 0, sizeof coverage->any);
+    os_err rc = os_run_capture(argv, helper_deadline(), list_step, &reply, &status);
+    if (reply.cancelled) return FONT_CANCELLED;
+    bool whole = rc == OS_OK && !status && reply.some && !reply.line.len && !reply.line.after;
+    coverage->state = whole ? FONT_COVERAGE_KNOWN : FONT_COVERAGE_UNREADABLE;
+    return FONT_OK;
 }
 
 static bool exact_family(const char *list, font_bytes exact)
