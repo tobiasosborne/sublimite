@@ -218,6 +218,7 @@ typedef struct scenario {
     ending how;     /* rejected */
     strike when;    /* displaced */
     bool word;      /* stuck: the user discards */
+    bool linked, edits; /* peer: A has another hard link; A types on, else it is kept and saved */
 } scenario;
 
 /* The text of the save is in a redo that the user gives up while it runs. */
@@ -330,6 +331,48 @@ static void run_displaced(const scenario *s, const char *path, uint32_t turns)
     type(b, 'e');
 }
 
+/* B saves over the inode that A has mapped, under A's own name or another hard
+ * link of it. A's bytes are untouched, so A goes on. */
+static void run_peer(const scenario *s, const char *path, uint32_t turns)
+{
+    (void)turns;
+    char own[256], third[256];
+    REQUIRE(snprintf(own, sizeof own, "%s%s", path, s->linked ? ".link" : "") < (int)sizeof own);
+    REQUIRE(snprintf(third, sizeof third, "%s.third", path) < (int)sizeof third);
+    if (s->linked) REQUIRE(link(path, own) == 0);
+    tab *a = start(A, own), *b = start(B, NULL);
+    const flat whole = out->last[A];
+    change(a, &(edit_splice){9000, 5000, paste, 7}, 1);
+    static flat cut;
+    cut = out->last[A];
+    type(b, 'b');
+    out->armed = 1;
+    REQUIRE(save(b, path, a->key) == SAVECTL_OK);
+    desk_settle(&d);
+    REQUIRE(tab_model(b).outcome == SAVECTL_SAVED && file_is(path, "b", 1));
+
+    if (s->edits) {
+        replay(a, UNDO_REPLAY_UNDO, &whole); /* copies from the displaced file */
+        replay(a, UNDO_REPLAY_REDO, &cut);
+        type(a, 'k');
+        return;
+    }
+    savectl_file_event(a->s);
+    desk_settle(&d);
+    if (s->linked) { /* its own file is what it was, but for the link count */
+        REQUIRE(tab_model(a).phase == SAVECTL_IDLE_CLEAN && file_is(own, disk, sizeof disk));
+    } else {
+        REQUIRE(tab_model(a).phase == SAVECTL_IDLE_CHANGED);
+        REQUIRE(savectl_keep(a->s) == SAVECTL_OK);
+        desk_settle(&d);
+        REQUIRE(tab_model(a).phase == SAVECTL_IDLE_CLEAN && file_is(path, "b", 1));
+    }
+    const char *to = s->linked ? own : third;
+    REQUIRE(save(a, to, s->linked ? a->key : 0) == SAVECTL_OK);
+    desk_settle(&d);
+    REQUIRE(tab_model(a).outcome == SAVECTL_SAVED && file_is(to, cut.at, cut.n) && file_is(path, "b", 1));
+}
+
 /* The rename has happened, another program has taken the name and somebody has
  * written the mapped original in place: no text of the tab can be secured. */
 static void run_stuck(const scenario *s, const char *path, uint32_t turns)
@@ -388,6 +431,10 @@ static const scenario scenarios[] = {
     {.name = "struck-after-begin", .run = run_displaced, .when = AFTER_BEGIN},
     {.name = "struck-after-delete", .run = run_displaced, .when = AFTER_DELETE},
     {.name = "held-by-a-reference", .run = run_displaced, .when = AFTER_REFERENCE},
+    {.name = "peer-edits", .run = run_peer, .edits = true},
+    {.name = "peer-saves", .run = run_peer},
+    {.name = "link-edits", .run = run_peer, .edits = true, .linked = true},
+    {.name = "link-saves", .run = run_peer, .linked = true},
     {.name = "stuck", .run = run_stuck},
     {.name = "stuck-discarded", .run = run_stuck, .word = true},
 };
