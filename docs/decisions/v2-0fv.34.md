@@ -56,11 +56,26 @@ Parts 1 and 2 are complete at commit `b0f70603`. Parts 3 to 5 (recovery, compact
 * **Save** is `file_save_write` on a worker, against the state the file had when it was opened or last saved. When the
   file changed, the worker looks at it again and a request with consent replaces exactly that state. It is never forced,
   so a third change in between is refused again. No journal record tells of the save until savectl does it.
-* **Consent is the same request again, received after an accepted frame that shows the question** (`window_ask`):
-  close over unsaved text, save over another program's change, save over a file whose owner may not write (its mode is
-  kept). A consent holds for what was asked: a file both changed and protected asks twice, and a newer change asks
-  again. The command stream has one parent that decides, so its SAVE agrees to the mode at once. The question lives as long as its message, so any command
-  withdraws it. A held key is one request. Where the text cannot be painted, the window's title is the frame.
+* **The key that asks never answers** (advisor, 2026-12-25; it replaces "the same request again"). Close over unsaved
+  text, save over another program's change and save over a file whose owner may not write (its mode is kept) each ask,
+  and only **Ctrl+Enter**, on either Enter key, answers. Another Ctrl+S, Ctrl+Q or close asks anew, at any speed. A
+  double press, or a held key whose repeat comes as a press after a change of the focus, therefore gives nothing up.
+  * The answer counts when the question was **presented** (render's PRESENTED for the accepted frame that shows it, or a
+    later one) and the key went down after the window learnt that. Before that Ctrl+Enter does nothing: it neither
+    answers, edits nor withdraws. A question whose frame the server discards has to be asked again.
+  * The answer is a fresh press. An Enter key that was down before, with no release told since, does not count, so an
+    Enter released while another window had the focus costs one press more.
+  * It withdraws with its message: Esc, any edit, a caret move by key or click, or another command.
+  * It holds for what was asked: the version of the file that was found (`found`) and no newer one. A file both changed
+    and protected asks twice, and the agreed version stays agreed for the second question only.
+  * Ctrl+Enter is not in `cmd`'s table and means nothing without a question. `app_window` takes "an Enter key" from the
+    table and adds the Ctrl.
+  * Where the text cannot be painted, the window's title is the place of the question; it counts as presented once plat
+    has taken it, since X gives no word on a title.
+  * The row keeps the question before the position and the name. It needs its own length and 5 cells (the name's first
+    cell, the modified mark, three spaces): 71 columns for the longest, 44 for the two others. Narrower, its end is cut.
+  * The command stream has one parent that decides, so its SAVE agrees to the mode at once. A mouse alone cannot
+    discard until the prompt of step 3.
 * **A save asked for while one runs follows it**, without consent, when the first left something unsaved or failed. A
   close that waits, waits for both.
 * **A name without a file is an empty text bound to it**, expected absent; a file that appears first is a change like any

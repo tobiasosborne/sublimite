@@ -67,9 +67,9 @@ typedef enum window_frame {
     FRAME_AGAIN         /* begun, and another is due behind it */
 } window_frame;
 
-/* A question the status row asks: the same request again, received after a
- * frame that shows it was accepted, is the answer. It is withdrawn with its
- * message. */
+/* A question the status row asks. Ctrl+Enter alone answers it, pressed after
+ * the question was presented: the key that asks never answers, however often
+ * it comes. It is withdrawn with its message. */
 typedef enum window_ask {
     ASK_NONE,
     ASK_DISCARD,        /* close over unsaved text */
@@ -81,7 +81,8 @@ typedef enum window_title {
     TITLE_NONE,         /* not told yet */
     TITLE_PLAIN,
     TITLE_MARKED,       /* unsaved text */
-    TITLE_LOST          /* the text cannot be shown, the status row with it */
+    TITLE_LOST,         /* the text cannot be shown, the status row with it */
+    TITLE_ASKS          /* nor can the question */
 } window_title;
 
 typedef enum window_quit {
@@ -145,8 +146,10 @@ struct app_window {
     journal_condition seen_log;
     const char *message;        /* until the next command, or NULL */
     window_ask ask;
-    uint64_t asks, frame_asks;  /* counts questions; the one the begun frame shows, or 0 */
-    uint64_t asked_ns;          /* when a frame with it was accepted, or 0 */
+    uint64_t asks;              /* counts the questions */
+    uint64_t frame_asks, shown_asks, title_asks;    /* the one the begun frame, the accepted one, the title shows, or 0 */
+    uint64_t asked_ns;          /* when it was known to be presented, or 0 */
+    bool enter_down;            /* no release of an Enter key was told since its press */
     unsigned consent;           /* app_consent given since the last other command */
     bool save_due;              /* asked for while a save ran */
     const char *path;           /* as given; NULL once its open has failed */
@@ -205,20 +208,20 @@ static void say(app_window *w, const char *message)
 
 static void ask(app_window *w, window_ask what, const char *question)
 {
-    if (w->ask == what) return;     /* it stands already */
     say(w, question);
     w->ask = what;
     w->asks++;
 }
 
-static void asked(app_window *w)
+/* The window shows question number asks. */
+static void asked(app_window *w, uint64_t asks)
 {
-    if (w->ask != ASK_NONE && !w->asked_ns) w->asked_ns = os_now_ns();
+    if (w->ask != ASK_NONE && asks == w->asks && !w->asked_ns) w->asked_ns = os_now_ns();
 }
 
-static bool consents(const app_window *w, window_ask to, uint64_t received_ns)
+static void withdraw(app_window *w)
 {
-    return w->ask == to && w->asked_ns && received_ns >= w->asked_ns;
+    if (w->ask != ASK_NONE) say(w, NULL);
 }
 
 /* head, the diagnosis' own names, tail. */
@@ -474,6 +477,7 @@ void app_window_change(app_window *w, const app_buffer *b, const edit_change *c)
     w->view.top.byte = viewport_rebase(w->view.top.byte, c->off, c->old_len, c->new_len, false);
     w->preferred = UINT64_MAX;
     act(w, VIEWPORT_FOLLOW, ANSWER_VIEW);
+    withdraw(w);        /* it was asked about another text */
 }
 
 static void text_seek(void *it, uint64_t off) { piece_iter_seek(it, off); }
@@ -650,15 +654,15 @@ static bool unsaved(const app_buffer *b)
     return app_buffer_editing(b) || (edit_read(b->edit, &at), at.content_id != b->saved_id);
 }
 
-static void quit(app_window *w, uint64_t received_ns)
+static void quit(app_window *w, bool discard)
 {
     app *a = w->a;
     if (a->session == SESSION_DRAINING) return;
     if (a->saving.b) {
         w->quit = QUIT_SAVING;
         say(w, "Saving, then closing");
-    } else if (unsaved(live(w)) && !consents(w, ASK_DISCARD, received_ns)) {
-        ask(w, ASK_DISCARD, "Unsaved changes. Save, or close again to discard.");
+    } else if (unsaved(live(w)) && !discard) {
+        ask(w, ASK_DISCARD, "Unsaved changes. Ctrl+Enter discards them and closes, Ctrl+S saves");
     } else {
         app_session_shutdown(a);
     }
@@ -750,27 +754,55 @@ static window_run waits(const app_window *w)
 }
 
 /* A word on its way out counts as a change. */
-static window_run leave(app_window *w, uint64_t received_ns)
+static window_run leave(app_window *w)
 {
     if (w->answer == ANSWER_WALK) return RUN_AGAIN;
-    quit(w, received_ns);
+    quit(w, false);
+    return RUN_DONE;
+}
+
+/* Either Enter key, whatever is held with it. */
+static bool enters(const plat_key *k) { return cmd_key(k->keysym, 0, NULL, 0).id == CMD_NEWLINE; }
+
+/* Ctrl+Enter answers the question that was presented before the key went
+ * down. While one stands that was not, it does nothing at all. */
+static window_run agree(app_window *w, uint64_t received_ns)
+{
+    if (w->ask == ASK_NONE || !w->asked_ns || received_ns < w->asked_ns) return RUN_DONE;
+    window_ask to = w->ask;
+    if (to == ASK_DISCARD) {
+        withdraw(w);
+        quit(w, true);
+        return RUN_DONE;
+    }
+    app_buffer *b = ready(w);
+    if (!b) return waits(w);
+    withdraw(w);
+    w->consent |= to == ASK_REPLACE ? APP_CONSENT_REPLACE : APP_CONSENT_PROTECTED;
+    save(w, b);
     return RUN_DONE;
 }
 
 static window_run key(app_window *w, const plat_event *e)
 {
     const plat_key *k = &e->u.key;
+    if (enters(k)) {
+        /* A key held over a change of the focus comes as a new press. */
+        bool fresh = k->action == PLAT_PRESS && !w->enter_down;
+        unsigned mods = k->mods & ~(unsigned)(PLAT_MOD_CAPS | PLAT_MOD_NUM);
+        window_run r = fresh && mods == PLAT_MOD_CTRL ? agree(w, e->t0_ns) : RUN_DONE;
+        if (r == RUN_AGAIN) return r;
+        w->enter_down = k->action != PLAT_RELEASE;
+    }
     if (k->action == PLAT_RELEASE) return RUN_DONE;
     cmd c = cmd_key(k->keysym, k->mods, k->utf8, k->text == PLAT_TEXT_INLINE ? k->len : 0);
     if (c.id == CMD_NONE) return RUN_DONE;
     /* A held key is one request. */
     if (k->action == PLAT_REPEAT && (c.id == CMD_QUIT || c.id == CMD_SAVE)) return RUN_DONE;
-    if (c.id == CMD_QUIT) return leave(w, e->t0_ns);
+    if (c.id == CMD_QUIT) return leave(w);
     app_buffer *b = ready(w);
     if (!b) return waits(w);
-    if (c.id == CMD_SAVE && consents(w, ASK_REPLACE, e->t0_ns)) w->consent |= APP_CONSENT_REPLACE;
-    else if (c.id == CMD_SAVE && consents(w, ASK_PROTECTED, e->t0_ns)) w->consent |= APP_CONSENT_PROTECTED;
-    else w->consent = APP_CONSENT_NONE;
+    w->consent = APP_CONSENT_NONE;
     w->quit = QUIT_NONE;
     if (w->message) say(w, NULL);
     measure_key(w, e->t0_ns);
@@ -844,7 +876,7 @@ static window_run event(app_window *w, const plat_event *e)
     case PLAT_EV_KEY: return key(w, e);
     case PLAT_EV_BUTTON:
     case PLAT_EV_MOTION: return button(w, e);
-    case PLAT_EV_CLOSE: return leave(w, e->t0_ns);
+    case PLAT_EV_CLOSE: return leave(w);
     case PLAT_EV_SURFACE: case PLAT_EV_EXPOSE: case PLAT_EV_LOST: break;    /* receive's */
     case PLAT_EV_FOCUS: if (!e->u.focused) w->drag = false; break;
     case PLAT_EV_WHEEL: case PLAT_EV_KEYMAP: case PLAT_EV_LEAVE: case PLAT_EV_BLINK:
@@ -1053,7 +1085,6 @@ static void paint(app_window *w)
         case LAYOUT_CONFLICT:
             /* No frame of this text can be painted, one with a message
              * neither: the title tells it. The next key tries again. */
-            if (w->titled == TITLE_LOST) asked(w);  /* and it tells how to close */
             w->lost = true;
             w->a->moved = true;
             w->answer = ANSWER_VIEW;
@@ -1064,7 +1095,7 @@ static void paint(app_window *w)
         switch (r.render) {
         case RENDER_OK:
             measure_submit(w);
-            if (w->frame_asks == w->asks) asked(w);
+            w->shown_asks = w->frame_asks;
             w->lost = false;
             w->tries = 0;
             w->frame = r.retry_pressure || w->frame == FRAME_AGAIN ? FRAME_DUE : FRAME_CLEAN;
@@ -1122,6 +1153,9 @@ static void services(app_window *w)
             if (seen == RENDER_LOST) w->bind_due = true;
             w->a->moved = true;
         }
+        render_counters shown;
+        render_stats(w->render, &shown);
+        if (shown.presentation == RENDER_PRESENTED) asked(w, w->shown_asks);
         if (w->frame == FRAME_CLEAN &&
             (font_async_paint_serial(w->font, w->face.version) != w->ink || pending.recovery ||
              pending.delivery))
@@ -1131,19 +1165,27 @@ static void services(app_window *w)
 
 static void title(app_window *w, const app_buffer *b)
 {
-    window_title want = w->lost ? TITLE_LOST : unsaved(b) ? TITLE_MARKED : TITLE_PLAIN;
-    if (want == w->titled) return;
+    window_title want = w->lost ? w->ask != ASK_NONE ? TITLE_ASKS : TITLE_LOST
+                                : unsaved(b) ? TITLE_MARKED : TITLE_PLAIN;
+    if (want == w->titled && (want != TITLE_ASKS || w->title_asks == w->asks)) return;
     plat_window_cmd c = { .op = PLAT_TITLE };
     switch (want) {
     case TITLE_NONE:
     case TITLE_PLAIN: c.u.title = w->title + sizeof TITLE_MARK - 1u; break;
     case TITLE_MARKED: c.u.title = w->title; break;
     case TITLE_LOST:
-        c.u.title = "The file was changed by another program: its text cannot be shown or saved. "
-                    "Close, and close again if asked";
+        c.u.title = "The file was changed by another program: its text cannot be shown or saved";
+        break;
+    case TITLE_ASKS:
+        c.u.title = w->ask == ASK_DISCARD ? "Unsaved changes, and the file was changed by another program: they cannot be "
+                                            "shown or saved. Ctrl+Enter discards them and closes" : w->message;
         break;
     }
-    if (plat_window(w->plat, &c).code == PLAT_OK) w->titled = want;
+    if (plat_window(w->plat, &c).code == PLAT_OK) {
+        w->titled = want;
+        w->title_asks = want == TITLE_ASKS ? w->asks : 0;
+        asked(w, w->title_asks);
+    }
     else w->a->moved = true;    /* the window's thread is at the one before */
 }
 
@@ -1179,10 +1221,10 @@ static void outcomes(app_window *w, app_buffer *b)
     case APP_SAVE_SAVED: say(w, "Saved"); break;
     case APP_SAVE_CHANGED:
         w->consent = APP_CONSENT_NONE;  /* what was agreed to is gone */
-        ask(w, ASK_REPLACE, "The file changed on disk. Save again to replace it");
+        ask(w, ASK_REPLACE, "Changed on disk. Ctrl+Enter replaces it");
         break;
     case APP_SAVE_PROTECTED:
-        ask(w, ASK_PROTECTED, "The file is write-protected. Save again to replace it");
+        ask(w, ASK_PROTECTED, "Write-protected. Ctrl+Enter replaces it");
         break;
     case APP_SAVE_FAILED:
         if (b->save_why.native == OS_E_NOENT) say(w, "Not saved: its directory does not exist");
@@ -1191,7 +1233,7 @@ static void outcomes(app_window *w, app_buffer *b)
     }
     if (w->quit == QUIT_SAVING) {
         w->quit = QUIT_NONE;
-        if (b->save == APP_SAVE_SAVED) quit(w, 0);
+        if (b->save == APP_SAVE_SAVED) quit(w, false);
     }
 }
 
