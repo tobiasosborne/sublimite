@@ -301,7 +301,7 @@ $(B)/rel/bench/edit_bench: $(B)/rel/bench/edit_bench.o $(call libs_of,rel,L2 L1 
 
 # The minimal application (v2-0fv.34): the faults and gates of
 # tests/support/app_script.h. No archive holds any of them.
-APP_TEST_SUITES := app_test app_save_test app_session_test app_cuts_test law2_app_test
+APP_TEST_SUITES := app_test app_save_test app_session_test app_cuts_test app_review_test law2_app_test
 APP_TEST_OBJS := tests/support/app_faults.o
 APP_TEST_WRAPS := app_step os_file_pread os_file_sync_data os_file_sync os_dir_sync os_rename_at os_file_pwrite_once os_path_canonical file_open_begin \
                   journal_recover journal_reconcile os_file_write

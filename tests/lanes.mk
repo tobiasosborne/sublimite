@@ -41,6 +41,7 @@ tests/app_caret_test.c := san
 tests/app_conn_test.c := san
 tests/app_cuts_test.c := san
 tests/app_paint_test.c := san tsan
+tests/app_review_test.c := san
 tests/app_save_test.c := san
 tests/app_session_test.c := san tsan
 tests/app_stream_test.c := san
