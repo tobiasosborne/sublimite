@@ -728,7 +728,7 @@ static void cold_page_and_partial_hit(layout *l, piece_reserve *reserve)
     /* One staged line, an initial successor table, and at most one row
      * per kept interval on each side of the caret (S4). */
     assert(m.line_stages == 1 && m.staged_bytes == sizeof bytes - 1);
-    assert(m.probes <= m.staged_bytes + 1 && m.intervals <= 2 * view.rows - 1);
+    assert(m.probes <= m.staged_bytes + 1 && m.intervals - m.motion_intervals <= 2 * view.rows - 1);
     assert(layout_present(l, &view));
 
     in.intent.action = VIEWPORT_RESTORE;

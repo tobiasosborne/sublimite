@@ -34,18 +34,23 @@ typedef struct cluster {
     bool blank;
 } cluster;
 
+typedef struct row_start {
+    uint32_t unit, draw;
+} row_start;
+
 typedef struct display_line {
     uint8_t *bytes;
     cluster *units;
+    row_start *starts;
     uint64_t byte, end, next, lo, hi;
-    uint32_t count, offset, leading;
+    uint32_t count, offset, leading, rows, indent;
     size_t paid;
     utf8_cseg segment;
-    bool ready, synthetic, newline, full, next_synthetic;
+    bool ready, synthetic, newline, full, planned, next_synthetic;
 } display_line;
 
 typedef struct entry {
-    uint32_t next, draw, depth, target, jump;
+    uint32_t next, draw;
 } entry;
 
 typedef struct row_plan {
@@ -85,14 +90,11 @@ typedef struct load_cursor {
     uint8_t halo[2 * HALO];
 } load_cursor;
 
-typedef enum { TABLE_IDLE, TABLE_PREP, TABLE_FIT, TABLE_FIRST, TABLE_DEPTH, TABLE_READY } table_phase;
+typedef enum { TABLE_IDLE, TABLE_PREP, TABLE_FIT, TABLE_FIRST, TABLE_STARTS } table_phase;
 typedef struct row_table {
     display_line *line;
     table_phase phase;
     uint32_t index, right;
-    uint64_t target;
-    uint32_t indent, jump_depth, jump_at;
-    bool trailing;
 } row_table;
 
 typedef enum { PH_IDLE, PH_MOTION, PH_BAND, PH_PLACE, PH_REVEAL, PH_RANK, PH_EMIT,
@@ -222,7 +224,8 @@ layout_result layout_open(base_arena *arena, layout_limits limits, work_pool *re
         display_line *data = &l->lines[i];
         data->bytes = PREPAY(arena, VIEWPORT_DISPLAY_MAX, uint8_t);
         data->units = PREPAY(arena, VIEWPORT_DISPLAY_MAX + 1, cluster);
-        if (!data->bytes || !data->units)
+        data->starts = PREPAY(arena, VIEWPORT_DISPLAY_MAX, row_start);
+        if (!data->bytes || !data->units || !data->starts)
             goto shortage;
     }
     *out = l;
@@ -506,7 +509,7 @@ static display_line *load_line(layout *l, uint64_t t, bool known, bool synthetic
         l->replacement = 1 - l->replacement;
         if (l->table.line == d)
             l->table = (row_table){0};
-        *d = (display_line){.bytes = d->bytes, .units = d->units};
+        *d = (display_line){.bytes = d->bytes, .units = d->units, .starts = d->starts};
         *c = (load_cursor){.line = d, .target = t, .scan = t,
                            .grid = t - t % GRID, .phase = LOAD_REVERSE};
         if (c->grid == l->length && c->grid)
@@ -652,20 +655,21 @@ static bool summaries(layout *l, display_line *d, uint64_t column, uint64_t byte
     return true;
 }
 
-static row_plan plan_at(const layout *l, const display_line *d, uint32_t i)
+static row_plan plan_at(const layout *l, const display_line *d, uint32_t row)
 {
     const cluster *u = d->units;
-    uint32_t j = l->wrap ? l->entries[i].next : d->count;
-    bool last = j >= d->count;
+    uint32_t i = l->wrap ? d->starts[row].unit : 0;
+    bool last = row + 1 == d->rows;
+    uint32_t j = last ? d->count : d->starts[row + 1].unit;
     row_plan r = {
         .cert = {.byte = d->byte + u[i].byte, .end = last ? d->end : d->byte + u[j].byte,
                  .next = last ? d->next : d->byte + u[j].byte,
                  .line_start = d->byte, .col = u[i].col,
-                 .end_column = d->full ? u[j > d->count ? d->count : j].col : UINT64_MAX,
-                 .indent = i ? l->table.indent : 0,
+                 .end_column = d->full ? u[j].col : UINT64_MAX,
+                 .indent = i ? d->indent : 0,
                  .newline = last && d->newline, .continuation = i != 0, .approximate = d->synthetic},
         .lo = d->lo, .hi = d->hi, .next_synthetic = d->next_synthetic,
-        .draw = l->wrap ? d->byte + u[l->entries[i].draw].byte : d->end
+        .draw = l->wrap ? d->byte + u[d->starts[row].draw].byte : d->end
     };
     return r;
 }
@@ -692,22 +696,25 @@ static void breaker(layout *l, uint32_t i, uint32_t right, uint32_t width)
 
 /* A monotone fitting edge for all continuation starts, then the wider
  * first row. No hypothetical successor ever materializes a row. */
-static bool table(layout *l, display_line *d, uint64_t target, bool trailing, size_t *credit)
+static bool plan_line(layout *l, display_line *d, size_t *credit)
 {
+    if (!d)
+        return false;
+    if (!l->wrap) {
+        d->rows = 1;
+        return true;
+    }
+    if (d->planned)
+        return true;
+    if (!summaries(l, d, UINT64_MAX, 0, credit))
+        return false;
     row_table *p = &l->table;
     if (p->line != d) {
-        *p = (row_table){.line = d, .phase = TABLE_PREP, .index = d->count,
-                         .indent = (uint32_t)minimum(d->units[d->leading].col,
-                                                    l->wrap > 2 ? l->wrap / 2 : 0)};
+        *p = (row_table){.line = d, .phase = TABLE_PREP, .index = d->count};
+        d->indent = (uint32_t)minimum(d->units[d->leading].col, l->wrap > 2 ? l->wrap / 2 : 0);
     }
-    if (p->phase == TABLE_READY && (p->target != target || p->trailing != trailing)) {
-        p->index = d->count ? d->count : 1;
-        p->phase = TABLE_DEPTH;
-    }
-    p->target = target;
-    p->trailing = trailing;
     cluster *u = d->units;
-    while (*credit && p->phase != TABLE_READY) {
+    while (*credit && !d->planned) {
         --*credit;
         switch (p->phase) {
         case TABLE_PREP:
@@ -729,10 +736,10 @@ static bool table(layout *l, display_line *d, uint64_t target, bool trailing, si
             }
             if (p->right < p->index)
                 p->right = p->index;
-            if (p->right < d->count && u[p->right + 1].col - u[p->index].col <= l->wrap - p->indent) {
+            if (p->right < d->count && u[p->right + 1].col - u[p->index].col <= l->wrap - d->indent) {
                 ++p->right;
             } else {
-                breaker(l, p->index, p->right, l->wrap - p->indent);
+                breaker(l, p->index, p->right, l->wrap - d->indent);
                 ++p->index;
             }
             break;
@@ -742,50 +749,39 @@ static bool table(layout *l, display_line *d, uint64_t target, bool trailing, si
                 break;
             }
             breaker(l, 0, p->right, l->wrap);
-            p->index = d->count ? d->count : 1;
-            l->entries[p->index] = (entry){.target = UINT32_MAX};
-            p->phase = TABLE_DEPTH;
+            p->index = 0;
+            p->phase = TABLE_STARTS;
             break;
-        case TABLE_DEPTH: {
+        case TABLE_STARTS: {
             METER(l, plan_visits, 1);
-            uint32_t i = --p->index;
-            entry *at = &l->entries[i];
-            entry after = l->entries[at->next];
-            at->depth = after.depth + 1;
-            uint64_t start = d->byte + u[i].byte;
-            uint64_t end = at->next < d->count ? d->byte + u[at->next].byte : d->next;
-            bool shared = at->next < d->count || d->end == d->next;
-            at->target = target >= start && (target < end || (trailing && shared && target == end))
-                ? at->depth : after.target;
-            if (!i)
-                p->phase = TABLE_READY;
+            uint32_t i = p->index;
+            d->starts[d->rows++] = (row_start){i, l->entries[i].draw};
+            p->index = l->entries[i].next;
+            d->planned = p->index >= d->count;
             break;
         }
-        case TABLE_IDLE: case TABLE_READY:
+        case TABLE_IDLE:
             break;
         }
     }
-    return p->phase == TABLE_READY;
+    return d->planned;
 }
 
-static bool jump(layout *l, uint32_t depth, uint32_t *index, size_t *credit)
+/* Index lookup touches starts only. It never forms offscreen certificates. */
+static uint32_t row_index(const layout *l, const display_line *d, uint64_t byte, bool trailing)
 {
-    row_table *p = &l->table;
-    if (p->jump_depth != depth) {
-        p->jump_depth = depth;
-        p->jump_at = p->line->count ? p->line->count : 1;
+    if (!l->wrap)
+        return 0;
+    uint64_t at = byte - (trailing && byte > d->byte);
+    uint32_t lo = 0, hi = d->rows;
+    while (lo + 1 < hi) {
+        uint32_t mid = lo + (hi - lo) / 2;
+        if (d->byte + d->units[d->starts[mid].unit].byte <= at)
+            lo = mid;
+        else
+            hi = mid;
     }
-    while (p->jump_at && *credit) {
-        --*credit;
-        METER(l, plan_visits, 1);
-        entry *at = &l->entries[--p->jump_at];
-        if (at->depth >= depth)
-            at->jump = at->depth == depth ? p->jump_at : l->entries[at->next].jump;
-    }
-    if (p->jump_at)
-        return false;
-    *index = l->entries[0].jump;
-    return true;
+    return lo;
 }
 
 static display_line *owning_line(layout *l, uint64_t point, bool trailing, size_t *credit)
@@ -873,19 +869,11 @@ static viewport_progress row_query(layout *l, const viewport_request *q, size_t 
             display_line *d = boundary
                 ? load_line(l, p->byte, p->known, p->synthetic, credit)
                 : owning_line(l, p->byte, p->trailing, credit);
-            if (!d)
+            if (!plan_line(l, d, credit))
                 return VP_MORE;
-            uint32_t rows = 1, depth = 1, i = 0;
-            if (l->wrap) {
-                uint64_t target = boundary && p->backward ? d->end : p->byte;
-                if (!summaries(l, d, UINT64_MAX, 0, credit) ||
-                    !table(l, d, target, p->trailing, credit))
-                    return VP_MORE;
-                rows = l->entries[0].depth;
-                depth = boundary ? (p->backward ? 1 : rows) : l->entries[0].target;
-                ASSERT(depth <= rows);
-            }
-            uint32_t available = p->backward ? rows - depth : depth - 1;
+            uint32_t i = boundary ? (p->backward ? d->rows - 1 : 0)
+                                  : row_index(l, d, p->byte, p->trailing);
+            uint32_t available = p->backward ? i : d->rows - i - 1;
             if (p->distance > available && (p->backward ? d->byte != 0 : d->next != UINT64_MAX)) {
                 if (!*credit)
                     return VP_MORE;
@@ -898,13 +886,13 @@ static viewport_progress row_query(layout *l, const viewport_request *q, size_t 
                 break;
             }
             uint32_t delta = (uint32_t)minimum(p->distance, available);
-            depth = p->backward ? depth + delta : depth - delta;
-            if (l->wrap && depth != rows && !jump(l, depth, &i, credit))
-                return VP_MORE;
+            i = p->backward ? i - delta : i + delta;
             if (!*credit)
                 return VP_MORE;
             --*credit;
             p->plan = plan_at(l, d, i);
+            METER(l, intervals, 1);
+            METER(l, motion_intervals, 1);
             p->phase = PORT_PROJECT;
             break;
         }
@@ -973,6 +961,8 @@ static viewport_progress provider(void *ctx, const viewport_request *q, size_t *
     case VP_NEIGHBOR:
         if (l->port.phase == PORT_IDLE && warm_neighbor(l, q, e)) {
             --*credit;
+            METER(l, intervals, 1);
+            METER(l, motion_intervals, 1);
             return VP_DONE;
         }
         return row_query(l, q, credit, e);
@@ -1001,27 +991,20 @@ static viewport_progress provider(void *ctx, const viewport_request *q, size_t *
     return VP_MORE;
 }
 
-/* Retain a contiguous band. The first jump lands on the retained suffix,
- * and only its actual row intervals are enumerated. */
-static bool band_group(layout *l, display_line *d, uint32_t depth, uint32_t at,
+/* Only the retained band needs actual row intervals. */
+static bool band_group(layout *l, display_line *d, uint32_t row, uint32_t at,
                        uint32_t n, size_t *credit)
 {
     if (!l->group_active) {
-        uint32_t index = 0;
-        if (l->wrap && depth != l->entries[0].depth && !jump(l, depth, &index, credit))
-            return false;
-        l->group_index = index;
+        l->group_index = row;
         l->group_at = at;
         l->group_end = at + n;
         l->group_active = true;
     }
     while (*credit && l->group_at < l->group_end) {
         --*credit;
-        uint32_t i = l->group_index;
-        l->band[l->group_at++] = plan_at(l, d, i);
+        l->band[l->group_at++] = plan_at(l, d, l->group_index++);
         METER(l, intervals, 1);
-        if (l->wrap)
-            l->group_index = l->entries[i].next;
     }
     if (l->group_at != l->group_end)
         return false;
@@ -1050,20 +1033,17 @@ static bool make_band(layout *l, size_t *credit)
     uint32_t radius = l->frame.layout_rows - 1;
     bool trailing = l->band_follow && l->answer.top.visual_end;
     display_line *d;
-    uint32_t before, after, rows, depth;
+    uint32_t before, after, row;
     while (*credit) {
         switch (l->band_phase) {
         case BAND_TARGET:
             d = owning_line(l, l->band_point, trailing, credit);
-            if (!d || (l->wrap && (!summaries(l, d, UINT64_MAX, 0, credit) ||
-                                  !table(l, d, l->band_point, trailing, credit))))
+            if (!plan_line(l, d, credit))
                 return false;
-            rows = l->wrap ? l->entries[0].depth : 1;
-            depth = l->wrap ? l->entries[0].target : 1;
-            ASSERT(depth <= rows);
-            before = (uint32_t)minimum(rows - depth, radius);
-            after = (uint32_t)minimum(depth - 1, radius);
-            if (!band_group(l, d, depth + before, l->middle - before, before + 1 + after, credit))
+            row = row_index(l, d, l->band_point, trailing);
+            before = (uint32_t)minimum(row, radius);
+            after = (uint32_t)minimum(d->rows - row - 1, radius);
+            if (!band_group(l, d, row - before, l->middle - before, before + 1 + after, credit))
                 return false;
             l->first = l->middle - before;
             l->last = l->middle + 1 + after;
@@ -1076,12 +1056,10 @@ static bool make_band(layout *l, size_t *credit)
                 break;
             }
             d = load_line(l, r.cert.next, true, r.next_synthetic, credit);
-            if (!d || (l->wrap && (!summaries(l, d, UINT64_MAX, 0, credit) ||
-                                  !table(l, d, d->byte, false, credit))))
+            if (!plan_line(l, d, credit))
                 return false;
-            rows = l->wrap ? l->entries[0].depth : 1;
-            after = (uint32_t)minimum(rows, l->middle + 1 + radius - l->last);
-            if (!band_group(l, d, rows, l->last, after, credit))
+            after = (uint32_t)minimum(d->rows, l->middle + 1 + radius - l->last);
+            if (!band_group(l, d, 0, l->last, after, credit))
                 return false;
             l->last += after;
             break;
@@ -1094,12 +1072,10 @@ static bool make_band(layout *l, size_t *credit)
                 break;
             }
             d = load_line(l, r.cert.byte - 1, false, false, credit);
-            if (!d || (l->wrap && (!summaries(l, d, UINT64_MAX, 0, credit) ||
-                                  !table(l, d, d->end, true, credit))))
+            if (!plan_line(l, d, credit))
                 return false;
-            rows = l->wrap ? l->entries[0].depth : 1;
-            before = (uint32_t)minimum(rows, need - (l->middle - l->first));
-            if (!band_group(l, d, before, l->first - before, before, credit))
+            before = (uint32_t)minimum(d->rows, need - (l->middle - l->first));
+            if (!band_group(l, d, d->rows - before, l->first - before, before, credit))
                 return false;
             l->first -= before;
             break;
