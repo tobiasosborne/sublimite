@@ -257,12 +257,19 @@ $(foreach c,rel san tsan,$(eval $(B)/$(c)/tests/find_bench_test: $(B)/$(c)/bench
 LDFLAGS_undo_test := -Wl,--wrap=os_vm_reserve,--wrap=os_vm_release,--wrap=os_fault_poll,--wrap=piece_replace_spans,--wrap=piece_replace,--wrap=piece_span_nl_join
 $(foreach c,rel san tsan,$(eval $(B)/$(c)/tests/undo_test: $(B)/$(c)/src/piece/piece_test_hooks.o))
 # EDIT-CORE links the flat runtime only into its suites and benchmark.
-EDIT_TEST_WRAPS := os_vm_reserve piece_snapshot_take piece_reclaim piece_lines_resolve piece_replenish undo_maintain
+EDIT_TEST_WRAPS := os_vm_reserve piece_snapshot_take piece_reclaim piece_lines_resolve piece_replenish undo_maintain \
+                   journal_command_abort piece_snapshot_release undo_abort os_vm_release
 LDFLAGS_edit_test := $(foreach s,$(EDIT_TEST_WRAPS),-Wl,--wrap=$(s))
 $(foreach c,rel san tsan,$(eval $(B)/$(c)/tests/edit_test: $(B)/$(c)/tests/support/edit_journal.o $(B)/$(c)/src/piece/piece_test_hooks.o $(B)/$(c)/src/edit/edit_test_hooks.o))
-$(B)/rel/tests/law2_edit_test: $(B)/rel/tests/support/edit_journal.o
+# The double beside the writer: edit's calls are wrapped and made on both.
+EDIT_DOUBLE_WRAPS := journal_state journal_range_allowed journal_request_result journal_request_release \
+                     $(addprefix journal_command_,begin payload member abort final) os_file_pwrite_once os_file_sync_data
+LDFLAGS_edit_double_test := $(foreach s,$(EDIT_DOUBLE_WRAPS),-Wl,--wrap=$(s))
+$(foreach c,rel san tsan,$(eval $(B)/$(c)/tests/edit_double_test: $(B)/$(c)/tests/support/edit_journal_test_hooks.o))
+# Law 2 runs on the writer itself.
+LDFLAGS_law2_edit_test := $(foreach s,os_vm_reserve os_file_pwrite_once journal_command_begin journal_command_abort,-Wl,--wrap=$(s))
 $(B)/fuzz/edit_fuzz: $(B)/fuzz/tests/support/edit_journal.o
-$(B)/rel/bench/edit_bench: $(B)/rel/bench/edit_bench.o $(B)/rel/tests/support/edit_journal.o $(call libs_of,rel,L2 L1 L0)
+$(B)/rel/bench/edit_bench: $(B)/rel/bench/edit_bench.o $(call libs_of,rel,L2 L1 L0)
 	$(CC_RELEASE) $(REL_F) -pthread $^ $(LDLIBS) -o $@
 
 # The minimal application (v2-0fv.34): its core, the doubles, and the faults

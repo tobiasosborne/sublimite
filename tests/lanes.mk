@@ -40,6 +40,7 @@ tests/app_test.c := san tsan
 tests/base_test.c := san tsan
 tests/config_toml_test.c := san
 tests/dnd_test.c := san
+tests/edit_double_test.c := san tsan
 tests/edit_test.c := san tsan
 tests/file_test.c := san tsan
 tests/find_bench_test.c := san
