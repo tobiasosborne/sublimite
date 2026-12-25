@@ -360,6 +360,21 @@ static void barriers(void)
     client_quit(&c);
 }
 
+/* A text left for a file that cannot be opened still gets to the disk. */
+static void barrier_left(void)
+{
+    client c;
+    client_paths(&c, "barrier_left");
+    client_start(&c);
+    (void)open_new(&c);
+    uint64_t synced = atomic_load(&script->syncs);
+    (void)hear(&c, ask(&c, "TYPE %s", "x"), "APPLY");
+    (void)hear(&c, ask(&c, "OPEN %s", client_file(&c, "none.txt")), "REFUSED");
+    CHECK(atomic_load(&script->syncs) == synced);
+    until(&script->syncs, synced + 1);
+    client_quit(&c);
+}
+
 /* A torn record: nothing is acknowledged before the image holds it whole. */
 static void torn(void)
 {
@@ -455,6 +470,7 @@ int main(int argc, char **argv)
         { "edits", edits }, { "membership", membership }, { "slow_open", slow_open },
         { "twin_opens", twin_opens }, { "caret", caret }, { "bad_requests", bad_requests },
         { "mapped", mapped }, { "full_fifo", full_fifo }, { "sleeping", sleeping }, { "barriers", barriers },
+        { "barrier_left", barrier_left },
         { "torn", torn },
     };
     app_script_map();

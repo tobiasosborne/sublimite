@@ -9,8 +9,6 @@
 #define UNDO_RECORDS 1u
 /* (G) A slice of replay per turn, the pool's own between-callback budget. */
 #define REPLAY_SLICE_NS WORK_DRAIN_BUDGET_NS
-/* (G) edit.h: the first nonzero identity of an incarnation. */
-#define FIRST_ID UINT64_C(1)
 
 /* ---- the index ----------------------------------------------------------- */
 
@@ -21,7 +19,7 @@ app_buffer *app_buffer_find(app *a, uint64_t owner)
     return b;
 }
 
-static app_buffer *entry_new(app *a)
+app_buffer *app_buffer_new(app *a)
 {
     app_buffer *b = base_pool_get(&a->entries);
     if (!b) return NULL;
@@ -47,20 +45,46 @@ void app_buffer_remove(app_buffer *b)
     a->moved = true;
 }
 
+bool app_buffer_draft(const app_buffer *b)
+{
+    return b->state == BUF_OPENING && b->open == OPEN_DRAFT;
+}
+
+bool app_buffer_unsaved(const app_buffer *b)
+{
+    edit_boundary at;
+    if (!b->edit) return false;
+    return app_buffer_editing(b) || (edit_read(b->edit, &at), at.content_id != b->saved_id);
+}
+
+/* An open that can still end well, or a text to be kept. */
+static bool open_stands(const app_buffer *b)
+{
+    switch (b->open) {
+    case OPEN_FAILED: return false;
+    case OPEN_ACQUIRE: case OPEN_REGISTER: case OPEN_DECLARE: case OPEN_BASE: case OPEN_TARGET:
+    case OPEN_LISTED: case OPEN_SETTLE: case OPEN_DRAFT: break;
+    }
+    return true;
+}
+
 bool app_buffer_member(const app_buffer *b)
 {
+    if (b->omitted) return false;
     switch (b->state) {
     case BUF_LIVE: return true;
     case BUF_CLOSING: return b->close == CLOSE_SETTLE;
     case BUF_OPENING: break;
     }
     switch (b->open) {
-    case OPEN_LISTED: return true;
+    case OPEN_LISTED:
+    case OPEN_SETTLE:
+    case OPEN_DRAFT: return true;
     case OPEN_ACQUIRE:
     case OPEN_REGISTER:
     case OPEN_DECLARE:
     case OPEN_BASE:
-    case OPEN_TARGET:
+    case OPEN_TARGET: return b->was != 0;
     case OPEN_FAILED: break;
     }
     return false;
@@ -73,6 +97,16 @@ static void activate(app *a, app_buffer *b)
     a->active = b;
     a->active_state = b ? ACTIVE_BUFFER : ACTIVE_NONE;
     if (b) b->maintain_due = true;
+}
+
+/* The nearest text to the other side of b, or NULL. */
+static app_buffer *neighbour(const app_buffer *b)
+{
+    app_buffer *to = b->next;
+    while (to && (to->state == BUF_CLOSING || app_buffer_draft(to))) to = to->next;
+    if (!to) to = b->prev;
+    while (to && (to->state == BUF_CLOSING || app_buffer_draft(to))) to = to->prev;
+    return to;
 }
 
 app_result app_buffers_select(app *a, uint64_t owner)
@@ -323,7 +357,9 @@ static void open_fail(app_buffer *b, app_diagnosis why)
     b->why = why;
     b->open = OPEN_FAILED;
     app_send_refused(a, &b->call, why);
-    if (a->active == b) {
+    if (a->active == b && (b->was || b->handed) && neighbour(b)) {
+        activate(a, neighbour(b));      /* the text shown before is still there */
+    } else if (a->active == b) {
         a->active = NULL;
         a->active_state = ACTIVE_OPEN_FAILED;
         a->active_why = why;
@@ -334,7 +370,7 @@ static void open_fail(app_buffer *b, app_diagnosis why)
 void app_buffers_abandon_opens(app *a, app_diagnosis why)
 {
     for (app_buffer *b = a->first; b; b = b->next)
-        if (b->state == BUF_OPENING && b->open < OPEN_FAILED) open_fail(b, why);
+        if (b->state == BUF_OPENING && !b->kept && open_stands(b)) open_fail(b, why);
 }
 
 static void acquire(app_buffer *b)
@@ -361,9 +397,10 @@ static void acquire(app_buffer *b)
 
 app_result app_buffers_open(app *a, const char *path)
 {
-    app_buffer *b = entry_new(a);
+    app_buffer *b = app_buffer_new(a);
     if (!b) return app_refuse_app(APP_ERR_CAPACITY);
     b->state = BUF_OPENING;
+    b->found_id = b->saved_id = APP_FIRST_ID;
     if (path) {
         size_t n = strlen(path);
         ASSERT(n < sizeof b->open_path);
@@ -425,7 +462,7 @@ static app_buffer *open_twin(const app_buffer *b, const char *path, const file_e
 {
     for (app_buffer *e = b->a->first; e; e = e->next) {
         if (e == b || !e->binding.path[0]) continue;
-        if (e->state == BUF_OPENING && e->open >= OPEN_FAILED) continue;
+        if (e->state == BUF_OPENING && (!open_stands(e) || e->open == OPEN_DRAFT)) continue;
         if (strcmp(e->binding.path, path) == 0) return e;
         if (is->presence == FILE_PRESENT && e->binding.expectation.presence == FILE_PRESENT &&
             os_identity_equal(&is->stat.id, &e->binding.expectation.stat.id)) return e;
@@ -515,17 +552,25 @@ static app_diagnosis construct(app_buffer *b)
     bool mapped = piece_view_backing(piece_tree_view(b->tree)) != NULL;
     edit_options eo = { .tree = b->tree, .journal = a->log, .buffer_id = b->owner,
                         .history_cap_bytes = undo_default_cap_bytes(),
-                        .validate = file_backing_validate, .current_id = FIRST_ID,
-                        .saved_id = FIRST_ID, .original_generation = mapped ? b->origin : 0 };
+                        .validate = file_backing_validate, .current_id = b->found_id,
+                        .saved_id = b->saved_id, .original_generation = mapped ? b->key : 0 };
     edit_result r = edit_create(&b->edit, &eo);
     if (r != EDIT_OK) return app_why(APP_ORIGIN_EDIT, (int)r);
-    b->saved_id = FIRST_ID;
     b->rank_serial = 1;
     b->maintain_due = true;
     b->counting = mapped ? COUNT_DUE : COUNT_NONE;
-    b->key = b->origin;
-    b->leans = b->origin != 0;
-    (void)app_save_attach(b);   /* a refusal is told by the save, which asks again */
+    b->leans = b->binding.path[0] && b->binding.expectation.presence == FILE_PRESENT;
+    if (!b->ctl) (void)app_save_attach(b);  /* a refusal is told by the save, which asks again */
+    edit_boundary at;
+    edit_read(b->edit, &at);
+    const piece_view *v = piece_snapshot_view(at.snapshot);
+    uint64_t n = piece_length(v);
+    edit_selection *s = &b->view_due;
+    at.selection.active = (edit_selection){ app_caret_snap(v, s->cursor < n ? s->cursor : n),
+                                            app_caret_snap(v, s->anchor < n ? s->anchor : n) };
+    r = edit_select(b->edit, at.selection);
+    ASSERT(r == EDIT_OK);
+    b->view = at.selection.active;
     return app_why(APP_ORIGIN_NONE, 0);
 }
 
@@ -587,6 +632,7 @@ static void open_service(app_buffer *b)
     size_t n = 0;
     app_diagnosis why;
     journal_codec_err encoded;
+    if (a->session == SESSION_RECOVERING) return;   /* the journal has no owner to give yet */
     if (b->open != OPEN_ACQUIRE && b->open != OPEN_FAILED) (void)file_retire(b);
     switch (b->open) {
     case OPEN_ACQUIRE:
@@ -601,6 +647,7 @@ static void open_service(app_buffer *b)
             open_fail(b, app_why(APP_ORIGIN_JOURNAL, (int)e));
             return;
         }
+        b->key = b->origin;
         b->open = OPEN_DECLARE;
         a->moved = true;
         return;
@@ -608,7 +655,7 @@ static void open_service(app_buffer *b)
     case OPEN_DECLARE:
         if (!open_step_done(b)) return;
         encoded = journal_base_encode(a->payload, sizeof a->payload, &n,
-                                      &(journal_base){ b->origin, FIRST_ID });
+                                      &(journal_base){ b->origin, APP_FIRST_ID });
         ASSERT(encoded == JOURNAL_CODEC_OK);
         open_record(b, JOURNAL_REC_BASE, n, OPEN_BASE);
         return;
@@ -629,6 +676,7 @@ static void open_service(app_buffer *b)
             return;
         }
         b->open = OPEN_LISTED;
+        b->was = 0;
         b->listed = app_tabs_change(a);
         return;
     case OPEN_LISTED:
@@ -637,10 +685,62 @@ static void open_service(app_buffer *b)
         app_send_owner(a, &b->call, "OPENED", b->owner);
         a->moved = true;
         return;
+    case OPEN_SETTLE:
+        if (b->pending) why = app_save_attach(b);
+        else why = app_why(APP_ORIGIN_NONE, 0);
+        if (why.origin == APP_ORIGIN_NONE) {
+            if (app_save_settle(b).status == APP_WAIT) return;
+            why = construct(b);
+        }
+        if (why.origin != APP_ORIGIN_NONE) {
+            b->why = why;           /* the journal keeps it for the next start */
+            b->open = OPEN_DRAFT;
+        } else {
+            b->open = OPEN_LISTED;
+            b->listed = a->tabs_wanted;
+        }
+        a->moved = true;
+        return;
+    case OPEN_DRAFT: return;
     case OPEN_FAILED:
+        if (b->handed && a->session == SESSION_SERVING) {
+            b->handed = false;
+            if (b->why.origin == APP_ORIGIN_FILE && b->why.native == OS_E_NOENT)
+                (void)app_buffers_open_absent(a, b->open_path);
+        }
         if (app_buffer_retire(b)) app_buffer_remove(b);
         return;
     }
+}
+
+/* ---- after a restart ----------------------------------------------------- */
+
+void app_buffers_recovered(app *a, app_buffer *asked, app_buffer *active)
+{
+    app_buffer *text = active;
+    if (!text || app_buffer_draft(text))
+        for (text = a->first; text && text != asked && app_buffer_draft(text);) text = text->next;
+    if (!text || text == asked) return;
+    /* An empty text is what to show when there is nothing else. */
+    bool named = false;
+    for (app_buffer *next; asked; asked = next) {
+        next = asked->asked_next;
+        named |= asked->open_path[0] != 0;
+        if (asked->open_path[0]) continue;
+        bool gone = app_buffer_retire(asked);
+        ASSERT(gone);           /* nothing has begun for it */
+        app_buffer_remove(asked);
+    }
+    if (!named) activate(a, text);
+}
+
+bool app_buffers_installed(const app *a)
+{
+    /* The first decision of this session has yet to replace the last one's. */
+    if (!a->tabs.version && journal_state(a->log) == JOURNAL_HEALTHY) return false;
+    for (const app_buffer *b = a->first; b; b = b->next)
+        if (b->state == BUF_OPENING && open_stands(b) && b->open != OPEN_DRAFT && (b->was || b->kept)) return false;
+    return true;
 }
 
 /* ---- closing ------------------------------------------------------------- */
@@ -648,16 +748,24 @@ static void open_service(app_buffer *b)
 app_result app_buffers_close(app_buffer *b)
 {
     app *a = b->a;
-    if (b->state != BUF_LIVE) return app_refuse_app(APP_ERR_CLOSING);
+    if (b->state != BUF_LIVE && !app_buffer_draft(b)) return app_refuse_app(APP_ERR_CLOSING);
+    if (b->pending) {
+        /* The save it was in can be withdrawn only now, with an empty text. */
+        if (piece_open_copy(a->reserve, NULL, 0, &b->tree) != PIECE_OK)
+            return app_refuse(APP_ORIGIN_EDIT, EDIT_NOMEM);
+        b->found_id++;
+        app_diagnosis why = app_save_attach(b);
+        if (why.origin != APP_ORIGIN_NONE) {
+            piece_close(b->tree);
+            b->tree = NULL;
+            return (app_result){ APP_REFUSED, why };
+        }
+    }
+    b->discarded = true;
     b->state = BUF_CLOSING;
     b->close = CLOSE_SETTLE;
-    /* The active owner is decided here: the next live neighbour in session
-     * order, else the previous one. */
-    app_buffer *to = b->next;
-    while (to && to->state == BUF_CLOSING) to = to->next;
-    if (!to) to = b->prev;
-    while (to && to->state == BUF_CLOSING) to = to->prev;
-    activate(a, to);
+    /* The active owner is decided here. */
+    activate(a, neighbour(b));
     return app_ok();
 }
 
@@ -665,7 +773,9 @@ bool app_buffer_retire(app_buffer *b)
 {
     app *a = b->a;
     if (a->active == b) activate(a, NULL);
-    if (!file_retire(b) || app_save_close(b, true).status != APP_OK) return false;
+    if (!file_retire(b) || app_save_close(b, b->discarded || !b->kept).status != APP_OK) return false;
+    if (b->pending) journal_cutoff_release(b->pending);     /* the image keeps the save open */
+    b->pending = NULL;
     /* A request let go of pins nothing; its frame stays with the journal. */
     if (b->effect) journal_request_release(b->effect);
     if (b->view_request) journal_request_release(b->view_request);

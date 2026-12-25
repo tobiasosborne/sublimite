@@ -2,8 +2,7 @@
 
 Contract: `wave1-app-spec.md`. This file records only what the contract left open.
 
-Parts 1 and 2 are complete at commit `b0f70603`. Parts 3 to 5 (recovery, compaction, protected save) wait on branch
-`t3/minimal-app-parts-3-5` for v2-0fv.29, .30 and .32. The preview (v2-g1m) is described at the end.
+Compaction waits for rotation (v2-0fv.30). The preview (v2-g1m) is described at the end.
 
 ## Turn and wait
 
@@ -41,23 +40,85 @@ Parts 1 and 2 are complete at commit `b0f70603`. Parts 3 to 5 (recovery, compact
 * The newline table of a mapped original is owned by its job, one message per chunk, adopted only at an idle boundary.
 * `edit_maintain`'s `more` is kept per buffer; a published change sets it again.
 
+## Saving
+
+* **One save at a time**, in steps: settle what an earlier failure left, look at the file, cover, admit, run. savectl
+  owns the transaction; the app owns the question, the look and the answer.
+* **One look gives every fact that needs an answer** (`needs`), as in the preview. savectl's Keep would adopt whatever it
+  finds when it runs, and has no signal of its end. So an agreed change replaces the *controller* by one that knows
+  exactly the version agreed to. A version that comes after that is a new question.
+* **Cover.** A text whose file no longer brings it back (another program changed it, or a direct save) is written into
+  the journal by value before its file is replaced. Up to 64 KiB (G, `JOURNAL_SELF_CONTAINED_LIMIT`): an image cannot be
+  rotated yet, so a larger one would only fill it. A larger text is saved without cover.
+* **Dependents are refused** (`OTHER_DEPENDENT`, naming the owner): a save whose rename takes the bytes of another mapped
+  text, or of a draft that failed only for lack of memory. Asked at admission and again in the fence. Two mapped hard
+  links therefore save only after the other text is closed. The peer checkpoint of v2-27l's duty 2 has no caller.
+* **Without a journal a save still works**: `SAVE_DIRECT` is `file_save_write`, with the same look and answers. The
+  controller is then `apart` (it does not know the installed version) and is replaced at the next save.
+  If the program is killed before the journal works again, the text comes back as unsaved: no record tells of the save.
+* **`app_save_controllers` runs before everything that waits**, once a turn: a controller that stops signals nobody.
+* **The journal's repair is asked for in every state but HEALTHY and RECOVERING.** A torn frame is tried again once per
+  event. Writeback loss, an uncertain name and a pending parent are tried 5 s (G) after a failed attempt, since an attempt
+  may write a whole image. "The journal is down" is one question, `app_journal_down`.
+* **A transaction that failed has one way on** and nobody is asked: up to five resolves (P, the longest way out).
+* **A discarded text whose transaction cannot end** is made empty, and only then: by the user's discard, never by an
+  error, a time limit or the end of the session.
+* A save waits for the journal's disk, since PREPARED must be durable before the rename. The preview's did not.
+* SAVE_AS, KEEP, RELOAD, RESOLVE and COMPACT are UNSUPPORTED.
+
+## Recovery
+
+* **One lasting image**, `session.journal`. It is opened through `journal_recover` on a worker; the loop runs meanwhile
+  and `app_session_checking` gives the path, the bytes done and the size. Commands of the stream wait in their FIFO.
+* **The session is delivered in one turn**, so nothing meets half of it. Every text has one of three ends:
+
+  | Found | End |
+  |---|---|
+  | saved, or never typed in, with a file | read from the file again under a new owner; the old one stays in TABS until then |
+  | unsaved, or with a save under way | goes on under its own owner, `kept`; a save under way is settled by savectl first |
+  | cannot be rebuilt | a draft: in the journal and in TABS, with the reason, and it can only be discarded |
+
+  An empty text without a file has no end: it is dropped.
+* **The reason of a draft** is found by looking at the declared file: FILE_GONE, FILE_CHANGED, FILE_TOUCHED (same bytes as
+  far as size and times tell, other ctime), LIMIT, or UNRESOLVED. Opening the draft's file makes a new entry beside it.
+* **A caret** is clamped to the text and snapped by A34's rule, because its VIEW may be older than the text.
+* **The expectation of a recovered file** is the recorded identity. If the file is not that version, the next save asks.
+  This is one `stat` per recovered text on the UI thread.
+* **A refused recovery ends the program** (LIMIT, NOMEM, IO; exit 1). The image may hold the only copy, so nothing is
+  begun in its place. More texts than entries (1016) ends the same way. What this start was asked to open gives way
+  first.
+* **Damage is told, not repaired.** `EVIDENCE DAMAGED name` on the stream. The copy that recovery made stays until the
+  parent or the window has been told (`app_session_told`); a session that ends before it is ABANDONED, so the next
+  start tells it again.
+* **The end keeps the image only for a draft or an unsaved, not discarded, non-empty text**, and the last TABS name only
+  those. Otherwise it is removed. This is narrower than the contract's QUIT, which keeps the order of all.
+* **A full image** (`journal` refuses with LIMIT): the edit is refused and says so; saving and quitting work.
+* **Known remainder**: a kill between a save's temporary file and its rename leaves `.name.sublimite-v2-*.tmp` beside the
+  user's file. No record names it, so no start may remove it.
+
+## One editor
+
+* **The lock is `session.lock` beside the image**, empty and never removed: with removal two starts could lock two files
+  of one name. The kernel frees it with the process, so a kill leaves nothing stale.
+* **The endpoint is made from the lock's inode and device**, not from the display: an editor with its own data directory
+  never answers for another. 16 characters fit ipc's leaf.
+* **A second start** gives its absolute path to the holder and exits 0. It repeats claim and hand-over for up to 2 s (G),
+  since the holder may just be ending or starting. Then `another editor has ... open and does not answer`, exit 1. It
+  has written nothing but, at most, the empty lock file.
+* A path handed over whose file does not exist becomes an empty text with that name, as at a first start.
+
 ## Preview (v2-g1m)
 
 * **The window is a second client of `app_buffers`.** `app_window.c` turns events into the same calls the stream makes.
   One loop serves both. A motion is answered by the frame it causes, so input behind a motion waits for that frame.
-* **A fresh journal per run**, `preview-<clock>.journal` in v2's data directory, created exclusively. It is opened with
-  `journal/writer.h`, whose header keeps it to the journal and its tests: the brief orders this exception, and
-  `journal_recover` replaces it. A clean end removes the image, a crash leaves it. Nothing reads it yet, which is what
-  the title says.
 * **Text reaches the page cache with its key and the disk within a second.** The first text since the last barrier starts
   1 s (G); then one VIEW record and one sync cover everything before them. Text typed meanwhile is owed the next one.
 * **A broken journal**: the row says so, every change is refused, and motions, save and quit work. A clean quit then
   leaves without the writer's own close, which would wait for a repair that cannot come, and removes the image.
-* **Save** is `file_save_write` on a worker, against the state the file had when it was opened or last saved. The worker
-  looks at the file first, and that one look gives both facts a request must agree to: it changed, and its owner may not
-  write it (`needs`). A save that misses one ends HELD with nothing written. A request that agrees replaces exactly the
-  version found, never by force, so another change in between is held again. What is no longer a regular file cannot be
-  replaced by any answer, so nothing asks: the save fails. No journal record tells of the save until savectl does it.
+* **A save first looks at the file on a worker**, and that one look gives both facts a request must agree to: it changed,
+  and its owner may not write it (`needs`). A save that misses one ends HELD with nothing written. A request that agrees
+  replaces exactly the version found, never by force, so another change in between is held again. What is no longer a
+  regular file cannot be replaced by any answer, so nothing asks: the save fails.
 * **The key that asks never answers** (advisor, 2026-12-25; it replaces "the same request again"). Close over unsaved
   text, save over another program's change and save over a file whose owner may not write (its mode is kept) each ask,
   and only **Ctrl+Enter**, on either Enter key, answers. Another Ctrl+S, Ctrl+Q or close asks anew, at any speed, so a
@@ -126,5 +187,5 @@ Parts 1 and 2 are complete at commit `b0f70603`. Parts 3 to 5 (recovery, compact
 * **Small changes in lower layers**, each with its test: `os_dir_create` (nothing else makes the data directory),
   `PLAT_TITLE` (the mark of unsaved text), and in font: only a space may be blank, and C1 controls are no text.
 
-Not there: clipboard, open, find, tabs, wrapping, syntax colours, bidirectional and shaped text, crash recovery. The first
+Not there: clipboard, open, find, tabs, wrapping, syntax colours, and bidirectional and shaped text. The first
 four say so in the status row.

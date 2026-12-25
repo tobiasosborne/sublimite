@@ -9,7 +9,7 @@
 
 typedef enum app_step_disposition {
     APP_STEP_MORE, APP_STEP_DONE,
-    APP_STEP_ABANDONED,   /* a clean end over a broken journal: exit, no destroy */
+    APP_STEP_ABANDONED,   /* a clean end that leaves the journal's writer: exit, no destroy */
     APP_STEP_FAILED
 } app_step_disposition;
 typedef struct app_step_result {

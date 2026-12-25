@@ -1,6 +1,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "app/app_alone.h"
 #include "app/app_loop.h"
 #include "app/app_stream.h"
 #include "app/app_window.h"
@@ -68,23 +69,15 @@ int app_headless(int fd, const char *journal_path)
     return serve(a);
 }
 
-/* A name no other run has: the monotonic clock, made exclusive by the
- * creation of the file. */
+/* One journal from run to run. */
 static os_err journal_name(char *out, size_t cap)
 {
-    static const char leaf[] = "/preview-", tail[] = ".journal";
+    static const char leaf[] = "/session.journal";
     os_err err = os_app_dir(OS_APP_DATA, out, cap);
     if (err != OS_OK) return err;
     size_t n = strlen(out);
-    char digit[20];     /* (P) ceil(log10(2^64)) */
-    size_t k = sizeof digit;
-    for (uint64_t t = os_now_ns(); t || k == sizeof digit; t /= 10u) digit[--k] = (char)('0' + t % 10u);
-    if (n + sizeof leaf + sizeof digit + sizeof tail > cap) return OS_E_NAMETOOLONG;
-    memcpy(out + n, leaf, sizeof leaf - 1u);
-    n += sizeof leaf - 1u;
-    memcpy(out + n, digit + k, sizeof digit - k);
-    n += sizeof digit - k;
-    memcpy(out + n, tail, sizeof tail);
+    if (n + sizeof leaf > cap) return OS_E_NAMETOOLONG;
+    memcpy(out + n, leaf, sizeof leaf);
     return OS_OK;
 }
 
@@ -160,6 +153,35 @@ static int measured(const char *path, const app_measure *m)
     return failed ? 1 : 0;
 }
 
+/* (G) How long a second start waits for the first one to answer or to end:
+ * longer than a turn of either, shorter than somebody starts to wonder. */
+#define HAND_OVER_NS UINT64_C(2000000000)
+#define HAND_OVER_PAUSE_NS UINT64_C(20000000)
+
+/* A session of this start, or the file handed to the editor that has it:
+ * then OK, and *out stays NULL. */
+static app_result session(app **out, const char *journal, const char *path)
+{
+    uint64_t until = os_now_ns() + HAND_OVER_NS;
+    for (;;) {
+        app_result made = app_create(out, -1, journal);
+        if (made.status != APP_REFUSED || made.why.origin != APP_ORIGIN_APP || made.why.code != APP_ERR_LOCKED)
+            return made;
+        uint64_t now = os_now_ns();
+        if (now >= until) return made;
+        app_result given = app_hand_over(journal, path, (int)((until - now) / 1000000u) + 1);
+        if (given.status != APP_WAIT) return given;
+        os_sleep_ns(HAND_OVER_PAUSE_NS);
+    }
+}
+
+static int not_started(const app_diagnosis *why, const char *journal)
+{
+    if (why->origin != APP_ORIGIN_APP || why->code != APP_ERR_LOCKED) return report("start", why);
+    (void)fprintf(stderr, "%s: another editor has %s open and does not answer\n", os_app_id(), journal);
+    return 1;
+}
+
 int app_main(int argc, char **argv)
 {
     app_arguments args;
@@ -180,9 +202,10 @@ int app_main(int argc, char **argv)
         if (trace_thread_register() < 0) return report_os("trace", OS_E_BUSY);
         args.window.measure = &measure;
     }
-    app_result made = app_create(&a, -1, journal);
+    app_result made = session(&a, journal, args.window.path);
+    if (made.status == APP_OK && !a) return 0;
     if (made.status == APP_OK) made = app_window_open(a, &args.window);
-    if (made.status != APP_OK) return report("start", &made.why);
+    if (made.status != APP_OK) return not_started(&made.why, journal);
     int status = serve(a);
     return status || !args.trace ? status : measured(args.trace, &measure);
 }

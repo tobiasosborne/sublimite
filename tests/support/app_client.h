@@ -95,6 +95,7 @@ static inline void client_write(client *c, const void *p, size_t n)
     const char *at = p;
     while (n) {
         ssize_t k = send(c->fd, at, n, MSG_NOSIGNAL);
+        if (k < 0 && errno == EPIPE) return;    /* it died: hear says so */
         CHECK(k > 0 || errno == EINTR);
         if (k > 0) {
             at += k;

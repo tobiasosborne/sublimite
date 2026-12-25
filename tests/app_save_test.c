@@ -270,6 +270,38 @@ static void typed_without_journal(void)
     client_quit(&c);
 }
 
+/* The disk lost what it had taken: the journal takes no text, a save works
+ * without it, and the repair is tried by the clock and not in a loop. */
+static void lost_writes(void)
+{
+    client c;
+    client_paths(&c, "lost-writes");
+    const char *a = client_file(&c, "a.txt");
+    file_put(a, "a", 1);
+    client_start(&c);
+    uint64_t o = open_path(&c, a);
+    quiet();
+    gate(&script->fail_sync, 1);
+    type(&c, "b");
+    until(&script->repairs, 1);
+    refused(&c, ask(&c, "TYPE %s", "x"), "JOURNAL", "IO");
+    (void)hear(&c, ask(&c, "SAVE"), "SAVED");
+    CHECK(file_is(a, "ba", 2) && !dirty(&c, o));
+    uint64_t turns = atomic_load(&script->turns), tried = atomic_load(&script->repairs);
+    until(&script->repairs, tried + 1);
+    CHECK(atomic_load(&script->turns) <= turns + 3 && atomic_load(&script->repairs) <= tried + 2);
+    /* The end cannot vouch for the image either: it stays. */
+    (void)hear(&c, ask(&c, "QUIT"), "SUSPENDED");
+    CHECK(access(c.journal, F_OK) == 0);
+    /* No record tells of the save, so the text comes back as unsaved. */
+    client_restart(&c);
+    o = open_path(&c, a);
+    text_is(&c, o, "ba");
+    CHECK(file_is(a, "ba", 2) && dirty(&c, o));
+    (void)hear(&c, ask(&c, "CLOSE_DISCARD"), "CLOSED");
+    client_quit(&c);
+}
+
 /* The journal breaks after the save was admitted. */
 static void journal_breaks(void)
 {
@@ -344,6 +376,37 @@ static void mapped(void)
     atomic_store(&script->map_from, 0);
 }
 
+/* A text over a mapped file still reads it after its save, here because the
+ * file has a second name. Another text's save must not displace it. */
+static void hard_link(void)
+{
+    client c;
+    client_paths(&c, "hard-link");
+    const char *a = client_file(&c, "a.txt"), *l = client_file(&c, "l.txt");
+    enum { N = 100000 };
+    static char flat[N + 2];
+    memset(flat, 'z', N);
+    file_put(a, flat, N);
+    CHECK(link(a, l) == 0);
+    atomic_store(&script->map_from, 65536);
+    client_start(&c);
+    uint64_t first = open_path(&c, a);
+    type(&c, "x");
+    saves(&c, first);
+    uint64_t second = open_path(&c, l);
+    CHECK(second != first);
+    type(&c, "y");
+    const reply *r = hear(&c, ask(&c, "SAVE"), "REFUSED");
+    CHECK(!strcmp(r->field[2], "APP") && !strcmp(r->field[3], "OTHER_DEPENDENT") && num(r, 5) == first);
+    CHECK(file_is(l, flat, N) && dirty(&c, second));
+    (void)hear(&c, ask(&c, "SWITCH %u", first), "SELECTED");
+    (void)hear(&c, ask(&c, "CLOSE_DISCARD"), "CLOSED");
+    (void)hear(&c, ask(&c, "SWITCH %u", second), "SELECTED");
+    saves(&c, second);
+    client_quit(&c);
+    atomic_store(&script->map_from, 0);
+}
+
 /* A close that follows a save waits for it. */
 static void closes_after_save(void)
 {
@@ -375,7 +438,8 @@ int main(int argc, char **argv)
         { "saved", saved }, { "typed_past", typed_past }, { "foreign", foreign },
         { "changed_behind", changed_behind }, { "protected_file", protected_file },
         { "without_journal", without_journal }, { "typed_without_journal", typed_without_journal }, { "journal_breaks", journal_breaks },
-        { "directory_sync", directory_sync }, { "mapped", mapped }, { "closes_after_save", closes_after_save },
+        { "lost_writes", lost_writes }, { "directory_sync", directory_sync }, { "mapped", mapped }, { "hard_link", hard_link },
+        { "closes_after_save", closes_after_save },
     };
     app_script_map();
     for (size_t i = 0; i < sizeof tests / sizeof *tests; i++) {

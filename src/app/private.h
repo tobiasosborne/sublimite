@@ -11,6 +11,7 @@
 #include "base/base.h"
 #include "edit/edit.h"
 #include "file/file.h"
+#include "ipc/ipc.h"
 #include "journal/journal.h"
 #include "savectl/savectl.h"
 #include "work/work.h"
@@ -28,6 +29,8 @@ typedef enum open_step {
     OPEN_DECLARE,        /* the source's GENERATION */
     OPEN_BASE, OPEN_TARGET,
     OPEN_LISTED,         /* the TABS decision that names it */
+    OPEN_SETTLE,         /* a recovered text: the end of the save it was in */
+    OPEN_DRAFT,          /* a recovered text that cannot be shown: it stays */
     OPEN_FAILED          /* physical retirement, then removal */
 } open_step;
 
@@ -72,18 +75,35 @@ typedef enum cover_step {
     COVER_RUNNING
 } cover_step;
 
+/* A VIEW record's opaque bytes, version 1 (G, first): cursor and anchor, u64
+ * little-endian each. */
+#define APP_VIEW_VERSION 1u
+#define APP_VIEW_BYTES 16u
+/* (G) edit.h: the first nonzero identity of an incarnation. */
+#define APP_FIRST_ID UINT64_C(1)
+
 struct app_buffer {
     app *a;
     app_buffer *prev, *next;    /* session order */
+    app_buffer *asked_next;     /* while a recovery is installed */
     uint64_t owner;             /* 0 until registered */
     app_entry_state state;
     open_step open;
     close_step close;
-    app_diagnosis why;          /* of a failed open */
+    app_diagnosis why;          /* of a failed open or a draft */
     app_call call;              /* OPENED, then CLOSED */
     journal_request *effect;    /* the open's or close's record or barrier */
     file *acquiring;
     char open_path[OS_PATH_MAX];
+    uint64_t was;               /* the owner that TABS names until this open is listed */
+    bool handed;                /* by a second start: it may name a file to come */
+    bool kept;                  /* owner is one of the last run, with unsaved text */
+    bool discarded;             /* the user has given the text up */
+    bool omitted;               /* the session ends without it */
+    uint64_t found_id;          /* the content the edit starts with */
+    edit_selection view_due;    /* and its selection, to clamp and snap */
+    journal_cutoff *pending;    /* of the save that prepared names */
+    journal_save prepared;      /* its path is open_path */
     file_target binding;        /* path "" for untitled; the version of the file
                                  * that the user knows */
     piece_tree *tree;           /* owned until edit exists, then borrowed */
@@ -125,6 +145,7 @@ typedef struct app_tabs {
     uint64_t version, active;
     size_t count;
     uint64_t owner[APP_BUFFERS_MAX];
+    bool draft[APP_BUFFERS_MAX];
 } app_tabs;
 
 /* A reply owed once a TABS version is effective. */
@@ -196,8 +217,17 @@ struct app {
 
     app_session_state session;
     drain_step drain;
+    os_file lock;               /* beside the journal, held as long as it is ours */
+    ipc_server ipc;             /* listening only */
+    bool listening;
     journal *log;
-    bool repair_failed;         /* a torn record could not be completed */
+    journal_request *recovery;  /* until its items and its damage are told */
+    const char *damaged_name;   /* borrows it: the first image set aside */
+    size_t damaged, damaged_told;
+    bool repair_failed;         /* the last attempt; the next one after a loss is at: */
+    uint64_t repair_at;
+    bool unopened;              /* the end came before the journal was read */
+    bool keep_image;            /* it holds text for the next start */
     os_dir journal_dir;         /* and its leaf: this run's image, removed at a clean end */
     char journal_name[OS_NAME_MAX];
     app_call quit;
@@ -233,7 +263,7 @@ struct app {
 };
 
 /* wait-set tags */
-enum { TAG_CONN = 1, TAG_POOL, TAG_WINDOW };
+enum { TAG_CONN = 1, TAG_POOL, TAG_WINDOW, TAG_IPC };
 #define APP_COUNT_MAIL UINT32_C(0x41504301)  /* "AP", count, 1 */
 
 /* ---- results ---- */
@@ -288,13 +318,32 @@ app_result app_checkpoint(app_buffer *b, const journal_target *target, uint64_t 
 /* Asks for b's text to be made independent of its file. */
 void app_cover_due(app_buffer *b);
 
+/* ---- app_alone ---- */
+/* The journal's lock. REFUSED with APP_ERR_LOCKED while another editor has it. */
+app_result app_alone_claim(app *a);
+/* Takes files from later starts; then their share of a turn, and the end. */
+void app_alone_listen(app *a);
+void app_alone_answer(app *a);
+void app_alone_deaf(app *a);
+
+/* ---- app_recover ---- */
+/* The journal's items, once it has them, as entries. */
+void app_recover_service(app *a);
+
 /* ---- app_save ---- */
+/* Each controller's share of a turn. A controller that stops says so to
+ * nobody, so this comes before all that waits for one. */
+void app_save_controllers(app *a);
 void app_save_service(app *a);
-/* The controller of b's binding, with b's saved ID. */
+/* The controller of b's binding, with b's saved ID, and with the open save
+ * that b was recovered in. */
 app_diagnosis app_save_attach(app_buffer *b);
 /* Ends the controller: OK once it has gone, WAIT while an effect is out,
  * REFUSED when only the user's word could end it. discard is that word. */
 app_result app_save_close(app_buffer *b, bool discard);
+/* Ends a save that nobody waits for: the one b was recovered in. OK, WAIT, or
+ * REFUSED when it stays as it is until the next save of b. */
+app_result app_save_settle(app_buffer *b);
 
 /* ---- app_window ---- */
 /* The input and paint share of a turn. */
@@ -312,6 +361,15 @@ void app_identity_of(const os_stat *st, journal_wire_identity *out);
 /* An empty text in place of b's, whose controller cannot let it go. */
 app_diagnosis app_buffer_empty(app_buffer *b);
 app_buffer *app_buffer_find(app *a, uint64_t owner);
+app_buffer *app_buffer_new(app *a);     /* the last one; NULL at capacity */
+/* Unsaved text of the last run that cannot be shown. */
+bool app_buffer_draft(const app_buffer *b);
+/* Text that is in no file. */
+bool app_buffer_unsaved(const app_buffer *b);
+/* The recovered entries are in place; asked are this start's own. */
+void app_buffers_recovered(app *a, app_buffer *asked, app_buffer *active);
+/* No entry of the last run is still on its way. */
+bool app_buffers_installed(const app *a);
 /* An edit is admitted and unfinished. */
 bool app_buffer_editing(const app_buffer *b);
 /* Advances an admitted edit by one slice; OK, or REFUSED with the text as

@@ -1,0 +1,458 @@
+/* What a restart brings back: the program is killed and started again on the
+ * same journal (docs/decisions/v2-0fv.34.md, Recovery), and what a second
+ * start does. The oracle is the text that the stream was told of, and the
+ * disk. Bytes written (P): fewer than 60 lives of at most five texts of
+ * 200,000 bytes, under 60 MB. */
+#include "journal/journal.h"
+#include "support/app_session_rig.h"
+
+static void typing(void)
+{
+    client c;
+    client_paths(&c, "typing");
+    const char *a = client_file(&c, "a.txt");
+    file_put(a, "alpha\n", 6);
+    client_start(&c);
+    (void)open_path(&c, a);
+    type(&c, "1");
+    type(&c, "2");
+    client_restart(&c);
+    uint64_t o = only(&c, a);
+    text_is(&c, o, "12alpha\n");
+    CHECK(dirty(&c, o) && file_is(a, "alpha\n", 6));
+    type(&c, "3");
+    (void)hear(&c, ask(&c, "UNDO"), "APPLY");
+    client_restart(&c);
+    o = only(&c, a);
+    text_is(&c, o, "12alpha\n");
+    saves(&c);      /* the file is the one it was opened from: no question */
+    CHECK(file_is(a, "12alpha\n", 8));
+    client_restart(&c);
+    o = only(&c, a);
+    text_is(&c, o, "12alpha\n");
+    CHECK(!dirty(&c, o));
+    client_quit(&c);
+    CHECK(!there(&c));
+    client_start(&c);
+    CHECK(entry_at(&c, 0).count == 0);
+    client_quit(&c);
+}
+
+/* A file of which the journal's declaration does not know every byte. */
+enum { MID = 5000, BIG = 200000 };
+static char mid[MID + 1], big[BIG + 1];
+static void fill(void)
+{
+    for (int i = 0; i < MID; i++) mid[i] = i % 80 == 79 ? '\n' : (char)('a' + i % 26);
+    for (int i = 0; i < BIG; i++) big[i] = i % 80 == 79 ? '\n' : (char)('a' + i % 26);
+}
+
+/* Erratum 9: the first edit makes the text independent of its file. */
+static void mode_changed(void)
+{
+    client c;
+    client_paths(&c, "mode-changed");
+    const char *a = client_file(&c, "a.txt");
+    fill();
+    file_put(a, mid, MID);
+    client_start(&c);
+    (void)open_path(&c, a);
+    (void)hear(&c, ask(&c, "DELETE %u %u", (uint64_t)0, (uint64_t)1000), "APPLY");
+    type(&c, "!");
+    quiet();
+    client_kill(&c);
+    CHECK(chmod(a, 0644) == 0);
+    char want[MID];
+    want[0] = '!';
+    memcpy(want + 1, mid + 1000, MID - 1000);
+    for (int start = 0; start < 2; start++) {
+        client_start(&c);
+        uint64_t o = only(&c, a);
+        read_is(&c, o, want, MID - 999);
+        CHECK(dirty(&c, o));
+        quiet();
+        client_kill(&c);
+    }
+    CHECK(unlink(a) == 0);
+    client_start(&c);
+    uint64_t o = only(&c, a);
+    read_is(&c, o, want, MID - 999);
+    refused(&c, ask(&c, "SAVE"), "FILE", "ERR_CHANGED");    /* it is not there any more */
+    saves(&c);
+    CHECK(file_is(a, want, MID - 999));
+    client_quit(&c);
+    CHECK(!there(&c));
+}
+
+/* Several texts, their order and the one that was active. */
+static void several(void)
+{
+    client c;
+    client_paths(&c, "several");
+    const char *a = client_file(&c, "a.txt"), *b = client_file(&c, "b.txt"), *d = client_file(&c, "d.txt");
+    file_put(a, "a\n", 2);
+    file_put(b, "b\n", 2);
+    file_put(d, "d\n", 2);
+    client_start(&c);
+    uint64_t oa = open_path(&c, a);
+    type(&c, "1");
+    (void)open_path(&c, b);
+    uint64_t on = open_new(&c);
+    type(&c, "no name");
+    uint64_t od = open_path(&c, d);
+    type(&c, "4");
+    (void)open_new(&c);         /* empty: nothing to bring back */
+    (void)hear(&c, ask(&c, "SWITCH %u", oa), "SELECTED");
+    client_kill(&c);
+    file_put(b, "b, newer\n", 9);
+    client_start(&c);
+    static const char *const text[] = { "1a\n", "b, newer\n", "no name", "4d\n" };
+    uint64_t owner[4];
+    for (size_t i = 0; i < 4; i++) {
+        entry e = entry_at(&c, i);
+        CHECK(e.count == 4 && e.active == oa);
+        owner[i] = e.owner;
+        text_is(&c, e.owner, text[i]);
+        CHECK(dirty(&c, e.owner) == (i != 1));
+        CHECK(!strcmp(e.path, i == 0 ? a : i == 1 ? b : i == 2 ? "" : d));
+    }
+    CHECK(owner[0] == oa && owner[2] == on && owner[3] == od);
+    /* An ordinary end keeps what is in no file, and that alone. */
+    (void)hear(&c, ask(&c, "SWITCH %u", od), "SELECTED");
+    saves(&c);
+    client_quit(&c);
+    CHECK(there(&c) && file_is(d, "4d\n", 3) && file_is(a, "a\n", 2));
+    client_start(&c);
+    CHECK(entry_at(&c, 0).count == 2 && entry_at(&c, 0).owner == oa && entry_at(&c, 1).owner == on);
+    text_is(&c, oa, "1a\n");
+    text_is(&c, on, "no name");
+    /* Given up, they are gone. */
+    for (int i = 0; i < 2; i++) (void)hear(&c, ask(&c, "CLOSE_DISCARD"), "CLOSED");
+    client_quit(&c);
+    CHECK(!there(&c));
+}
+
+#define RI "\xf0\x9f\x87\xa6"
+/* The caret of the last run is put where a caret can be (A34). */
+static void caret(void)
+{
+    client c;
+    client_paths(&c, "caret");
+    const char *a = client_file(&c, "a.txt"), *b = client_file(&c, "b.txt");
+    file_put(a, "x" RI RI RI RI RI, 21);
+    file_put(b, "b", 1);
+    client_start(&c);
+    (void)open_path(&c, a);
+    (void)hear(&c, ask(&c, "SELECT %u %u", (uint64_t)9, (uint64_t)9), "APPLY");
+    (void)open_path(&c, b);     /* leaving a text records its caret */
+    quiet();
+    client_kill(&c);
+    file_put(a, RI RI RI RI RI, 20);
+    client_start(&c);
+    uint64_t o = entry_at(&c, 0).owner;
+    (void)hear(&c, ask(&c, "SWITCH %u", o), "SELECTED");
+    type(&c, "|");
+    text_is(&c, o, RI RI RI RI "|" RI);
+    client_kill(&c);
+    client_start(&c);
+    o = entry_at(&c, 0).owner;
+    text_is(&c, o, RI RI RI RI "|" RI);
+    (void)hear(&c, ask(&c, "CLOSE_DISCARD"), "CLOSED");
+    client_quit(&c);
+}
+
+/* A text that cannot be rebuilt stays in the journal, whatever is done with
+ * its file, until it is given up. */
+static void draft(void)
+{
+    client c;
+    client_paths(&c, "draft");
+    const char *a = client_file(&c, "a.txt"), *kept = client_file(&c, "kept.txt");
+    fill();
+    file_put(a, big, BIG);
+    client_start(&c);
+    uint64_t o = open_path(&c, a);
+    type(&c, "saved ");
+    saves(&c);          /* from here on the journal knows a checksum of all of it */
+    type(&c, "typed");
+    quiet();
+    client_kill(&c);
+    /* Missing; somebody else's; and back. */
+    CHECK(rename(a, kept) == 0);
+    client_start(&c);
+    entry e = entry_at(&c, 0);
+    CHECK(e.count == 1 && e.owner == o && !e.active && !strcmp(e.kind, "UNRESOLVED") && !strcmp(e.path, a));
+    CHECK(!strcmp(status(&c, o)->field[ST_ERROR], "FILE_GONE"));
+    refused(&c, ask(&c, "READ %u %u %u", o, (uint64_t)0, (uint64_t)1), "APP", "FILE_GONE");
+    client_kill(&c);
+    file_put(a, "theirs\n", 7);
+    client_start(&c);
+    CHECK(!strcmp(status(&c, o)->field[ST_ERROR], "FILE_CHANGED"));
+    /* Opening, editing and saving that file touches the draft in nothing. */
+    uint64_t other = open_path(&c, a);
+    CHECK(other != o);
+    type(&c, "x");
+    saves(&c);
+    CHECK(file_is(a, "xtheirs\n", 8));
+    CHECK(entry_at(&c, 0).count == 2 && entry_at(&c, 0).owner == o);
+    client_quit(&c);
+    CHECK(there(&c));
+    client_start(&c);
+    CHECK(entry_at(&c, 0).count == 1 && entry_at(&c, 0).owner == o);
+    client_quit(&c);
+    CHECK(there(&c) && rename(kept, a) == 0);
+    client_start(&c);
+    e = entry_at(&c, 0);
+    CHECK(e.count == 1 && !strcmp(e.kind, "BOUND") && e.active == o);
+    const reply *r = hear(&c, ask(&c, "READ %u %u %u", o, (uint64_t)0, (uint64_t)14), "BYTES");
+    CHECK(!memcmp(r->field[3], "saved typedabc", 14));
+    client_kill(&c);
+    /* Given up. */
+    CHECK(unlink(a) == 0);
+    client_start(&c);
+    (void)hear(&c, ask(&c, "SWITCH %u", o), "SELECTED");
+    refused(&c, ask(&c, "TYPE %s", "x"), "APP", "FILE_GONE");
+    (void)hear(&c, ask(&c, "CLOSE_DISCARD"), "CLOSED");
+    CHECK(entry_at(&c, 0).count == 0);
+    client_quit(&c);
+    CHECK(!there(&c));
+}
+
+/* The same for a text whose save was under way, and what is said of a file
+ * that was opened and only changed its mode. */
+static void draft_in_save(void)
+{
+    client c;
+    client_paths(&c, "draft-in-save");
+    const char *a = client_file(&c, "a.txt"), *kept = client_file(&c, "kept.txt");
+    fill();
+    file_put(a, big, BIG);
+    client_start(&c);
+    uint64_t o = open_path(&c, a);
+    type(&c, "typed");
+    uint64_t waiting = atomic_load(&script->rename_waiting);
+    gate(&script->hold_rename, 1);
+    (void)hear(&c, ask(&c, "SAVE"), "ADMITTED");
+    until(&script->rename_waiting, waiting + 1);
+    client_kill(&c);
+    gate(&script->hold_rename, 0);
+    CHECK(rename(a, kept) == 0);
+    for (int start = 0; start < 2; start++) {
+        client_start(&c);
+        entry e = entry_at(&c, 0);
+        CHECK(e.count == 1 && e.owner == o && !strcmp(e.kind, "UNRESOLVED"));
+        client_quit(&c);
+        CHECK(there(&c));
+    }
+    CHECK(rename(kept, a) == 0);
+    client_start(&c);
+    CHECK(!strcmp(status(&c, o)->field[ST_ERROR], "FILE_TOUCHED"));
+    (void)hear(&c, ask(&c, "SWITCH %u", o), "SELECTED");
+    (void)hear(&c, ask(&c, "CLOSE_DISCARD"), "CLOSED");
+    client_quit(&c);
+    CHECK(!there(&c) && file_is(a, big, BIG));
+}
+
+/* An image that is damaged is set aside, and its name is told. */
+static void damaged(void)
+{
+    client c;
+    client_paths(&c, "damaged");
+    const char *a = client_file(&c, "a.txt");
+    file_put(a, "alpha\n", 6);
+    client_start(&c);
+    (void)open_path(&c, a);
+    type(&c, "1");
+    quiet();
+    for (int i = 0; i < 20; i++) type(&c, "2");
+    client_kill(&c);
+    struct stat st;
+    int fd = open(c.journal, O_RDWR | O_CLOEXEC);
+    CHECK(fd >= 0 && fstat(fd, &st) == 0);
+    CHECK(pwrite(fd, "\xff\xff\xff\xff", 4, st.st_size - 300) == 4);
+    close(fd);
+    client_start(&c);
+    reply r;
+    CHECK(hear_within(&c, &r, CLIENT_PATIENCE_MS));
+    CHECK(r.id == 0 && !strcmp(r.kind, "EVIDENCE") && !strcmp(r.field[2], "DAMAGED"));
+    char name[512];
+    (void)snprintf(name, sizeof name, "%s", r.field[3]);
+    reply_free(&r);
+    uint64_t o = only(&c, a);
+    const reply *b = hear(&c, ask(&c, "READ %u %u %u", o, (uint64_t)0, (uint64_t)2), "BYTES");
+    CHECK(!memcmp(b->field[3], "12", 2));   /* what stood before the damage */
+    quiet();
+    CHECK(stat(name, &st) == 0 && st.st_size > 0);
+    client_quit(&c);
+    client_start(&c);
+    (void)only(&c, a);                      /* told once */
+    (void)hear(&c, ask(&c, "CLOSE_DISCARD"), "CLOSED");
+    client_quit(&c);
+    CHECK(stat(name, &st) == 0);
+}
+
+/* A full image refuses text and says so; nothing that was accepted is lost,
+ * and a save still reaches the disk. */
+static void full(void)
+{
+    client c;
+    client_paths(&c, "full");
+    const char *a = client_file(&c, "a.txt");
+    file_put(a, "", 0);
+    atomic_store(&script->image_limit, 16384);
+    client_start(&c);
+    uint64_t o = open_path(&c, a);
+    char text[600] = "", more[101];
+    size_t n = 0;
+    memset(more, 'm', 100);
+    more[100] = 0;
+    char *want = calloc(1, 65536);
+    CHECK(want);
+    for (;;) {
+        (void)snprintf(text, sizeof text, "%zu-%s", n, more);
+        reply r;
+        uint64_t id = ask(&c, "TYPE %s", text);
+        CHECK(hear_within(&c, &r, CLIENT_PATIENCE_MS) && r.id == id);
+        bool ok = !strcmp(r.kind, "APPLY");
+        if (!ok) CHECK(!strcmp(r.kind, "REFUSED") && !strcmp(r.field[3], "LIMIT"));
+        reply_free(&r);
+        if (!ok) break;
+        strcat(want, text);
+        CHECK(++n < 400);
+    }
+    CHECK(n > 10);
+    text_is(&c, o, want);
+    uint64_t id = ask(&c, "SAVE");
+    (void)hear(&c, id, "SAVED");
+    CHECK(file_is(a, want, strlen(want)));
+    client_kill(&c);
+    atomic_store(&script->image_limit, 0);
+    client_start(&c);
+    entry e = entry_at(&c, 0);
+    CHECK(e.count == 1 && !strcmp(e.path, a));
+    if (!strcmp(e.kind, "BOUND")) text_is(&c, e.owner, want);
+    client_kill(&c);
+    free(want);
+}
+
+/* A journal that cannot be recovered now stays as it is, and the program
+ * says what is wrong. */
+static void refused_start(void)
+{
+    client c;
+    client_paths(&c, "refused-start");
+    const char *a = client_file(&c, "a.txt"), *copy = client_file(&c, "copy");
+    file_put(a, "alpha\n", 6);
+    client_start(&c);
+    (void)open_path(&c, a);
+    type(&c, "1");
+    client_kill(&c);
+    char *image = malloc(1 << 20);
+    int fd = open(c.journal, O_RDONLY | O_CLOEXEC);
+    CHECK(image && fd >= 0);
+    ssize_t n = read(fd, image, 1 << 20);
+    CHECK(n > 0 && n < 1 << 20);
+    close(fd);
+    file_put(copy, image, (size_t)n);
+    atomic_store(&script->image_limit, 200);
+    client_start(&c);
+    CHECK(client_wait(&c) == 1);
+    atomic_store(&script->image_limit, 0);
+    CHECK(file_is(c.journal, image, (size_t)n));
+    client_start(&c);
+    text_is(&c, only(&c, a), "1alpha\n");
+    client_kill(&c);
+    free(image);
+}
+
+/* ---- a second start ---- */
+
+/* The shipped program's own main in a process of its own; its exit code. */
+static int second(const char *dir, const char *arg)
+{
+    (void)fflush(NULL);
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (child == 0) {
+        char name[] = "sublimite-v2", path[600];
+        (void)snprintf(path, sizeof path, "%s", arg ? arg : "");
+        char *argv[] = { name, arg ? path : NULL, NULL };
+        if (chdir(dir) != 0) _exit(98);
+        exit(app_main(arg ? 2 : 1, argv));
+    }
+    int status;
+    CHECK(waitpid(child, &status, 0) == child);
+    return WIFEXITED(status) ? WEXITSTATUS(status) : 1000 + WTERMSIG(status);
+}
+
+static void second_start(void)
+{
+    client c;
+    client_paths(&c, "second");
+    const char *a = client_file(&c, "a.txt"), *b = client_file(&c, "b.txt"), *n = client_file(&c, "new.txt");
+    file_put(a, "a\n", 2);
+    file_put(b, "b\n", 2);
+    const char *run = client_file(&c, "run");
+    CHECK(mkdir(run, 0700) == 0 && setenv("XDG_RUNTIME_DIR", run, 1) == 0);
+    CHECK(setenv("XDG_DATA_HOME", c.dir, 1) == 0 && unsetenv("DISPLAY") == 0 && unsetenv("WAYLAND_DISPLAY") == 0);
+    (void)snprintf(c.journal, sizeof c.journal, "%s/sublimite-v2/session.journal", c.dir);
+    client_start(&c);
+    uint64_t o = open_path(&c, a);
+    type(&c, "1");
+    /* Its file, by a relative name, is opened here and is the one shown. */
+    CHECK(second(c.dir, "b.txt") == 0);
+    quiet();
+    entry e = entry_at(&c, 1);
+    CHECK(e.count == 2 && !strcmp(e.path, b) && e.active == e.owner);
+    text_is(&c, e.owner, "b\n");
+    CHECK(second(c.dir, a) == 0);
+    quiet();
+    e = entry_at(&c, 0);
+    CHECK(e.count == 2 && e.active == o);
+    CHECK(second(c.dir, NULL) == 0);
+    /* One that does not exist yet is created by the first save. */
+    CHECK(second(c.dir, "new.txt") == 0);
+    quiet();
+    e = entry_at(&c, 2);
+    CHECK(e.count == 3 && !strcmp(e.path, n) && e.active == e.owner && access(n, F_OK) != 0);
+    type(&c, "n");
+    saves(&c);
+    CHECK(file_is(n, "n", 1));
+    /* What cannot be opened leaves the text that was shown. */
+    CHECK(second(c.dir, "sublimite-v2") == 0);
+    quiet();
+    CHECK(entry_at(&c, 0).count == 3 && entry_at(&c, 0).active == e.owner);
+    /* A headless second start says so and ends. */
+    client d = { .fd = -1 };
+    memcpy(d.journal, c.journal, sizeof d.journal);
+    client_start(&d);
+    CHECK(client_wait(&d) == 1);
+    /* The first one is there and does not answer. */
+    struct stat before, after;
+    CHECK(stat(c.journal, &before) == 0 && kill(c.child, SIGSTOP) == 0);
+    CHECK(second(c.dir, b) == 1);
+    CHECK(stat(c.journal, &after) == 0 && before.st_size == after.st_size && before.st_ino == after.st_ino &&
+          before.st_mtim.tv_nsec == after.st_mtim.tv_nsec);
+    CHECK(kill(c.child, SIGCONT) == 0);
+    text_is(&c, o, "1a\n");
+    /* Killed, it leaves the lock to the next. */
+    client_restart(&c);
+    text_is(&c, o, "1a\n");
+    client_kill(&c);
+}
+
+int main(int argc, char **argv)
+{
+    static const struct { const char *name; void (*run)(void); } tests[] = {
+        { "typing", typing }, { "mode_changed", mode_changed }, { "several", several }, { "caret", caret },
+        { "draft", draft }, { "draft_in_save", draft_in_save }, { "damaged", damaged }, { "full", full },
+        { "refused_start", refused_start }, { "second_start", second_start },
+    };
+    app_script_map();
+    for (size_t i = 0; i < sizeof tests / sizeof *tests; i++) {
+        if (argc > 1 && strcmp(argv[1], tests[i].name) != 0) continue;
+        (void)fprintf(stderr, "%s\n", tests[i].name);
+        tests[i].run();
+    }
+    return 0;
+}

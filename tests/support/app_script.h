@@ -19,8 +19,12 @@ typedef struct app_script {
     _Atomic int hold_temp;      /* a save's written text waits before its sync */
     _Atomic int fail_dir_sync;  /* that many */
     _Atomic uint64_t map_from;  /* smallest mapped original, 0 for the policy's */
+    _Atomic uint64_t die_at;    /* the disk step that the process does not survive */
+    _Atomic int die_torn;       /* an append that dies has written its half */
+    _Atomic uint64_t image_limit; /* the journal's size, 0 for none */
     /* observations */
-    _Atomic uint64_t turns, appends, syncs, sync_waiting;
+    _Atomic uint64_t turns, appends, syncs, sync_waiting, repairs;
+    _Atomic uint64_t steps;     /* appends, syncs and renames, with those that died */
     _Atomic uint64_t acquire_waiting, rename_waiting, temp_waiting;
 } app_script;
 
@@ -39,6 +43,13 @@ static inline void app_script_hold(_Atomic int *gate, _Atomic uint64_t *waiting)
     if (!atomic_load(gate)) return;
     atomic_fetch_add(waiting, 1);
     while (atomic_load(gate)) (void)usleep(200);
+}
+
+/* One step towards the disk; true: the process is to die in it. */
+static inline bool app_script_step(void)
+{
+    uint64_t at = atomic_load(&app_script_shared->die_at);
+    return atomic_fetch_add(&app_script_shared->steps, 1) + 1 == at;
 }
 
 static inline bool app_script_once(_Atomic int *count)

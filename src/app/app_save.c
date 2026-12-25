@@ -42,6 +42,9 @@ static const app_buffer *dependent(const app_buffer *saver, const file_expectati
 {
     if (displaced->presence != FILE_PRESENT) return NULL;
     for (const app_buffer *e = saver->a->first; e; e = e->next) {
+        /* A draft whose file is sound, for which only memory was missing. */
+        if (e != saver && app_buffer_draft(e) && e->why.origin == APP_ORIGIN_JOURNAL &&
+            os_identity_equal(&e->binding.expectation.stat.id, &displaced->stat.id)) return e;
         if (e == saver || !e->source || file_source_mode(e->source) != FILE_MODE_MMAP) continue;
         os_stat reads = file_source_stat(e->source);
         if (os_identity_equal(&reads.id, &displaced->stat.id)) return e;
@@ -57,7 +60,8 @@ static savectl_err fence(void *ctx, uint64_t token, os_identity incoming)
     const app_buffer *b = ctx;
     (void)token;
     (void)incoming;
-    return dependent(b, &b->a->saving.accept) ? SAVECTL_UNSUPPORTED : SAVECTL_OK;
+    /* A recovered save has either renamed or will not. */
+    return b->a->saving.b == b && dependent(b, &b->a->saving.accept) ? SAVECTL_UNSUPPORTED : SAVECTL_OK;
 }
 
 static void release_fence(void *ctx, uint64_t token, savectl_settlement how)
@@ -76,18 +80,29 @@ static void release_fence(void *ctx, uint64_t token, savectl_settlement how)
 app_diagnosis app_save_attach(app_buffer *b)
 {
     app *a = b->a;
-    edit_boundary at;
-    edit_read(b->edit, &at);
+    edit_boundary at = { .content_id = b->found_id };
+    if (b->edit) edit_read(b->edit, &at);
     savectl_options o = { .session = { b, checkpoint, fence, release_fence }, .pool = a->pool,
                           .reserve = a->reserve, .log = a->log, .source = b->source,
                           .binding = b->binding.path[0] ? &b->binding : NULL, .buffer_id = b->owner,
                           .current_id = at.content_id, .saved_id = b->saved_id };
+    journal_target intended;
+    file_target now = b->binding;
+    savectl_recovery recovered = { &intended, &b->prepared, b->pending };
+    if (b->pending) {
+        os_err err;
+        app_target_of(&b->binding, &intended);
+        if (o.binding && file_expectation_observe_path(now.path, &now.expectation, &err) == FILE_OK)
+            o.binding = &now;
+        o.recovery = &recovered;
+    }
     savectl_err e = savectl_create(&b->ctl, &o);
     /* The write validates the bytes it reads by itself, and says so then. */
     if (e == SAVECTL_SOURCE) {
         o.source = NULL;
         e = savectl_create(&b->ctl, &o);
     }
+    if (e == SAVECTL_OK) b->pending = NULL;
     b->ctl_saved = b->saved_id;
     b->resolves = 0;
     b->apart = false;
@@ -149,6 +164,8 @@ static app_result unwind(app_buffer *b)
     if (savectl_runnable(b->ctl)) return app_wait();
     return (app_result){ APP_REFUSED, failure_of(&m) };
 }
+
+app_result app_save_settle(app_buffer *b) { return b->ctl ? unwind(b) : app_ok(); }
 
 app_result app_save_close(app_buffer *b, bool discard)
 {
@@ -497,8 +514,12 @@ static void step(app *a)
     }
 }
 
-void app_save_service(app *a)
+void app_save_controllers(app *a)
 {
     for (app_buffer *b = a->first; b; b = b->next) control(b);
+}
+
+void app_save_service(app *a)
+{
     if (a->saving.b) step(a);
 }

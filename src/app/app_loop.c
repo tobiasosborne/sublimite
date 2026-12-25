@@ -65,9 +65,10 @@ static app_result observe_list(app *a, app_call *call)
         for (size_t i = 0; i < a->tabs.count; i++) {
             const app_buffer *b = app_buffer_find(a, a->tabs.owner[i]);
             const char *path = b ? b->binding.path : "";
+            const char *kind = a->tabs.draft[i] ? "UNRESOLVED" : path[0] ? "BOUND" : "UNTITLED";
             app_reply_begin(&r, call->id, "ENTRY");
             app_reply_u64(&r, a->tabs.owner[i]);
-            app_reply_text(&r, path[0] ? "BOUND" : "UNTITLED");
+            app_reply_text(&r, kind);
             app_reply_text(&r, path);
             if (pass == 0) need += app_reply_size(&r);
             else app_conn_reply(&a->conn, &(app_call){ call->id, 0 }, &r);
@@ -137,7 +138,7 @@ static void observe_status(app *a, app_call *call, const app_buffer *b)
     app_reply r;
     app_diagnosis why = b->why;
     app_reply_begin(&r, call->id, "STATE");
-    app_reply_text(&r, entry_state_name(b->state));
+    app_reply_text(&r, app_buffer_draft(b) ? "UNRESOLVED" : entry_state_name(b->state));
     if (b->edit) {
         edit_boundary at;
         app_reply_text(&r, edit_phase_name(edit_read(b->edit, &at)));
@@ -250,7 +251,7 @@ static app_result observe(app *a, app_command *cmd)
 
 /* ---- dispatch ------------------------------------------------------------ */
 
-static app_buffer *active_target(app *a, app_result *why)
+static app_buffer *active_target(app *a, app_verb verb, app_result *why)
 {
     switch (a->active_state) {
     case ACTIVE_NONE:
@@ -265,6 +266,12 @@ static app_buffer *active_target(app *a, app_result *why)
     app_buffer *b = a->active;
     switch (b->state) {
     case BUF_OPENING:
+        /* Selected to be given up; it has no text to address. */
+        if (app_buffer_draft(b)) {
+            if (verb == APP_CLOSE_DISCARD) return b;
+            *why = (app_result){ APP_REFUSED, b->why };
+            return NULL;
+        }
         /* The one wait for another entry: its open ends by itself. */
         *why = app_wait();
         return NULL;
@@ -331,7 +338,10 @@ static app_result execute(app *a, app_command *cmd)
     case SESSION_DRAINING:
         if (!allowed_while_draining(cmd->verb)) return app_refuse_app(APP_ERR_CLOSING);
         break;
-    case SESSION_SERVING: break;
+    case SESSION_RECOVERING: return app_wait();
+    case SESSION_SERVING:
+        if (!app_buffers_installed(a)) return app_wait();
+        break;
     }
     app_result r = app_ok();
     app_buffer *b;
@@ -363,7 +373,7 @@ static app_result execute(app *a, app_command *cmd)
     case APP_CLOSE_DISCARD: case APP_SELECT: case APP_TYPE: case APP_DELETE: case APP_REPLACE:
     case APP_UNDO: case APP_REDO: case APP_SAVE: case APP_VERB_COUNT: break;
     }
-    b = active_target(a, &r);
+    b = active_target(a, cmd->verb, &r);
     if (!b) return r;
     if (cmd->verb == APP_CLOSE_DISCARD) {
         r = app_buffers_close(b);
@@ -433,6 +443,7 @@ static void route(const work_msg *m, void *ud)
     app *a = ud;
     a->moved = true;
     if (a->log && journal_receive(a->log, m)) return;
+    if (a->session == SESSION_RECOVERING) return;   /* what nobody else can have asked for */
     app_buffers_mail(a, m);
 }
 
@@ -449,14 +460,53 @@ static void interest(app *a)
     else app_fail(a, app_why(APP_ORIGIN_OS, (int)err));
 }
 
+/* (G) Between two attempts to get a journal back whose image the disk may
+ * have lost: each may write a whole image. */
+#define REPAIR_NS UINT64_C(5000000000)
+
+static bool awaits_repair(const app *a)
+{
+    switch (journal_state(a->log)) {
+    case JOURNAL_WRITEBACK_LOST:
+    case JOURNAL_NAME_UNCERTAIN:
+    case JOURNAL_PARENT_PENDING: return true;
+    case JOURNAL_RECOVERING:
+    case JOURNAL_HEALTHY:
+    case JOURNAL_GAP: break;
+    }
+    return false;
+}
+
 /* A gap is repaired by writing the held frame again: once per turn, so that
- * a disk that keeps refusing costs one attempt per event, not a loop. */
+ * a disk that keeps refusing costs one attempt per event, not a loop. The
+ * other failures are attempted again by the clock. */
 static void repair(app *a)
 {
-    if (!a->log || journal_state(a->log) != JOURNAL_GAP) return;
-    journal_err e = journal_reconcile(a->log);
-    if (a->repair_failed != (e == JOURNAL_WAIT) || e != JOURNAL_WAIT) a->moved = true;
-    a->repair_failed = e == JOURNAL_WAIT;
+    if (!a->log) return;
+    bool gap = journal_state(a->log) == JOURNAL_GAP, failed = true;
+    if (!gap && !awaits_repair(a)) {
+        a->repair_failed = false;
+        return;
+    }
+    if (!gap && a->repair_failed && os_now_ns() < a->repair_at) return;
+    switch (journal_reconcile(a->log)) {
+    case JOURNAL_OK:
+        a->moved = true;
+        failed = false;
+        break;
+    case JOURNAL_WAIT:          /* a gap's frame is refused still, or an attempt runs */
+        failed = gap;
+        break;
+    case JOURNAL_SOURCE:
+    case JOURNAL_SUPERSEDED:
+    case JOURNAL_DAMAGED:
+    case JOURNAL_LIMIT:
+    case JOURNAL_NOMEM:
+    case JOURNAL_IO: break;
+    }
+    if (failed != a->repair_failed) a->moved = true;
+    a->repair_failed = failed;
+    if (failed) a->repair_at = os_now_ns() + REPAIR_NS;
 }
 
 /* A broken stream ends with its diagnosis on ID 0, after every command that
@@ -485,6 +535,8 @@ app_step_result app_step(app *a)
     (void)os_waitset_wait(&a->wait, 0, ev, sizeof ev / sizeof *ev, &n);
     bool mail = work_mailbox_pending(a->pool);
     for (size_t i = 0; i < n; i++) mail |= ev[i].tag == TAG_POOL;
+    for (size_t i = 0; i < n; i++)
+        if (ev[i].tag == TAG_IPC) app_alone_answer(a);
 
     if (app_conn_read(&a->conn)) a->moved = true;
     repair(a);
@@ -495,6 +547,7 @@ app_step_result app_step(app *a)
         journal_service(a->log);
         a->moved = true;
     }
+    app_save_controllers(a);
     app_buffers_service(a);
     app_save_service(a);
     app_session_service(a);
@@ -517,11 +570,12 @@ bool app_work_pending(const app *a)
 uint64_t app_next_deadline_ns(const app *a)
 {
     uint64_t at = a->window ? app_window_deadline_ns(a->window) : OS_DEADLINE_NEVER;
-    /* A broken journal takes no barrier; its repair is a turn of its own.
+    /* A broken journal takes no barrier; its repair has a time of its own.
      * A drain syncs everything itself. */
     if (a->session == SESSION_SERVING && a->barrier == BARRIER_DUE && a->barrier_at < at &&
         journal_state(a->log) == JOURNAL_HEALTHY)
         at = a->barrier_at;
+    if (a->log && a->repair_failed && a->repair_at < at && awaits_repair(a)) at = a->repair_at;
     return at;
 }
 
@@ -537,6 +591,8 @@ static void release(app *a)
     if (a->entries.base) base_pool_free(&a->entries);
     if (a->files.base) base_pool_free(&a->files);
     if (a->counts.base) base_pool_free(&a->counts);
+    app_alone_deaf(a);
+    os_file_close(&a->lock);
     os_dir_close(&a->journal_dir);
     os_waitset_close(&a->wait);
     app_conn_close(&a->conn);
@@ -563,6 +619,7 @@ app_result app_create(app **out, int command_fd, const char *journal_path)
     /* Fresh reservations read as zero. */
     a->wait = (os_waitset)OS_WAITSET_INIT;
     a->journal_dir = (os_dir)OS_DIR_INIT;
+    a->lock = (os_file)OS_FILE_INIT;
     a->memory = memory;
     a->generation = 1;
     os_err err = app_conn_init(&a->conn, &a->memory, command_fd);

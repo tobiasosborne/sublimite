@@ -45,6 +45,10 @@ typedef enum app_err {
     APP_ERR_NOT_BOUND,        /* SAVE on a buffer without a file */
     APP_ERR_UNSUPPORTED,      /* its bead has not landed */
     APP_ERR_LOCKED,           /* another editor holds the session */
+    /* why a draft's text cannot be rebuilt (v2-5ps.md, section 2) */
+    APP_ERR_FILE_GONE,        /* the file it changes is missing */
+    APP_ERR_FILE_CHANGED,     /* another program changed or replaced it */
+    APP_ERR_FILE_TOUCHED,     /* its attributes changed, perhaps its content too */
     APP_ERR_COUNT
 } app_err;
 
