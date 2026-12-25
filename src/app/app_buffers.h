@@ -29,9 +29,9 @@ app_result app_buffers_select(app *a, uint64_t owner);
 app_result app_buffers_close(app_buffer *b);
 void app_buffers_service(app *a);
 
-/* One command on b. OK completed it (also a no-op) and its boundary is
- * published; WAIT admitted it and app_buffers_settled reports its end;
- * REFUSED left the text as it was. */
+/* One command on b. OK completed or admitted it: an admitted one goes on over
+ * the next turns, and its boundary is published at its end. WAIT asks for a
+ * retry; REFUSED left the text as it was. */
 app_result app_buffers_type(app_buffer *b, const unsigned char *bytes, size_t n,
                             uint64_t receipt_ns);
 app_result app_buffers_delete(app_buffer *b, uint64_t off, uint64_t len, uint64_t receipt_ns);
