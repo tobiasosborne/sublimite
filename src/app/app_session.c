@@ -378,7 +378,7 @@ app_result app_session_start(app *a, const char *journal_path)
 void app_session_discard(app *a)
 {
     for (app_buffer *b = a->first; b; b = b->next)
-        if (!app_buffer_draft(b)) b->discarded = true;
+        if (b->state == BUF_LIVE) b->discarded = true;
 }
 
 void app_session_shutdown(app *a)
@@ -393,8 +393,6 @@ void app_session_shutdown(app *a)
     }
     a->session = SESSION_DRAINING;
     a->drain = a->window ? DRAIN_WINDOW : a->unopened ? DRAIN_RETIRE : DRAIN_SETTLE;
-    /* The window asks about the text it shows, and about no other yet. */
-    if (a->window && a->active && app_buffer_unsaved(a->active)) a->active->discarded = true;
     app_buffers_abandon_opens(a, app_why(APP_ORIGIN_APP, APP_ERR_CLOSING));
     a->moved = true;
 }

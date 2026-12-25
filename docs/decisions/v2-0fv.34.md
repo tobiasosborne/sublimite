@@ -50,9 +50,18 @@ Compaction waits for rotation (v2-0fv.30). The preview (v2-g1m) is described at 
 * **Cover.** A text whose file no longer brings it back (another program changed it, or a direct save) is written into
   the journal by value before its file is replaced. Up to 64 KiB (G, `JOURNAL_SELF_CONTAINED_LIMIT`): an image cannot be
   rotated yet, so a larger one would only fill it. A larger text is saved without cover.
-* **Dependents are refused** (`OTHER_DEPENDENT`, naming the owner): a save whose rename takes the bytes of another mapped
-  text, or of a draft that failed only for lack of memory. Asked at admission, in the fence and before a direct save.
-  Two mapped hard links therefore save only after the other text is closed. The peer checkpoint of v2-27l's duty 2 has no caller.
+* **Dependents are refused** (`OTHER_DEPENDENT`, naming the owner): a save whose rename takes the file that another text
+  still reads. That file is the inode of the text's own mapping, because a recovered text has no `source` and a saved one
+  is bound to a newer inode than it reads. Asked at admission, in the fence and before a direct save. A text being closed
+  does not count. The way out is always there: go to the other text, save it, close it. Its own save takes only the inode
+  that it is bound to. The peer checkpoint of v2-27l's duty 2 has no caller.
+* **A draft that only the file as it is could bring back asks instead** (advisor, 2026-12-25), since it can be neither
+  shown nor saved (`APP_CONSENT_DRAFT`): why it failed is UNRESOLVED or LIMIT, and the inode of its declaration
+  (`rests_on`) is the destination's. A draft whose file has changed, or is gone, holds nobody back. After the answer its
+  records stay and it is listed as before. The stream agrees with a second SAVE, as to a changed file.
+* **The tab's own key is always the displaced one**, also for a destination that does not exist yet: an undo behind that
+  save is then journaled by value. No road of step 2 is known to need it (a mapped text whose file was renamed can no
+  longer be read at all); Save As will.
 * **A journal that fails behind the rename** does not make the save fail. savectl then stands in FINISHING, where only
   records are missing. The app proves the file by itself (`SAVE_PROVE`): the inode that the fence was told, the length
   and the CRC of the whole admitted text, through `file_temp_recover`. Without the proof the file is looked at anew.
@@ -95,6 +104,8 @@ Compaction waits for rotation (v2-0fv.30). The preview (v2-g1m) is described at 
     expected absent, which makes the rename exclusive. A name taken in between is passed over. A long NAME is cut
     between characters. After the save it is the text of that file.
   * No record has a time, so its label has none.
+  * Every entry for the same file, opened by this start or later, takes its place in front of the text before it can be
+    seen: one Ctrl+PageDown leads to the text, and the window that shows the file says that the text is there.
 * **The reason of a draft** is found by looking at the declared file: FILE_GONE, FILE_CHANGED, FILE_TOUCHED (same bytes as
   far as size and times tell, other ctime), LIMIT, or UNRESOLVED. Opening the draft's file makes a new entry beside it.
 * **A caret** is clamped to the text and snapped by A34's rule, because its VIEW may be older than the text.
@@ -122,6 +133,8 @@ Compaction waits for rotation (v2-0fv.30). The preview (v2-g1m) is described at 
   since the holder may just be ending or starting. Then `another editor has ... open and does not answer`, exit 1. It
   has written nothing but, at most, the empty lock file.
 * A path handed over whose file does not exist becomes an empty text with that name, as at a first start.
+* **A file handed over opens behind the text that is shown** and comes to the front when it is there. An open that hangs
+  so never takes the keyboard from a text the user has. The window is raised at once.
 
 ## Preview (v2-g1m)
 
@@ -130,8 +143,25 @@ Compaction waits for rotation (v2-0fv.30). The preview (v2-g1m) is described at 
   layout, not for its frame.
 * **Text reaches the page cache with its key and the disk within a second.** The first text since the last barrier starts
   1 s (G); then one VIEW record and one sync cover everything before them. Text typed meanwhile is owed the next one.
-* **A broken journal**: the row says so, every change is refused, and motions, save and quit work. A clean quit then
-  leaves without the writer's own close, which would wait for a repair that cannot come, and removes the image.
+* **A broken journal**: the row says so, every change is refused, and motions, save and quit work ("Saved. Crash recovery
+  is off"). A clean quit then leaves without the writer's own close, which would wait for a repair that cannot come, and
+  removes the image.
+* **Several texts, no tab bar.** Ctrl+PageDown and Ctrl+PageUp go round all open texts and drafts in session order; with
+  more than one the row shows "2/3" before the position. Each keeps its scroll position. A switch withdraws a question,
+  because that was about the text left behind. Ctrl+W closes the text shown: a saved one at once, an unsaved one or a
+  draft after its question. It never ends the program: after the last text comes an empty one.
+* **Quitting asks once, for all**, with the number of unsaved texts. The answer covers exactly that number: when it
+  changes, the question is withdrawn. Drafts, and texts still on their way from the journal, are not asked about and stay
+  in the image; nobody has seen them, so nobody can have given them up.
+* **A page is an empty text of the window's own**, without caret and position: for a draft, whose reason the row gives, and
+  while recovery reads a file ("Checking NAME for unsaved text: 120 of 500 MB"). Keys pressed on a draft's page do
+  nothing, but switching, closing and quitting. Keys pressed while recovery reads wait for the text; Ctrl+Q ends at
+  once and leaves the image as it was.
+* **What the last run left is said once**: at the first look at a text that it is back, or stands beside its file; then,
+  each as the row becomes free, that the journal was damaged (with the copy's name; recovery hears that it was told when
+  a presented frame had it) and that there is a draft.
+* **The end of a save is told for the text it belongs to**, by name when another one is shown. A question is asked only
+  over its own text; for another one the row says to go there. One more Ctrl+S, for any text, can wait for a running save.
 * **A save first looks at the file on a worker**, and that one look gives both facts a request must agree to: it changed,
   and its owner may not write it (`needs`). A save that misses one ends HELD with nothing written. A request that agrees
   replaces exactly the version found, never by force, so another change in between is held again. What is no longer a
@@ -168,9 +198,9 @@ Compaction waits for rotation (v2-0fv.30). The preview (v2-g1m) is described at 
     has taken it, since X gives no word on a title, and is told again after each new size or map. It does not stand in for
     a row that is too narrow.
   * The row keeps the question before the position and the name. It needs its own length and 5 cells (the name's first
-    cell, the modified mark, three spaces): 71 columns for the longest, 64 for a file changed and
-    protected, 44 for the two others. Narrower, the row says "Widen the window to answer"
-    in its place and Ctrl+Enter does nothing.
+    cell, the modified mark, three spaces): 71 columns for closing over one unsaved text, 86 with a draft in the way (96
+    with all three facts), 64 for a file changed and protected, 44 for the two others. Narrower, the row says "Widen the
+    window to answer" in its place and Ctrl+Enter does nothing.
   * The command stream has one parent that decides, so its SAVE agrees to the mode at once. A mouse alone cannot
     discard until the prompt of step 3.
 * **A save asked for while one runs follows it**, without consent, when the first left something unsaved or failed. A
@@ -222,5 +252,5 @@ Compaction waits for rotation (v2-0fv.30). The preview (v2-g1m) is described at 
 * **Small changes in lower layers**, each with its test: `os_dir_create` (nothing else makes the data directory),
   `PLAT_TITLE` (the mark of unsaved text), and in font: only a space may be blank, and C1 controls are no text.
 
-Not there: clipboard, open, find, tabs, wrapping, syntax colours, and bidirectional and shaped text. The first
+Not there: clipboard, open, find, a tab bar, wrapping, syntax colours, and bidirectional and shaped text. The first
 four say so in the status row.

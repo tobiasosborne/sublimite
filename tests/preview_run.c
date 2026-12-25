@@ -310,10 +310,23 @@ static bool inked(const picture *p, int row, int col)
 #define NEWS_CHANGED "Changed on disk, nothing replaced. Ctrl+S asks again"
 #define NEWS_PROTECTED "Now write-protected, nothing replaced. Ctrl+S asks again"
 #define NEWS_DELETED "Deleted on disk, nothing written. Ctrl+S asks again"
+#define BACK_AGAIN "Unsaved text is back"
+#define HAS_BESIDE "Unsaved text of this file is kept. Ctrl+PageDown shows it"
+#define IS_BESIDE "Unsaved text. The file has changed since. Ctrl+S saves it as .recovered"
+#define ASK_BOTH_TEXTS "Unsaved changes in 2 texts. Ctrl+Enter discards them and closes"
+#define ASK_CLOSE "Unsaved changes. Ctrl+Enter discards them and closes this text"
+#define HAS_DRAFT "Unsaved text that cannot be shown is kept. Ctrl+PageDown leads to it"
+#define LINKED "Saved; other hard links keep the old text"
+#define BLOCKED "The text in one.txt still reads from this file. Close one.txt first"
+#define BLOCKED_UNSAVED "The text in one.txt still reads from this file. Save and close one.txt first"
+#define DAMAGED "The crash journal was damaged. A copy is kept: session.journal"
+#define NO_OPEN "secret.txt was not opened: "
 #define NEWS_NO_FILE "No longer a regular file, nothing replaced"
 static const char *const says_what[] = { "Saved", "Not saved: ", ASK_REPLACE, ASK_DISCARD, ASK_PROTECTED, ASK_BOTH,
                                          WIDEN, NEWS_AGAIN, NEWS_CHANGED, NEWS_PROTECTED, NEWS_DELETED, NEWS_NO_FILE,
-                                         "Font size 12 pt", "Font size 11 pt", "font size 11 pt" };
+                                         "Font size 12 pt", "Font size 11 pt", "font size 11 pt", BACK_AGAIN, HAS_BESIDE,
+                                         IS_BESIDE, ASK_BOTH_TEXTS, ASK_CLOSE, HAS_DRAFT, LINKED, BLOCKED, BLOCKED_UNSAVED, DAMAGED,
+                                         NO_OPEN, "one.txt: Saved" };
 #define FIRST_SAID 1    /* the row of the first */
 static const char *const ask_replace = ASK_REPLACE, *const ask_protected = ASK_PROTECTED,
                   *const ask_both = ASK_BOTH, *const ask_discard = ASK_DISCARD;
@@ -333,15 +346,20 @@ static void mask(const picture *p, int px0, int py0, int n, uint8_t *out)
             }
 }
 
-/* The status row shows the first n cells of that row of the text. */
-static bool says_row(int row, int n)
+/* The first n cells of that row of the text, as the status row shows them. */
+static uint8_t wanted[1 << 16];
+static void learn(const picture *p, int row, int n)
 {
-    static uint8_t want[1 << 16], got[1 << 16];
-    picture p = look();
+    CHECK(n <= 256 && (size_t)(n * cell.w * cell.h) <= sizeof wanted && cell.y % cell.h == 0);
+    mask(p, cell.x, cell.y + row * cell.h, n, wanted);
+}
+static bool says_learnt(const picture *of, int n)
+{
+    static uint8_t got[sizeof wanted];
+    const uint8_t *want = wanted;
+    picture p = *of;
     int y = (p.h / cell.h - 1) * cell.h;
     size_t size = (size_t)(n * cell.w * cell.h);
-    CHECK(n <= 256 && size <= sizeof want && cell.y % cell.h == 0);
-    mask(&p, cell.x, cell.y + row * cell.h, n, want);
     for (int px = 0; px + n * cell.w <= p.w; px += cell.w) {
         int wrong[256] = { 0 }, worst = 0;
         mask(&p, px, y, n, got);
@@ -351,6 +369,12 @@ static bool says_row(int row, int n)
         if (worst * 25 < cell.w * cell.h) return true;  /* (G) blending rounds, no two letters are this near */
     }
     return false;
+}
+static bool says_row(int row, int n)
+{
+    picture p = look();
+    learn(&p, row, n);
+    return says_learnt(&p, n);
 }
 
 static int said_in(const char *message)
@@ -366,7 +390,7 @@ static bool says(const char *message) { return says_row(said_in(message), (int)s
 /* first, a newline and the messages. */
 static const char *file_of(const char *first)
 {
-    static char text[4][900];
+    static char text[4][2000];
     static int turn;
     char *t = text[turn++ % 4];
     int n = snprintf(t, sizeof text[0], "%s\n", first);
@@ -485,6 +509,8 @@ static void launch(const char *const *args)
         (void)setenv("PREVIEW_RUN_SETTLED", in_root("settled"), 1);
         (void)setenv("PREVIEW_RUN_FULL_DISK", in_root("full-disk"), 1);
         (void)setenv("PREVIEW_RUN_HOLD_LOOP", in_root("hold-loop"), 1);
+        (void)setenv("PREVIEW_RUN_FAIL_READ", in_root("fail-read"), 1);
+        (void)setenv("PREVIEW_RUN_HOLD_READ", in_root("hold-read"), 1);
         (void)setenv("PREVIEW_RUN_HOLD_PRESENT", in_root("hold-present"), 1);
         int log = open(in_root("editor.log"), O_WRONLY | O_CREAT | O_TRUNC, 0600);
         (void)dup2(log, 2);
@@ -542,7 +568,7 @@ static const char *title(void)
 static bool title_marked(void)
 {
     static const char mark[] = "\xe2\x80\xa2 ";
-    CHECK(strstr(title(), "PREVIEW, no crash recovery"));
+    CHECK(strstr(title(), "PREVIEW"));
     return !strncmp(title(), mark, sizeof mark - 1u);
 }
 
@@ -571,6 +597,20 @@ static void quit(int want)
     chord(CTRL, 0, 'q');
     CHECK(ended() == want);
     CHECK(journals() == 0);
+}
+
+/* The same for a text whose caret comes back at that column of the first row. */
+static void start_at(const char *const *args, int column)
+{
+    start(args);
+    cell.x -= column * cell.w;
+}
+
+/* The image has something for the next start. */
+static void quit_kept(void)
+{
+    chord(CTRL, 0, 'q');
+    CHECK(ended() == 0 && journals() == 1);
 }
 
 static void answer(uint32_t enter) { chord(CTRL, 0, enter); }
@@ -695,25 +735,497 @@ static void failed_sync(void)
     (void)unlink(in_root("fail-sync"));
 }
 
-/* A crash leaves the journal where a later version can read it. */
+static void killed(void)
+{
+    linger();               /* the last key is in the journal */
+    stop(&editor);
+    window = 0;
+    CHECK(journals() == 1);
+}
+
+/* Killed while text is unsaved, and started again: it is there, with its
+ * caret, and is saved like any other. */
 static void crash(void)
 {
-    const char *path = in_root("crash.txt"), *const args[] = { path, NULL };
-    put(path, "text\n", 5);
+    const char *path = in_root("crash.txt"), *const args[] = { path, NULL }, *const none[] = { NULL };
+    put_text(path, file_of(""));
+    start(args);
+    key('a');
+    key('b');
+    key(BACK);
+    WAIT_FOR(shows_caret(0, 1));
+    (void)usleep(1500000);  /* (P) app_session's BARRIER_DELAY_NS is 1 s; the caret goes with it */
+    killed();
+    CHECK(holds_text(path, file_of("")));
+    start_at(none, 1);
+    WAIT_FOR(says(BACK_AGAIN) && title_marked() && strstr(title(), "crash.txt"));
+    key('c');               /* behind the a */
+    WAIT_FOR(shows_caret(0, 2));
+    killed();
+    start_at(args, 2);            /* and named again: one text, not two */
+    WAIT_FOR(says(BACK_AGAIN));
+    chord(CTRL, 0, 's');
+    WAIT_FOR(holds_text(path, file_of("ac")));
+    WAIT_FOR(!title_marked());
+    quit(0);
+}
+
+/* Another start while one runs: its exit code. */
+static int second(const char *const *args)
+{
+    pid_t first = editor;
+    xcb_window_t its = window;
+    editor = fork();
+    CHECK(editor >= 0);
+    if (editor == 0) {
+        const char *argv[8] = { binary };
+        for (int i = 0; args[i]; i++) argv[i + 1] = args[i];
+        (void)prctl(PR_SET_PDEATHSIG, SIGKILL);
+        (void)setenv("DISPLAY", display, 1);
+        int log = open(in_root("second.log"), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        (void)dup2(log, 2);
+        execv(binary, (char *const *)(uintptr_t)argv);
+        _exit(127);
+    }
+    int code = ended();
+    editor = first;
+    window = its;
+    return code;
+}
+
+/* A second start gives its file to the first. Both texts can be reached,
+ * come back after a kill, and are asked about once. */
+static void two_texts(void)
+{
+    const char *a = in_root("one.txt"), *b = in_root("two.txt"), *const args[] = { a, NULL },
+               *const other[] = { b, NULL }, *const none[] = { NULL };
+    put_text(a, file_of(""));
+    put_text(b, file_of(""));
     start(args);
     key('a');
     WAIT_FOR(shows_caret(0, 1));
-    stop(&editor);
-    window = 0;
-    CHECK(journals() == 1 && holds(path, "text\n", 5));
-    char leaf[300];
-    DIR *d = opendir(in_root("data/sublimite-v2"));
-    for (struct dirent *e; (e = readdir(d));)
-        if (strstr(e->d_name, ".journal")) {
-            (void)snprintf(leaf, sizeof leaf, "data/sublimite-v2/%s", e->d_name);
-            (void)unlink(in_root(leaf));
-        }
-    (void)closedir(d);
+    CHECK(second(other) == 0);
+    WAIT_FOR(strstr(title(), "two.txt"));
+    WAIT_FOR(shows_caret(0, 0));
+    key('b');
+    key('b');
+    WAIT_FOR(shows_caret(0, 2));
+    chord(CTRL, 0, PAGE_UP);
+    WAIT_FOR(strstr(title(), "one.txt") && shows_caret(0, 1));
+    key('a');
+    WAIT_FOR(shows_caret(0, 2));
+    chord(CTRL, 0, PAGE_DOWN);
+    WAIT_FOR(strstr(title(), "two.txt") && shows_caret(0, 2));
+    chord(CTRL, 0, PAGE_DOWN);              /* round */
+    WAIT_FOR(strstr(title(), "one.txt"));
+    killed();
+    start_at(none, 2);
+    WAIT_FOR(strstr(title(), "one.txt"));
+    chord(CTRL, 0, 's');
+    WAIT_FOR(holds_text(a, file_of("aa")));
+    WAIT_FOR(says("Saved"));
+    key('a');
+    WAIT_FOR(title_marked());
+    chord(CTRL, 0, 'q');
+    WAIT_FOR(says(ASK_BOTH_TEXTS));
+    linger();
+    chord(CTRL, 0, PAGE_DOWN);              /* withdraws it */
+    WAIT_FOR(strstr(title(), "two.txt"));
+    answer(ENTER);
+    linger();
+    int status;
+    CHECK(alive(&status));
+    chord(CTRL, 0, 'q');
+    WAIT_FOR(says(ASK_BOTH_TEXTS));
+    linger();
+    answer(ENTER);
+    CHECK(ended() == 0 && journals() == 0);
+    CHECK(holds_text(a, file_of("aa")) && holds_text(b, file_of("")));
+}
+
+/* A text given up by itself, and one that is saved goes without a question. */
+static void close_one(void)
+{
+    const char *a = in_root("one.txt"), *b = in_root("two.txt"), *const args[] = { a, NULL },
+               *const other[] = { b, NULL };
+    put_text(a, file_of(""));
+    put_text(b, file_of(""));
+    start(args);
+    CHECK(second(other) == 0);
+    WAIT_FOR(strstr(title(), "two.txt") && shows_caret(0, 0));
+    key('b');
+    WAIT_FOR(shows_caret(0, 1));
+    chord(CTRL, 0, 'w');
+    WAIT_FOR(says(ASK_CLOSE));
+    linger();
+    chord(CTRL, 0, 'w');                    /* the key that asks never answers */
+    linger();
+    CHECK(strstr(title(), "two.txt"));
+    answer(ENTER);
+    WAIT_FOR(strstr(title(), "one.txt"));
+    chord(CTRL, 0, 'w');
+    WAIT_FOR(strstr(title(), "untitled"));
+    key('x');
+    WAIT_FOR(shows_caret(0, 1));
+    key(BACK);
+    WAIT_FOR(shows_caret(0, 0));
+    quit_discard();
+    CHECK(holds_text(a, file_of("")) && holds_text(b, file_of("")));
+}
+
+/* The file was written by another program after the kill: it is shown, the
+ * text stands behind it and is saved under a name of its own. */
+static void newer_file(void)
+{
+    const char *path = in_root("newer.txt"), *own = in_root("newer.txt.recovered"), *const args[] = { path, NULL };
+    put_text(path, file_of(""));
+    start(args);
+    key('a');
+    WAIT_FOR(shows_caret(0, 1));
+    killed();
+    put_text(path, file_of("theirs"));
+    start(args);
+    WAIT_FOR(says(HAS_BESIDE) && !title_marked());
+    chord(CTRL, 0, 'w');
+    WAIT_FOR(says(IS_BESIDE) && title_marked());
+    CHECK(second(args) == 0);               /* opened again it stands before its text again */
+    WAIT_FOR(says(HAS_BESIDE) && !title_marked());
+    chord(CTRL, 0, PAGE_DOWN);
+    WAIT_FOR(says(IS_BESIDE) && title_marked());
+    chord(CTRL, 0, 's');
+    WAIT_FOR(holds_text(own, file_of("a")) && holds_text(path, file_of("theirs")));
+    WAIT_FOR(says("Saved") && !title_marked() && strstr(title(), "newer.txt.recovered"));
+    quit(0);
+}
+
+/* A text that leans on a file which is another one now cannot be shown. It
+ * stays until the user gives it up. */
+static void draft(void)
+{
+    enum { SIZE = 4 << 20 };
+    static char text[SIZE];
+    const char *path = in_root("lost.txt"), *note = in_root("note.txt"), *const args[] = { path, NULL },
+               *const other[] = { note, NULL };
+    for (size_t i = 0; i < SIZE; i++) text[i] = i % 32u == 31u ? '\n' : 'x';
+    put(path, text, SIZE);
+    put_text(note, file_of(""));
+    (void)setenv("PREVIEW_RUN_SMALL_MEMORY", "1", 1);
+    launch(args);
+    WAIT_FOR(calibrated() && cell.x == 10 * cell.w);    /* 131073 lines are counted */
+    key('a');
+    WAIT_FOR(shows_caret(0, 1));
+    killed();
+    put(path, "short\n", 6);
+    for (int round = 0; round < 2; round++) {
+        start(other);
+        WAIT_FOR(says(HAS_DRAFT));
+        quit_kept();                        /* nothing to ask about */
+    }
+    start(other);
+    chord(CTRL, 0, PAGE_DOWN);
+    WAIT_FOR(strstr(title(), "lost.txt"));
+    key('x');
+    linger();
+    uint64_t row = status_hash();
+    chord(CTRL, 0, 'w');
+    WAIT_FOR(status_hash() != row);
+    linger();
+    answer(ENTER);
+    WAIT_FOR(strstr(title(), "note.txt"));
+    quit(0);
+    (void)unsetenv("PREVIEW_RUN_SMALL_MEMORY");
+    CHECK(holds(path, "short\n", 6));
+}
+
+/* A kill with saved texts open, and a start that names a file to come: that
+ * one is shown, and the others are there. */
+static void new_after_kill(void)
+{
+    const char *a = in_root("first.txt"), *to_come = in_root("to-come.txt"), *const args[] = { a, NULL },
+               *const next[] = { to_come, NULL };
+    put_text(a, file_of(""));
+    start(args);
+    key('a');
+    chord(CTRL, 0, 's');
+    WAIT_FOR(holds_text(a, file_of("a")));
+    WAIT_FOR(!title_marked());
+    killed();
+    start(next);
+    WAIT_FOR(strstr(title(), "to-come.txt"));
+    key('b');
+    WAIT_FOR(shows_caret(0, 1));
+    chord(CTRL, 0, 's');
+    WAIT_FOR(holds(to_come, "b", 1));
+    WAIT_FOR(!title_marked());
+    chord(CTRL, 0, PAGE_DOWN);
+    WAIT_FOR(strstr(title(), "first.txt"));
+    quit(0);
+}
+
+/* Two names of one large file. The first text goes on reading the old file
+ * after its save, so the second one's save would take that away. The row
+ * says what to do, and that works. */
+static void blocked(void)
+{
+    enum { SIZE = 5 << 20 };
+    static char text[SIZE + 1];
+    const char *a = in_root("one.txt"), *b = in_root("two.txt"), *const args[] = { a, NULL },
+               *const other[] = { b, NULL };
+    text[0] = 'x';
+    char *at = text + 1;
+    for (size_t i = 0; i < SIZE; i++) at[i] = i % 100u == 99u ? '\n' : 'x';
+    memcpy(at + 100, BLOCKED, sizeof BLOCKED - 1);
+    memcpy(at + 200, BLOCKED_UNSAVED, sizeof BLOCKED_UNSAVED - 1);
+    put(a, at, SIZE);
+    (void)unlink(b);                        /* another case's */
+    CHECK(link(a, b) == 0);
+    (void)setenv("PREVIEW_RUN_SMALL_MEMORY", "1", 1);
+    launch(args);
+    WAIT_FOR(calibrated() && cell.x == 9 * cell.w);
+    key('x');
+    WAIT_FOR(shows_caret(0, 1));
+    chord(CTRL, 0, 's');
+    WAIT_FOR(!title_marked());
+    CHECK(second(other) == 0);
+    WAIT_FOR(strstr(title(), "two.txt") && shows_caret(0, 0));
+    key('x');
+    WAIT_FOR(shows_caret(0, 1));
+    chord(CTRL, 0, 's');
+    WAIT_FOR(says_row(1, (int)sizeof BLOCKED - 1));
+    CHECK(holds(b, at, SIZE));
+    chord(CTRL, 0, PAGE_DOWN);
+    WAIT_FOR(strstr(title(), "one.txt"));
+    key('y');
+    WAIT_FOR(shows_caret(0, 2));
+    chord(CTRL, 0, PAGE_DOWN);
+    WAIT_FOR(strstr(title(), "two.txt") && shows_caret(0, 1));
+    chord(CTRL, 0, 's');
+    WAIT_FOR(says_row(2, (int)sizeof BLOCKED_UNSAVED - 1));
+    chord(CTRL, 0, PAGE_DOWN);
+    WAIT_FOR(strstr(title(), "one.txt") && title_marked());
+    chord(CTRL, 0, 's');
+    WAIT_FOR(!title_marked());
+    chord(CTRL, 0, 'w');
+    WAIT_FOR(strstr(title(), "two.txt"));
+    chord(CTRL, 0, 's');
+    WAIT_FOR(holds(b, text, SIZE + 1));
+    WAIT_FOR(!title_marked());
+    quit(0);
+    (void)unsetenv("PREVIEW_RUN_SMALL_MEMORY");
+}
+
+/* A save goes on while another text is shown, and one more waits for it. */
+static void saves_apart(void)
+{
+    const char *a = in_root("one.txt"), *b = in_root("two.txt"), *no = in_root("secret.txt"),
+               *const args[] = { a, NULL }, *const other[] = { b, NULL }, *const third[] = { no, NULL };
+    put_text(a, file_of(""));
+    put_text(b, file_of(""));
+    start(args);
+    key('a');
+    WAIT_FOR(shows_caret(0, 1));
+    CHECK(second(other) == 0);
+    WAIT_FOR(strstr(title(), "two.txt") && shows_caret(0, 0));
+    key('b');
+    WAIT_FOR(shows_caret(0, 1));
+    chord(CTRL, 0, PAGE_UP);
+    WAIT_FOR(strstr(title(), "one.txt"));
+    put(in_root("hold-save"), "", 0);
+    chord(CTRL, 0, 's');
+    chord(CTRL, 0, PAGE_DOWN);
+    WAIT_FOR(strstr(title(), "two.txt"));
+    linger();
+    CHECK(unlink(in_root("hold-save")) == 0);
+    WAIT_FOR(says("one.txt: Saved"));
+    CHECK(holds_text(a, file_of("a")) && title_marked());
+    put(in_root("hold-save"), "", 0);
+    chord(CTRL, 0, PAGE_UP);
+    WAIT_FOR(strstr(title(), "one.txt") && !title_marked());
+    key('a');
+    WAIT_FOR(shows_caret(0, 2));
+    chord(CTRL, 0, 's');
+    chord(CTRL, 0, PAGE_DOWN);
+    chord(CTRL, 0, 's');                    /* waits */
+    chord(CTRL, 0, 'q');                    /* for both */
+    linger();
+    CHECK(holds_text(b, file_of("")));
+    CHECK(unlink(in_root("hold-save")) == 0);
+    CHECK(ended() == 0 && journals() == 0);
+    CHECK(holds_text(a, file_of("aa")) && holds_text(b, file_of("b")));
+    /* A file that cannot be read leaves the text that is shown. */
+    put(no, "", 0);
+    CHECK(chmod(no, 0) == 0);
+    start(args);
+    if (access(no, R_OK) != 0) {
+        CHECK(second(third) == 0);
+        WAIT_FOR(says(NO_OPEN));
+        CHECK(strstr(title(), "one.txt"));
+    }
+    quit(0);
+}
+
+/* A journal damaged behind the last text: what stood before is back, and the
+ * copy is named, once. */
+static void damaged(void)
+{
+    const char *path = in_root("dmg.txt"), *const args[] = { path, NULL };
+    put_text(path, file_of(""));
+    start(args);
+    for (int i = 1; i <= 20; i++) {
+        key('a');
+        WAIT_FOR(shows_caret(0, i));
+        if (i == 1) (void)usleep(1500000);  /* (P) as in crash */
+    }
+    killed();
+    static char image[1 << 20];
+    char name[1300];
+    (void)snprintf(name, sizeof name, "%s/data/sublimite-v2/session.journal", root);
+    int fd = open(name, O_RDWR | O_CLOEXEC);
+    CHECK(fd >= 0);
+    ssize_t n = pread(fd, image, sizeof image, 0);
+    CHECK(n > 600 && n < (ssize_t)sizeof image && pwrite(fd, "\xff\xff\xff\xff", 4, n - 300) == 4);
+    close(fd);
+    for (int run = 0; run < 2; run++) {
+        launch(args);
+        WAIT_FOR(title_marked());
+        linger();
+        key(HOME);                          /* the first message goes, the next one comes */
+        linger();
+        CHECK(calibrated());
+        CHECK(says(DAMAGED) == (run == 0));
+        if (run == 0) stop(&editor);
+    }
+    CHECK(unlink(strcat(name, ".damaged-1")) == 0);
+    quit_discard();
+}
+
+/* A draft that only its file as it is could bring back: a save over that file
+ * asks, and the draft stays whatever the answer. */
+static void draft_question(void)
+{
+    enum { SIZE = 5 << 20 };
+    static const char question[] = "An unrecovered draft still needs this file's old content. Ctrl+Enter saves anyway";
+    static char text[SIZE + 2];
+    const char *path = in_root("needed.txt"), *const args[] = { path, NULL }, *const none[] = { NULL };
+    for (size_t i = 0; i < SIZE; i++) text[i + 2] = i % 100u == 99u ? '\n' : 'x';
+    memcpy(text + 2 + 100, question, sizeof question - 1);
+    memcpy(text + 2 + 200, HAS_DRAFT, sizeof HAS_DRAFT - 1);
+    put(path, text + 2, SIZE);
+    (void)setenv("PREVIEW_RUN_SMALL_MEMORY", "1", 1);
+    launch(args);
+    WAIT_FOR(calibrated() && cell.x == 9 * cell.w);     /* 52429 lines are counted */
+    key('a');
+    WAIT_FOR(shows_caret(0, 1));
+    chord(CTRL, 0, 's');                    /* from here on a start reads all of it */
+    WAIT_FOR(!title_marked());
+    key('b');
+    WAIT_FOR(shows_caret(0, 2));
+    killed();
+    put(in_root("fail-read"), "", 0);
+    launch(none);
+    WAIT_FOR(strstr(title(), "untitled"));
+    linger();
+    CHECK(unlink(in_root("fail-read")) == 0);
+    CHECK(second(args) == 0);
+    WAIT_FOR(strstr(title(), "needed.txt") && calibrated() && cell.x == 9 * cell.w);
+    key('c');
+    WAIT_FOR(shows_caret(0, 1));
+    chord(CTRL, 0, 's');
+    WAIT_FOR(says_row(1, (int)sizeof question - 1));
+    picture_save("draft-question.ppm");
+    linger();
+    text[1] = 'a';
+    CHECK(holds(path, text + 1, SIZE + 1));
+    answer(ENTER);
+    WAIT_FOR(!title_marked());
+    text[0] = 'c';
+    CHECK(holds(path, text, SIZE + 2));
+    killed();
+    launch(args);
+    WAIT_FOR(shows_caret(0, 0) || shows_caret(0, 1));   /* its place is noted within a second of the key */
+    WAIT_FOR(says_row(2, (int)sizeof HAS_DRAFT - 1));
+    CHECK(holds(path, text, SIZE + 2));
+    quit_kept();
+    CHECK(unlink(in_root("data/sublimite-v2/session.journal")) == 0);   /* not for the next case */
+    (void)unsetenv("PREVIEW_RUN_SMALL_MEMORY");
+}
+
+/* The window is there while recovery reads a file, says so, and can be
+ * closed; the text is there at the start after that. */
+static void checking(void)
+{
+    enum { SIZE = 5 << 20 };
+    static const char progress[] = "Checking check.txt for unsaved text: 0 of 5242 kB";
+    static char text[SIZE + 2];
+    const char *path = in_root("check.txt"), *const args[] = { path, NULL };
+    for (size_t i = 0; i < SIZE; i++) text[i] = i % 64u == 63u ? '\n' : 'x';
+    memcpy(text + 64, progress, sizeof progress - 1);
+    put(path, text, SIZE);
+    (void)setenv("PREVIEW_RUN_SMALL_MEMORY", "1", 1);
+    launch(args);
+    WAIT_FOR(calibrated() && cell.x == 9 * cell.w);     /* 81921 lines are counted */
+    key('a');
+    WAIT_FOR(shows_caret(0, 1));
+    chord(CTRL, 0, 's');                    /* the image has the CRC of all of it */
+    WAIT_FOR(!title_marked());
+    key('b');
+    WAIT_FOR(shows_caret(0, 2));
+    picture p = look();
+    learn(&p, 1, (int)sizeof progress - 1);
+    killed();
+    CHECK(chmod(path, 0640) == 0);
+    put(in_root("hold-read"), "", 0);
+    launch(args);
+    WAIT_FOR(strstr(title(), "check.txt") && (p = look(), says_learnt(&p, (int)sizeof progress - 1)));
+    linger();
+    chord(CTRL, 0, 'q');
+    CHECK(unlink(in_root("hold-read")) == 0);
+    CHECK(ended() == 0 && journals() == 1);
+    launch(args);
+    WAIT_FOR(title_marked());
+    chord(CTRL, 0, 's');                    /* asks: the mode has changed */
+    linger();
+    answer(ENTER);
+    WAIT_FOR(!title_marked());
+    memmove(text + 2, text, SIZE);
+    memcpy(text, "ab", 2);
+    CHECK(holds(path, text, SIZE + 2));
+    quit(0);
+    (void)unsetenv("PREVIEW_RUN_SMALL_MEMORY");
+}
+
+/* The first editor does not answer: nothing is written, and it is said. */
+static void no_answer(void)
+{
+    const char *path = in_root("locked.txt"), *const args[] = { path, NULL };
+    put(path, "text\n", 5);
+    start(args);
+    CHECK(kill(editor, SIGSTOP) == 0);
+    CHECK(second(args) == 1);
+    CHECK(kill(editor, SIGCONT) == 0);
+    char line[1400] = "";
+    FILE *f = fopen(in_root("second.log"), "r");
+    CHECK(f && fgets(line, sizeof line, f) && fclose(f) == 0);
+    CHECK(strstr(line, "does not answer") && journals() == 1);
+    linger();
+    quit(0);
+}
+
+static void hard_link(void)
+{
+    const char *path = in_root("hard.txt"), *name = in_root("hard-2.txt"), *const args[] = { path, NULL };
+    put_text(path, file_of(""));
+    CHECK(link(path, name) == 0);
+    start(args);
+    key('a');
+    WAIT_FOR(shows_caret(0, 1));
+    chord(CTRL, 0, 's');
+    WAIT_FOR(says(LINKED));
+    CHECK(holds_text(path, file_of("a")) && holds_text(name, file_of("")));
+    key('b');
+    chord(CTRL, 0, 's');
+    WAIT_FOR(holds_text(path, file_of("ab")) && says("Saved") && !says(LINKED));
+    quit(0);
 }
 
 /* Quit during a save ends after it, and a server that answers nothing any
@@ -1946,8 +2458,8 @@ static void slow_quit(void)
     put(in_root("hold-sync"), "", 0);
     key('a');
     chord(CTRL, 0, 's');
-    WAIT_FOR(holds(path, "atext\n", 6));
     linger();
+    CHECK(holds(path, "text\n", 5));        /* the journal has to know of the save first */
     chord(CTRL, 0, 'q');
     (void)usleep(1500000);  /* (P) app_session's BARRIER_DELAY_NS is 1 s */
     int status;
@@ -1958,7 +2470,7 @@ static void slow_quit(void)
     (void)printf("quitting on a slow disk: %llu ticks of 100 in 1 s\n", (unsigned long long)spent);
     CHECK(unlink(in_root("hold-sync")) == 0);
     CHECK(spent <= 1);      /* (P) as in idle */
-    CHECK(ended() == 0 && journals() == 0);
+    CHECK(ended() == 0 && journals() == 0 && holds(path, "atext\n", 6));
 }
 
 static void pointer(int row, int col, uint8_t button, bool down)
@@ -2195,7 +2707,8 @@ static void cut_short(void)
     int status;
     put(path, text, SIZE);
     (void)setenv("PREVIEW_RUN_SMALL_MEMORY", "1", 1);
-    start(args);
+    launch(args);
+    WAIT_FOR(calibrated() && cell.x == 10 * cell.w);    /* 131073 lines are counted */
     (void)unsetenv("PREVIEW_RUN_SMALL_MEMORY");
     key('a');
     WAIT_FOR(shows_caret(0, 1));
@@ -2513,6 +3026,7 @@ int main(int argc, char **argv)
 #define ALONE(name) { #name, name, true }     /* it measures: nothing runs beside it */
     static const struct { const char *name; void (*run)(void); bool alone; } cases[] = {
         CASE(private_display), CASE(edit_save_quit), CASE(wrong_bytes), CASE(failed_sync), CASE(crash), CASE(server_hangs),
+        CASE(two_texts), CASE(close_one), CASE(newer_file), CASE(new_after_kill), CASE(blocked), CASE(saves_apart), CASE(damaged), CASE(draft), CASE(draft_question), CASE(checking), CASE(no_answer), CASE(hard_link),
         CASE(early_resize), CASE(small_sizes), CASE(unseen), CASE(waiting), CASE(full_disk),
         CASE(replace_asks), CASE(write_protected), CASE(font_sizes), CASE(discard_asks), CASE(double_quit), CASE(double_save),
         CASE(held_quit), CASE(held_save), CASE(questions), CASE(question_replaced), CASE(early_answer), CASE(narrow_question),

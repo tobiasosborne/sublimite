@@ -18,6 +18,8 @@ typedef enum app_paint_notice {
 
 typedef struct app_paint_status {
     uint64_t caret;
+    const char *which; /* "2/3", in front of the position, or NULL; as message */
+    bool page; /* no text but an empty page: no position and no caret */
     uint64_t line, column; /* one-based caller facts; omit to use visible layout evidence */
     bool modified;
     app_paint_notice notice;

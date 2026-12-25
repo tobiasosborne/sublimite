@@ -218,6 +218,155 @@ static void draft(void)
     CHECK(!there(&c));
 }
 
+/* A recovered text goes on reading the file that it was found over, also
+ * after its save: another name of that file is not taken away from it. */
+static void still_read(void)
+{
+    client c;
+    client_paths(&c, "still-read");
+    const char *a = client_file(&c, "a.txt"), *l = client_file(&c, "l.txt");
+    fill();
+    file_put(a, big, BIG);
+    CHECK(link(a, l) == 0);
+    atomic_store(&script->map_from, 65536);
+    client_start(&c);
+    uint64_t first = open_path(&c, a);
+    type(&c, "x");
+    quiet();
+    client_kill(&c);
+    client_start(&c);
+    CHECK(entry_at(&c, 0).owner == first && dirty(&c, first));
+    saves(&c);
+    uint64_t second = open_path(&c, l);
+    CHECK(second != first);
+    type(&c, "y");
+    const reply *r = hear(&c, ask(&c, "SAVE"), "REFUSED");
+    CHECK(!strcmp(r->field[2], "APP") && !strcmp(r->field[3], "OTHER_DEPENDENT") && num(r, 5) == first);
+    CHECK(file_is(l, big, BIG) && dirty(&c, second));
+    /* The way out: save that text, and close it. */
+    (void)hear(&c, ask(&c, "SWITCH %u", first), "SELECTED");
+    type(&c, "z");
+    saves(&c);
+    (void)hear(&c, ask(&c, "CLOSE_DISCARD"), "CLOSED");
+    (void)hear(&c, ask(&c, "SWITCH %u", second), "SELECTED");
+    saves(&c);
+    client_quit(&c);
+    CHECK(!there(&c));
+    atomic_store(&script->map_from, 0);
+}
+
+/* A file that does not exist, asked for while another one is still opening:
+ * the words on both reach the same turn. */
+static void missing_behind(void)
+{
+    client c;
+    client_paths(&c, "missing-behind");
+    const char *a = client_file(&c, "a.txt"), *none = client_file(&c, "none.txt");
+    file_put(a, "alpha\n", 6);
+    client_start(&c);
+    uint64_t waiting = atomic_load(&script->acquire_waiting), turn = atomic_load(&script->turn_waiting);
+    gate(&script->hold_canonical, 1);
+    uint64_t first = ask(&c, "OPEN %s", a), second = ask(&c, "OPEN %s", none);
+    until(&script->acquire_waiting, waiting + 1);
+    quiet();
+    gate(&script->hold_turn, 1);
+    gate(&script->hold_canonical, 0);       /* the worker's word wakes the turn that waits */
+    until(&script->turn_waiting, turn + 1);
+    (void)usleep(200000);                   /* the worker ends the other one too */
+    gate(&script->hold_turn, 0);
+    refused(&c, second, "FILE", "ERR_IO");
+    (void)hear(&c, first, "OPENED");
+    client_quit(&c);
+}
+
+/* The destination is a new file: the old one is gone, or was never this
+ * text's. An undo after that save brings back bytes that only the text had. */
+static void undo_after_new(void)
+{
+    for (int beside = 0; beside < 2; beside++) {
+        client c;
+        client_paths(&c, "undo-after-new");
+        const char *a = client_file(&c, "a.txt"), *to = beside ? client_file(&c, "a.txt.recovered") : a;
+        size_t n = beside ? MID : BIG, cut = n / 2, at = n / 10;
+        const char *flat = beside ? mid : big;
+        fill();
+        file_put(a, flat, n);
+        atomic_store(&script->map_from, 65536);
+        client_start(&c);
+        uint64_t o = open_path(&c, a);
+        type(&c, "x");
+        if (beside) {
+            quiet();
+            client_kill(&c);
+            file_put(a, "theirs\n", 7);
+            client_start(&c);
+            (void)hear(&c, ask(&c, "SWITCH %u", o), "SELECTED");
+        } else {
+            saves(&c);          /* still reads the file that was there before */
+        }
+        (void)hear(&c, ask(&c, "DELETE %u %u", (uint64_t)at, (uint64_t)cut), "APPLY");
+        if (!beside) {
+            CHECK(unlink(a) == 0);
+            refused(&c, ask(&c, "SAVE"), "FILE", "ERR_CHANGED");
+        }
+        saves(&c);
+        struct stat st;
+        CHECK(stat(to, &st) == 0 && (size_t)st.st_size == n + 1 - cut);
+        (void)hear(&c, ask(&c, "UNDO"), "APPLY");
+        quiet();
+        client_kill(&c);
+        if (beside) file_put(a, "others\n", 7);
+        client_start(&c);
+        CHECK(!strcmp(status(&c, o)->field[ST_ERROR], "") && dirty(&c, o));
+        const reply *r = hear(&c, ask(&c, "READ %u %u %u", o, (uint64_t)at, (uint64_t)200), "BYTES");
+        CHECK(!memcmp(r->field[3], flat + at - 1, 200));
+        client_kill(&c);
+        atomic_store(&script->map_from, 0);
+    }
+}
+
+/* A draft whose file is sound still needs it. That is said, and the user may
+ * save over it; the draft stays. */
+static void draft_needs_file(void)
+{
+    client c;
+    client_paths(&c, "draft-needs");
+    const char *a = client_file(&c, "a.txt");
+    static char want[BIG + 2];
+    fill();
+    file_put(a, big, BIG);
+    client_start(&c);
+    uint64_t o = open_path(&c, a);
+    type(&c, "s");
+    saves(&c);                  /* from here on a start reads all of it */
+    type(&c, "typed");
+    quiet();
+    client_kill(&c);
+    atomic_store(&script->unreadable, BIG);
+    client_start(&c);
+    CHECK(!strcmp(status(&c, o)->field[ST_ERROR], "UNRESOLVED"));
+    atomic_store(&script->unreadable, 0);
+    uint64_t other = open_path(&c, a);
+    CHECK(other != o);
+    type(&c, "x");
+    const reply *r = hear(&c, ask(&c, "SAVE"), "REFUSED");
+    CHECK(!strcmp(r->field[2], "APP") && !strcmp(r->field[3], "OTHER_DEPENDENT") && num(r, 5) == o);
+    memcpy(want, "xs", 2);
+    memcpy(want + 2, big, BIG);
+    CHECK(file_is(a, want + 1, BIG + 1) && dirty(&c, other));
+    saves(&c);                  /* asked once, and answered */
+    CHECK(file_is(a, want, BIG + 2));
+    quiet();
+    client_kill(&c);
+    client_start(&c);
+    size_t drafts = 0;
+    for (size_t i = 0; i < entry_at(&c, 0).count; i++) drafts += entry_at(&c, i).owner == o;
+    CHECK(drafts == 1 && file_is(a, want, BIG + 2));
+    CHECK(!strcmp(status(&c, o)->field[ST_ERROR], "FILE_CHANGED"));
+    client_quit(&c);
+    CHECK(there(&c));
+}
+
 /* The same for a text whose save was under way, and what is said of a file
  * that was opened and only changed its mode. */
 static void draft_in_save(void)
@@ -664,7 +813,8 @@ int main(int argc, char **argv)
 {
     static const struct { const char *name; void (*run)(void); } tests[] = {
         { "typing", typing }, { "mode_changed", mode_changed }, { "several", several }, { "caret", caret },
-        { "draft", draft }, { "draft_in_save", draft_in_save }, { "damaged", damaged }, { "full", full },
+        { "draft", draft }, { "draft_in_save", draft_in_save },
+        { "still_read", still_read }, { "missing_behind", missing_behind }, { "undo_after_new", undo_after_new }, { "draft_needs_file", draft_needs_file }, { "damaged", damaged }, { "full", full },
         { "refused_start", refused_start }, { "second_start", second_start },
         { "equal_bytes", equal_bytes }, { "newer_file", newer_file }, { "name_taken", name_taken },
         { "no_room_beside", no_room_beside }, { "beside_given_up", beside_given_up }, { "file_gone", file_gone },

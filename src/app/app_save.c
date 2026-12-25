@@ -42,20 +42,28 @@ static savectl_err checkpoint(void *ctx, const journal_target *target, journal_r
     return of_journal((journal_err)r.why.code);
 }
 
-/* The other text that the rename would take its bytes from, or NULL. The
- * contract refuses such a save (wave1-app-spec.md, Destination admission): a
- * mapped text cannot go on over a file that is gone (v2-mxx). */
-static const app_buffer *dependent(const app_buffer *saver, const file_expectation *displaced)
+/* The inode that e's text reads, or would have to be rebuilt from. */
+static bool reads(const app_buffer *e, os_identity *out)
 {
+    const piece_backing *mapped = e->tree ? piece_view_backing(piece_tree_view(e->tree)) : NULL;
+    if (mapped) *out = file_source_stat(mapped->ctx).id;
+    else if (app_buffer_draft(e)) *out = e->rests_on;
+    else return false;
+    return true;
+}
+
+/* The other text, or the draft, that the rename would take its bytes from, or
+ * NULL. The contract refuses such a save for a text (wave1-app-spec.md,
+ * Destination admission): a mapped one cannot go on over a file that is gone
+ * (v2-mxx). A draft cannot be saved out of the way, so the user decides. A
+ * text given up needs nothing. */
+static const app_buffer *dependent(const app_buffer *saver, const file_expectation *displaced, bool draft)
+{
+    os_identity id;
     if (displaced->presence != FILE_PRESENT) return NULL;
-    for (const app_buffer *e = saver->a->first; e; e = e->next) {
-        /* A draft whose file is sound, for which only memory was missing. */
-        if (e != saver && app_buffer_draft(e) && e->why.origin == APP_ORIGIN_JOURNAL &&
-            os_identity_equal(&e->binding.expectation.stat.id, &displaced->stat.id)) return e;
-        if (e == saver || !e->source || file_source_mode(e->source) != FILE_MODE_MMAP) continue;
-        os_stat reads = file_source_stat(e->source);
-        if (os_identity_equal(&reads.id, &displaced->stat.id)) return e;
-    }
+    for (const app_buffer *e = saver->a->first; e; e = e->next)
+        if (e != saver && e->state != BUF_CLOSING && app_buffer_draft(e) == draft && reads(e, &id) &&
+            os_identity_equal(&id, &displaced->stat.id)) return e;
     return NULL;
 }
 
@@ -68,7 +76,7 @@ static savectl_err fence(void *ctx, uint64_t token, os_identity incoming)
     (void)token;
     if (b->a->saving.b == b) b->a->saving.incoming = incoming;
     /* A recovered save has either renamed or will not. */
-    return b->a->saving.b == b && dependent(b, &b->a->saving.accept) ? SAVECTL_UNSUPPORTED : SAVECTL_OK;
+    return b->a->saving.b == b && dependent(b, &b->a->saving.accept, false) ? SAVECTL_UNSUPPORTED : SAVECTL_OK;
 }
 
 /* b's text is the file of its last destination. */
@@ -267,7 +275,7 @@ app_result app_save_request(app_buffer *b, unsigned consent)
     if (b->state != BUF_LIVE) return app_refuse_app(APP_ERR_CLOSING);
     if (!b->binding.path[0]) return app_refuse_app(APP_ERR_NOT_BOUND);
     if (a->saving.b) return app_refuse_app(APP_ERR_BUSY);
-    if (b->save != APP_SAVE_HELD) consent &= ~(unsigned)APP_CONSENT_REPLACE;
+    consent &= APP_CONSENT_PROTECTED | (b->save == APP_SAVE_HELD ? b->needs : 0u);
     a->saving = (app_save_job){ .b = b, .step = SAVE_SETTLE, .consent = consent };
     memcpy(a->saving.to, b->binding.path, sizeof a->saving.to);
     b->resolves = 0;
@@ -285,6 +293,7 @@ static void end(app *a, app_save_state state, app_diagnosis why)
     b->save = state;
     b->save_why = why;
     b->saves_ended++;
+    b->split = state == APP_SAVE_SAVED && j->accept.presence == FILE_PRESENT && j->accept.stat.nlink > 1u;
     if (state == APP_SAVE_SAVED) {
         app_reply_begin(&r, b->save_call.id, "SAVED");
         app_reply_u64(&r, b->owner);
@@ -339,12 +348,17 @@ static void looked(app *a)
     }
     if (!same(&b->binding.expectation, &j->found)) j->needs |= APP_CONSENT_REPLACE;
     if (j->found.presence == FILE_PRESENT && !(j->found.stat.perm & 0200u)) j->needs |= APP_CONSENT_PROTECTED;
+    const app_buffer *draft = dependent(b, &j->found, true);
+    if (draft) j->needs |= APP_CONSENT_DRAFT;
     if (j->needs & APP_CONSENT_REPLACE) app_cover_due(b);   /* its file no longer brings the text back */
     if ((j->needs & ~j->consent) || ((j->needs & APP_CONSENT_REPLACE) && !same(&b->found, &j->found))) {
         b->found = j->found;
         b->needs = j->needs;
-        end(a, APP_SAVE_HELD, j->needs & APP_CONSENT_REPLACE ? app_why(APP_ORIGIN_FILE, FILE_ERR_CHANGED)
-                                                             : app_why(APP_ORIGIN_OS, OS_E_ACCESS));
+        app_diagnosis why = j->needs & APP_CONSENT_REPLACE ? app_why(APP_ORIGIN_FILE, FILE_ERR_CHANGED)
+                                                           : app_why(APP_ORIGIN_OS, OS_E_ACCESS);
+        if (draft) why = app_why(APP_ORIGIN_APP, APP_ERR_OTHER_DEPENDENT);
+        if (draft) why.blocker = draft->owner;
+        end(a, APP_SAVE_HELD, why);
         return;
     }
     j->accept = j->found;
@@ -364,7 +378,7 @@ static bool other_version(const app *a)
 /* The save would take the bytes of another text: ended, naming that one. */
 static bool refused_for_another(app *a)
 {
-    const app_buffer *other = dependent(a->saving.b, &a->saving.accept);
+    const app_buffer *other = dependent(a->saving.b, &a->saving.accept, false);
     if (!other) return false;
     app_diagnosis why = app_why(APP_ORIGIN_APP, APP_ERR_OTHER_DEPENDENT);
     why.blocker = other->owner;
@@ -395,7 +409,7 @@ static void admit(app *a)
     to.expectation = j->accept;
     savectl_err e = savectl_save_request(b->ctl, &(savectl_request){
         .snapshot = at.snapshot, .destination = &to, .content_id = at.content_id,
-        .displaced_key = j->accept.presence == FILE_PRESENT ? b->key : 0 });
+        .displaced_key = b->key });
     savectl_model m = savectl_get_model(b->ctl);
     switch (e) {
     case SAVECTL_OK: break;

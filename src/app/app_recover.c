@@ -220,6 +220,9 @@ static bool settle(staging *s, found *f)
     }
     b->open = OPEN_DRAFT;
     b->why = missing_because(s, f, b->binding.path);
+    const declared *d = f->key ? declaration(s, f->key) : NULL;
+    if (d && (b->why.origin == APP_ORIGIN_JOURNAL || b->why.code == APP_ERR_UNRESOLVED))
+        b->rests_on = (os_identity){ d->identity.volume, { d->identity.index_low, d->identity.index_high } };
     return true;
 }
 

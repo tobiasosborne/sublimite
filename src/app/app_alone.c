@@ -61,11 +61,11 @@ static ipc_result asked(const ipc_request *r, ipc_token token, void *ctx)
     app *a = ctx;
     (void)token;
     a->moved = true;
+    if (a->window) app_window_raise(a->window);
     for (size_t i = 0; i < r->count; i++) {
         const char *path = r->paths[i].path;
         if (!os_path_is_absolute(path) || strlen(path) >= OS_PATH_MAX) return IPC_INVALID;
-        if (app_buffers_open(a, path).status != APP_OK) return IPC_LIMIT;
-        a->active->handed = true;
+        if (app_buffers_hand(a, path).status != APP_OK) return IPC_LIMIT;
     }
     return IPC_OK;
 }

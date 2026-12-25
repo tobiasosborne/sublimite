@@ -62,6 +62,17 @@ os_err __wrap_os_file_pwrite_once(os_file *f, const void *buf, size_t n, uint64_
 }
 
 os_err __real_os_file_write(os_file *f, const void *buf, size_t n, size_t *done);
+os_err __real_os_file_pread(os_file *f, void *buf, size_t n, uint64_t offset, size_t *got);
+os_err __wrap_os_file_pread(os_file *f, void *buf, size_t n, uint64_t offset, size_t *got);
+os_err __wrap_os_file_pread(os_file *f, void *buf, size_t n, uint64_t offset, size_t *got)
+{
+    os_stat st;
+    uint64_t from = app_script_shared ? atomic_load(&app_script_shared->unreadable) : 0;
+    if (!from || os_file_stat(f, &st) != OS_OK || st.size < from) return __real_os_file_pread(f, buf, n, offset, got);
+    *got = 0;
+    return OS_E_IO;
+}
+
 os_err __wrap_os_file_write(os_file *f, const void *buf, size_t n, size_t *done);
 os_err __wrap_os_file_write(os_file *f, const void *buf, size_t n, size_t *done)
 {
@@ -112,8 +123,8 @@ int __real_file_open_begin(file *f, work_pool *pool, const char *path, const fil
 int __wrap_file_open_begin(file *f, work_pool *pool, const char *path, const file_open_opts *opts);
 int __wrap_file_open_begin(file *f, work_pool *pool, const char *path, const file_open_opts *opts)
 {
-    if (!opts) return __real_file_open_begin(f, pool, path, opts);     /* journal's own */
-    file_open_opts o = *opts;
+    file_open_opts o = { 0 };
+    if (opts) o = *opts;        /* else recovery's */
     o.copy_threshold = atomic_load(&app_script_shared->map_from);
     return __real_file_open_begin(f, pool, path, &o);
 }

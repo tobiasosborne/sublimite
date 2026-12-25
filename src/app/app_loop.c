@@ -384,7 +384,7 @@ static app_result execute(app *a, app_command *cmd)
         return r;
     }
     if (cmd->verb == APP_SAVE) {
-        r = app_save_request(b, APP_CONSENT_PROTECTED | APP_CONSENT_REPLACE);
+        r = app_save_request(b, APP_CONSENT_PROTECTED | APP_CONSENT_REPLACE | APP_CONSENT_DRAFT);
         if (r.status == APP_OK) {
             b->save_call = cmd->call;
             cmd->call = (app_call){ 0 };

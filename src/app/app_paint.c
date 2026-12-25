@@ -27,7 +27,7 @@ typedef struct picture {
     layout_geometry geometry;
     render_binding binding;
     render_cell *tabs, *status;
-    bool whole_message;
+    bool whole_message, page;
     uint64_t *tab_owners;
 } picture;
 
@@ -589,7 +589,7 @@ static void draw_status(app_paint *p, picture *pic)
     const uint8_t *title = tab && tab->title_len ? tab->title : untitled;
     size_t title_len = tab && tab->title_len ? tab->title_len : sizeof untitled - 1;
 
-    uint8_t place[sizeof "Ln , Col " - 1 + 2 * 20]; /* two uint64_t decimal fields */
+    uint8_t place[2u * 20u + 4u + sizeof "Ln , Col " - 1 + 2 * 20]; /* four uint64_t decimal fields */
     const uint8_t *position = unknown;
     size_t position_len = sizeof unknown - 1;
     uint64_t line = 0, column = 0;
@@ -608,6 +608,19 @@ static void draw_status(app_paint *p, picture *pic)
         else *end++ = '?';
         position = place;
         position_len = (size_t)(end - place);
+    }
+    pic->page = s->page;
+    if (s->page) position_len = 0;
+    if (s->which) {
+        uint8_t line_at[sizeof place];
+        size_t n = strlen(s->which), gap = position_len ? 2u : 0u;
+        ASSERT(n + gap + position_len <= sizeof place);
+        memcpy(line_at, position, position_len);
+        memcpy(place, s->which, n);
+        memcpy(place + n, "  ", gap);
+        memcpy(place + n + gap, line_at, position_len);
+        position = place;
+        position_len += n + gap;
     }
 
     const char *notice = "";
@@ -640,7 +653,7 @@ static void draw_status(app_paint *p, picture *pic)
     status_text(p, pic->status + notice_at, n_notice, (const uint8_t *)notice, strlen(notice), fg);
 }
 
-static void style_row(render_cell *out, const render_cell *src, uint32_t cols, uint32_t gutter)
+static void style_row(render_cell *out, const render_cell *src, uint32_t cols, uint32_t gutter, bool caret)
 {
     for (uint32_t x = 0; x < cols; ++x) {
         render_cell c = src ? src[x] : blank(0, 0);
@@ -656,6 +669,7 @@ static void style_row(render_cell *out, const render_cell *src, uint32_t cols, u
             c.fg = colors.select_fg;
             c.bg = colors.select_bg;
         }
+        if (!caret) c.attrs &= (uint16_t)~RENDER_ATTR_CURSOR;
         if (c.attrs & RENDER_ATTR_CURSOR) {
             c.fg = colors.caret_fg;
             c.bg = colors.caret_bg;
@@ -678,7 +692,7 @@ static bool compose_row(app_paint *p, const picture *pic, const picture *old, ui
     if (!full && gutter == gutter_width(old) &&
         (cells == before || (cells && before && !memcmp(cells, before, bytes))))
         return false;
-    style_row(p->rows + (size_t)row * p->limits.cols, cells, cols, gutter);
+    style_row(p->rows + (size_t)row * p->limits.cols, cells, cols, gutter, !pic->page);
     return true;
 }
 

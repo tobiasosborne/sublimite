@@ -22,12 +22,13 @@ typedef enum app_consent {
     APP_CONSENT_NONE = 0,
     APP_CONSENT_REPLACE = 1,    /* the file is not the one last read or written: replace
                                  * the version the last save found, and no newer one */
-    APP_CONSENT_PROTECTED = 2   /* a file without write permission; it keeps its mode */
+    APP_CONSENT_PROTECTED = 2,  /* a file without write permission; it keeps its mode */
+    APP_CONSENT_DRAFT = 4       /* a draft that only the file as it is could bring back */
 } app_consent;
 
 /* OK began the save, of the text as it is when the look has ended. REFUSED:
  * no file name, or a save is running. consent is a set of app_consent;
- * REPLACE counts only after a save that ended HELD. One look at the file
+ * REPLACE and DRAFT count only after a save that ended HELD for them. One look at the file
  * gives every fact, so a request that agrees to all of needs is held again
  * only by a file that has changed since. */
 app_result app_save_request(app_buffer *b, unsigned consent);

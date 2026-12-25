@@ -4,6 +4,9 @@
  * while that of PREVIEW_RUN_HOLD_SAVE does, a save waits before its fsync;
  * while that of PREVIEW_RUN_FAIL_SAVE does, that fsync fails;
  * while that of PREVIEW_RUN_FULL_DISK does, no journal takes a byte;
+ * while that of PREVIEW_RUN_HOLD_READ does, no read goes on behind the first 2 MiB of a file;
+ * while that of PREVIEW_RUN_FAIL_READ does, no read of a file of a MiB or
+ * more succeeds;
  * while that of PREVIEW_RUN_HOLD_PRESENT does, no frame counts as presented;
  * while that of PREVIEW_RUN_HOLD_LOOP does, app_step stops before it reads its events. */
 #include <dlfcn.h>
@@ -12,6 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/epoll.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 #include <xcb/xcb.h>
@@ -45,6 +49,20 @@ ssize_t pwrite(int fd, const void *bytes, size_t n, off_t at)
         return -1;
     }
     return (ssize_t)syscall(SYS_pwrite64, fd, bytes, n, at);
+}
+
+/* Recovery alone reads a whole file, in windows. */
+ssize_t pread(int fd, void *bytes, size_t n, off_t at)
+{
+    const char *flag = getenv("PREVIEW_RUN_HOLD_READ");
+    const char *fails = getenv("PREVIEW_RUN_FAIL_READ");
+    struct stat st;
+    if (fails && access(fails, F_OK) == 0 && fstat(fd, &st) == 0 && st.st_size >= 1 << 20) {
+        errno = EIO;
+        return -1;
+    }
+    while (flag && at >= (off_t)2 << 20 && access(flag, F_OK) == 0) (void)usleep(1000);
+    return (ssize_t)syscall(SYS_pread64, fd, bytes, n, at);
 }
 
 /* 32 MB: file maps what is larger than a 32nd of the memory. */

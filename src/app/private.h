@@ -14,6 +14,7 @@
 #include "ipc/ipc.h"
 #include "journal/journal.h"
 #include "savectl/savectl.h"
+#include "viewport/viewport.h"
 #include "work/work.h"
 
 /* One record or barrier this app waits for. NULL is none. */
@@ -113,6 +114,7 @@ struct app_buffer {
     journal_request *effect;    /* the open's or close's record or barrier */
     file *acquiring;
     char open_path[OS_PATH_MAX];    /* then the destination of the last save */
+    os_identity rests_on;       /* a draft whose file is sound: that file, else zero */
     uint64_t was;               /* the owner that TABS names until this open is listed */
     bool handed;                /* by a second start: it may name a file to come */
     bool kept;                  /* owner is one of the last run, with unsaved text */
@@ -148,6 +150,7 @@ struct app_buffer {
     journal_request *cover_request;
 
     app_save_state save;        /* the last request's */
+    bool split;                 /* the last one left other hard links with the old text */
     uint64_t saves_ended;       /* two in a row can end alike */
     app_diagnosis save_why;     /* of any end but APP_SAVE_SAVED */
     file_expectation found;     /* what APP_CONSENT_REPLACE replaces; with APP_SAVE_HELD */
@@ -161,6 +164,9 @@ struct app_buffer {
     edit_selection view;        /* as last recorded */
     app_call save_call;
     uint64_t rank_serial;       /* counts the slices that may have made lines exact */
+    bool looked_at;             /* by the window, which left it so: */
+    viewport_state scrolled;
+    uint64_t preferred;
 };
 
 /* The members of one published TABS decision. */
@@ -390,6 +396,10 @@ void app_window_refused(app_window *w, app_diagnosis why);
 /* Retires the window and frees it; false until every owner has let go. */
 bool app_window_shut(app_window *w);
 uint64_t app_window_deadline_ns(const app_window *w);
+/* A second start handed something over: the window comes to the front. */
+void app_window_raise(app_window *w);
+/* A file handed over could not be opened. */
+void app_window_unopened(app_window *w, const char *path, app_diagnosis why);
 
 /* ---- app_buffers ---- */
 void app_identity_of(const os_stat *st, journal_wire_identity *out);
@@ -401,6 +411,17 @@ app_buffer *app_buffer_new(app *a);     /* the last one; NULL at capacity */
 bool app_buffer_draft(const app_buffer *b);
 /* Text that is in no file. */
 bool app_buffer_unsaved(const app_buffer *b);
+/* A second start's file. It opens behind the text shown, which stays usable,
+ * and comes to the front when it is there. */
+app_result app_buffers_hand(app *a, const char *path);
+/* Selects the next text or draft in session order, or the one before, and
+ * around. False: there is no other. */
+bool app_buffers_turn(app *a, bool back);
+typedef struct app_places {
+    size_t at, count;           /* the active one, from 1, or 0; texts and drafts */
+    size_t unsaved, drafts;
+} app_places;
+app_places app_buffers_places(const app *a);
 /* The recovered entries are in place; asked are this start's own. */
 void app_buffers_recovered(app *a, app_buffer *asked, app_buffer *active);
 /* No entry of the last run is still on its way. */

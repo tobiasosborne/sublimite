@@ -26,7 +26,8 @@ void app_session_told(app *a);
 /* Ends the session. Unsaved texts and drafts stay in the journal for the
  * next start; without any the journal is removed. */
 void app_session_shutdown(app *a);
-/* The user's word that every unsaved text can go; drafts stay. */
+/* The user's word that every open text can go. Drafts stay, and so does what
+ * is still on its way from the journal: nobody has seen it. */
 void app_session_discard(app *a);
 void app_session_service(app *a);
 

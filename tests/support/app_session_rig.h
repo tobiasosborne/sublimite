@@ -9,6 +9,7 @@ app_step_result __wrap_app_step(app *a);
 app_step_result __wrap_app_step(app *a)
 {
     atomic_fetch_add(&app_script_shared->turns, 1);
+    app_script_hold(&app_script_shared->hold_turn, &app_script_shared->turn_waiting);
     return __real_app_step(a);
 }
 #define script app_script_shared

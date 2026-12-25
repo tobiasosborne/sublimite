@@ -119,6 +119,34 @@ app_result app_buffers_select(app *a, uint64_t owner)
     return app_ok();
 }
 
+static bool reachable(const app_buffer *b) { return b->state == BUF_LIVE || app_buffer_draft(b); }
+
+bool app_buffers_turn(app *a, bool back)
+{
+    app_buffer *from = a->active ? a->active : a->first, *b = from;
+    if (!b) return false;
+    do {
+        b = back ? b->prev ? b->prev : a->last : b->next ? b->next : a->first;
+    } while (b != from && !reachable(b));
+    if (b == from) return false;
+    activate(a, b);
+    app_tabs_change(a);
+    return true;
+}
+
+app_places app_buffers_places(const app *a)
+{
+    app_places p = { 0 };
+    for (const app_buffer *b = a->first; b; b = b->next) {
+        if (!reachable(b)) continue;
+        p.count++;
+        if (b == a->active) p.at = p.count;
+        p.drafts += b->state != BUF_LIVE;
+        p.unsaved += app_buffer_unsaved(b);
+    }
+    return p;
+}
+
 /* ---- counting a mapped original ------------------------------------------ */
 
 typedef struct count_mail { app_count *count; uint64_t through; } count_mail;
@@ -418,6 +446,16 @@ app_result app_buffers_open(app *a, const char *path)
     return app_ok();
 }
 
+app_result app_buffers_hand(app *a, const char *path)
+{
+    app_buffer *front = a->active;
+    app_result r = app_buffers_open(a, path);
+    if (r.status != APP_OK) return r;
+    a->active->handed = true;
+    if (front && reachable(front)) activate(a, front);
+    return r;
+}
+
 app_result app_buffers_open_absent(app *a, const char *path)
 {
     /* The worker has just looked the name up, so its directory answers. */
@@ -484,6 +522,21 @@ static bool file_retire(app_buffer *b)
     return true;
 }
 
+/* f to the place just before b in session order. */
+static void put_before(app_buffer *f, app_buffer *b)
+{
+    app *a = b->a;
+    if (f->prev) f->prev->next = f->next;
+    else a->first = f->next;
+    if (f->next) f->next->prev = f->prev;
+    else a->last = f->prev;
+    f->prev = b->prev;
+    f->next = b;
+    if (b->prev) b->prev->next = f;
+    else a->first = f;
+    b->prev = f;
+}
+
 static void open_adopt(app_buffer *b)
 {
     app *a = b->a;
@@ -493,7 +546,9 @@ static void open_adopt(app_buffer *b)
     if (twin) {
         if (twin->state != BUF_LIVE) return;   /* it settles by itself */
         if (a->tabs_call_count == APP_FIFO_CAP) return;
-        if (a->active == b) activate(a, twin);
+        if (a->active == b || b->handed) activate(a, twin);
+        b->handed = false;
+        if (b->unasked) put_before(twin, b);    /* it stands for the file there */
         app_tabs_promise(a, &b->call, "OPENED", twin->owner, app_tabs_change(a));
         b->open = OPEN_FAILED;
         a->moved = true;
@@ -510,6 +565,11 @@ static void open_adopt(app_buffer *b)
         open_fail(b, why);
         return;
     }
+    for (app_buffer *e = a->first; e; e = e->next)
+        if (e->beside && strcmp(e->binding.path, b->binding.path) == 0) {
+            put_before(b, e);       /* before it can be seen, so that it says so */
+            break;
+        }
     b->open = OPEN_REGISTER;
     a->moved = true;
 }
@@ -652,13 +712,7 @@ static void open_in_front(app_buffer *b)
     f->unasked = true;
     f->found_id = f->saved_id = APP_FIRST_ID;
     memcpy(f->open_path, b->binding.path, sizeof f->open_path);
-    a->last = f->prev;          /* b at the latest */
-    a->last->next = NULL;
-    f->prev = b->prev;
-    f->next = b;
-    if (b->prev) b->prev->next = f;
-    else a->first = f;
-    b->prev = f;
+    put_before(f, b);
     if (a->active == b) activate(a, f);
 }
 
@@ -739,6 +793,11 @@ static void open_service(app_buffer *b)
     case OPEN_LISTED:
         if (a->tabs.version < b->listed) return;
         b->state = BUF_LIVE;
+        if (b->handed && a->active != b) {
+            activate(a, b);
+            app_tabs_change(a);
+        }
+        b->handed = false;
         app_send_owner(a, &b->call, "OPENED", b->owner);
         a->moved = true;
         return;
@@ -773,6 +832,8 @@ static void open_service(app_buffer *b)
             b->handed = false;
             if (b->why.origin == APP_ORIGIN_FILE && b->why.native == OS_E_NOENT)
                 (void)app_buffers_open_absent(a, b->open_path);
+            else if (a->window)
+                app_window_unopened(a->window, b->open_path, b->why);
         }
         if (app_buffer_retire(b)) app_buffer_remove(b);
         return;
@@ -909,15 +970,14 @@ void app_buffers_mail(app *a, const work_msg *m)
         mail.count->through = mail.through;
         return;
     }
+    /* Decoding installs what the message brings, so once for all of them. */
+    file_msg got;
+    if (file_msg_decode(m, &got) != 0 || got.kind != FILE_MSG_OPEN_FAILED) return;
     for (app_buffer *b = a->first; b; b = b->next) {
-        file_msg got;
-        if (!b->acquiring || b->open != OPEN_ACQUIRE || file_msg_decode(m, &got) != 0 ||
-            got.f != b->acquiring) continue;
-        if (got.kind == FILE_MSG_OPEN_FAILED) {
-            app_diagnosis why = app_why(APP_ORIGIN_FILE, got.status);
-            why.native = got.oserr;
-            open_fail(b, why);
-        }
+        if (b->acquiring != got.f || b->open != OPEN_ACQUIRE) continue;
+        app_diagnosis why = app_why(APP_ORIGIN_FILE, got.status);
+        why.native = got.oserr;
+        open_fail(b, why);
         return;
     }
 }
