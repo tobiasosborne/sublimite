@@ -16,8 +16,11 @@ journal_frame journal_frame_at(const uint8_t *image, size_t offset);
 
 /* A file the image describes: a GENERATION by its strict identity and prefix,
  * or the temp of an open PREPARED by inode, size and whole content, since its
- * rename moved the times. A proof is tried once, and again never after it
- * failed: a source that changed under recovery stays refused. */
+ * rename moved the times. If of a GENERATION's identity ctime alone has moved,
+ * a CRC of the whole content serves too, where the image holds one: from the
+ * PREPARED that wrote the file, or the prefix CRC of a file no longer than the
+ * prefix (v2-5ps). A proof is tried once, and again never after it failed: a
+ * source that changed under recovery stays refused. */
 typedef enum proof_kind { PROOF_DECLARED, PROOF_WITNESS } proof_kind;
 typedef enum proof_state { PROOF_UNTRIED, PROOF_GOOD, PROOF_BAD } proof_state;
 typedef struct proof {
@@ -27,10 +30,12 @@ typedef struct proof {
     uint64_t key;                   /* the generation */
     const uint8_t *path;
     size_t path_len;
-    journal_wire_identity identity; /* a witness learns its times when it proves */
+    journal_wire_identity identity; /* its times become those of the file that proved it */
     uint64_t checked;               /* bytes under crc, from the start */
     uint32_t crc;
-    uint32_t flags;                 /* DECLARED: accumulated */
+    bool attested;                  /* the image knows the CRC of the whole content */
+    uint32_t content_crc;
+    uint32_t flags;                 /* DECLARED: of the newest record that counts */
     source_state source;            /* DECLARED: STAGED until its FINISHED; WITNESS: CLAIMED if selected */
 } proof;
 
@@ -91,8 +96,14 @@ typedef enum recovery_step {
     STEP_SETTLE,    /* worker: names and images on disk */
     STEP_FINISH
 } recovery_step;
-/* Whose move it is, whatever the step. A LENT recovery is the worker's. */
-typedef enum recovery_lease { LEASE_UI, LEASE_REFUSED /* pool full */, LEASE_LENT } recovery_lease;
+/* Whose move it is, whatever the step. A LENT recovery is the worker's, and a
+ * RECALLED one until the cancelled job has returned. */
+typedef enum recovery_lease {
+    LEASE_UI,
+    LEASE_REFUSED,  /* pool full */
+    LEASE_LENT,
+    LEASE_RECALLED  /* nobody holds the request any more */
+} recovery_lease;
 
 typedef enum cursor_state { CURSOR_DAMAGE, /* over asides, then */ CURSOR_BUFFER, CURSOR_REASON, CURSOR_CONTROL } cursor_state;
 
@@ -107,6 +118,8 @@ struct journal_recovery {
     uint64_t byte_limit;
     recovery_step step, after_close;
     recovery_lease lease;
+    work_handle job;                /* the last one lent to */
+    journal_checking checking;      /* UI: the last note; path NULL: none */
     job_phase phase;
     journal_err status;
     os_err native_error;
@@ -143,6 +156,18 @@ struct journal_recovery {
     size_t next;
 };
 
+/* The worker tells the UI how far the reading of a whole file is. A message
+ * that finds the mailbox full is dropped: the next one says more. */
+#define RECOVERY_CHECKING UINT32_C(0x4a434b47) /* "JCKG" */
+typedef struct checking_note {
+    journal_recovery *r;
+    journal_checking now;
+} checking_note;
+_Static_assert(sizeof(checking_note) <= WORK_MSG_DATA, "a note is one message");
+/* (G) Bytes between two notes. (E) 64 MiB is 0.16 to 0.18 s: 100 MiB took 248
+ * to 284 ms cold (M, 2026-12-25 [AC], load 10.6). */
+#define RECOVERY_NOTE_BYTES ((uint64_t)64 << 20)
+
 /* Worker calls. Each leaves r->status, and w stops a long read. */
 void journal_recovery_load(journal_recovery *r);
 void journal_recovery_settle(journal_recovery *r);
@@ -152,7 +177,7 @@ void journal_recovery_reported(journal_recovery *r);
 os_err journal_recovery_open(const uint8_t *path, size_t len, os_file *out, os_stat *st);
 
 journal_err journal_recovery_index(journal_recovery *r);
-void journal_recovery_choose(journal_recovery *r, lost_buffer *b, const work_ctx *w);
+void journal_recovery_choose(journal_recovery *r, lost_buffer *b, work_ctx *w);
 /* Reads n bytes at offset of p's file into window, or refuses the proof. */
 void journal_recovery_fetch(journal_recovery *r, proof *p, uint64_t offset, size_t n);
 /* The first command after covered. */

@@ -86,6 +86,8 @@ journal_recovery *journal_request_recovery(const journal_request *request);
 void journal_recovery_service(journal_recovery *r);
 bool journal_recovery_runnable(const journal_recovery *r);
 bool journal_recovery_receive(journal_recovery *r, const work_msg *msg);
+/* The request is gone before the recovery was over. */
+void journal_recovery_abandon(journal_recovery *r);
 void journal_recovery_free(journal_recovery *r);
 
 /* A35: how many record writes of this writer held the UI thread longer than

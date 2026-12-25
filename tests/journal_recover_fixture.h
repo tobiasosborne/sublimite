@@ -430,4 +430,28 @@ static inline void put_foreign(const char *path, const void *bytes, size_t n)
     REQUIRE(rename(temp, path) == 0);
 }
 
+/* Writes over a file in place and gives it its old mtime back: inode, size and
+ * mtime stay, and only ctime tells. */
+static inline void put_inside(const char *path, uint64_t at, const void *bytes, size_t n)
+{
+    struct stat old, now;
+    REQUIRE(stat(path, &old) == 0);
+    int fd = open(path, O_WRONLY | O_CLOEXEC);
+    REQUIRE(fd >= 0 && pwrite(fd, bytes, n, (off_t)at) == (ssize_t)n);
+    do { /* until the clock of the file system has moved */
+        REQUIRE(futimens(fd, (struct timespec[2]){old.st_atim, old.st_mtim}) == 0 && fstat(fd, &now) == 0);
+    } while (now.st_ctim.tv_sec == old.st_ctim.tv_sec && now.st_ctim.tv_nsec == old.st_ctim.tv_nsec);
+    REQUIRE(close(fd) == 0);
+}
+
+/* Moves ctime alone. */
+static inline void change_mode(const char *path)
+{
+    struct stat old, now;
+    REQUIRE(stat(path, &old) == 0);
+    do {
+        REQUIRE(chmod(path, old.st_mode ^ 0040) == 0 && stat(path, &now) == 0);
+    } while (now.st_ctim.tv_sec == old.st_ctim.tv_sec && now.st_ctim.tv_nsec == old.st_ctim.tv_nsec);
+}
+
 #endif

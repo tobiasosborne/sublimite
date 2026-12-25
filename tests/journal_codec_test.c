@@ -1217,34 +1217,75 @@ static void test_cancelled_save(void)
 }
 
 /* FINISHED activates the newest declaration of its own staged key. */
-static void test_staged_again(void)
+/* A39: a staged declaration gives way to a newer one that differs in mtime and
+ * ctime alone, which brings its own flags. Any other is ignored. */
+static size_t put_generation(const journal_generation *gen)
+{
+    size_t at = img_len;
+    IMG_PAYLOAD(JOURNAL_REC_GENERATION, 0, journal_generation_encode(pay_, sizeof pay_, &pn_, gen));
+    return at;
+}
+
+static void staged_again(uint32_t flags)
 {
     img_base_only();
+    journal_insert text = { 0, (const uint8_t *)"text", 4 };
+    IMG_PAYLOAD(JOURNAL_REC_INSERT, 9, journal_insert_encode(pay_, sizeof pay_, &pn_, &text));
     journal_save save = { .phase = JOURNAL_SAVE_PREPARED, .token = 1,
-        .prepared = { .new_key = 1, .snapshot_sequence = 1, .saved_content_id = 1,
-            .witness = {1, 2, 0, 0, 0}, .path = (const uint8_t *)"/a",
+        .prepared = { .new_key = 1, .snapshot_sequence = 2, .saved_content_id = 2,
+            .witness = {1, 2, 0, 4, 7}, .path = (const uint8_t *)"/a",
             .path_len = sizeof "/a" - 1 } };
     IMG_PAYLOAD(JOURNAL_REC_SAVE, 9, journal_save_encode(pay_, sizeof pay_, &pn_, &save));
-    journal_generation gen = { .key = 1, .identity = {1, 2, 0, 0, 0, 5},
-        .location = save.prepared.path, .location_len = save.prepared.path_len };
-    size_t at[3];
-    for (int i = 0; i < 3; i++) { /* first, the same again, and with a later ctime */
-        if (i == 2) gen.identity.ctime_ns++;
-        at[i] = img_len;
-        IMG_PAYLOAD(JOURNAL_REC_GENERATION, 0, journal_generation_encode(pay_, sizeof pay_, &pn_, &gen));
-    }
+    journal_generation gen = { .key = 1, .identity = {1, 2, 0, 4, 0, 5}, .prefix_len = 4, .prefix_crc32c = 7,
+        .flags = flags, .location = save.prepared.path, .location_len = save.prepared.path_len };
+    size_t first = put_generation(&gen), again = put_generation(&gen);
+    gen.flags = 0;
+    size_t unflagged = put_generation(&gen);
+    gen.identity.ctime_ns++;
+    size_t later = put_generation(&gen);
+    gen.identity.mtime_ns++;
+    size_t touched = put_generation(&gen);
+    journal_generation other[] = { gen, gen, gen, gen, gen, gen, gen };
+    other[0].identity.volume++;
+    other[1].identity.index_low++;
+    other[2].identity.index_high++;
+    other[3].identity.size = other[3].prefix_len = 3;
+    other[4].prefix_crc32c++;
+    other[5].location = (const uint8_t *)"/b";
+    other[6].location_len = 1; /* "/" */
+    size_t foreign[7];
+    for (size_t i = 0; i < 7; i++) foreign[i] = put_generation(&other[i]);
     journal_save finish = { .phase = JOURNAL_SAVE_FINISHED, .token = 1,
-        .finished = { .installed_key = 1, .snapshot_sequence = 1, .saved_content_id = 1,
+        .finished = { .installed_key = 1, .snapshot_sequence = 2, .saved_content_id = 2,
             .path = save.prepared.path, .path_len = save.prepared.path_len } };
     size_t finished = img_len;
     IMG_PAYLOAD(JOURNAL_REC_SAVE, 9, journal_save_encode(pay_, sizeof pay_, &pn_, &finish));
+    journal_restore range = { .generation_key = 1, .len = 4 };
+    size_t restored = img_len;
+    IMG_PAYLOAD(JOURNAL_REC_RESTORE_BASE_RANGE, 9, journal_restore_encode(pay_, sizeof pay_, &pn_, &range));
     journal_logical_plan plan = read_plan(img_len, JOURNAL_CODEC_OK);
-    const journal_operation *op = operation_at(&plan, at[1]);
-    CHECK(op && op->use == JOURNAL_STAGED && op->declaration == at[0], "the same declaration again changes nothing");
-    op = operation_at(&plan, at[2]);
-    CHECK(op && op->use == JOURNAL_STAGED && !op->declaration, "a staged declaration is replaced by a newer one");
+    const journal_operation *op = operation_at(&plan, again);
+    CHECK(op && op->use == JOURNAL_STAGED && op->declaration == first, "the same declaration again changes nothing");
+    op = operation_at(&plan, unflagged);
+    CHECK(op && op->use == JOURNAL_STAGED && op->declaration == first, "a staged declaration may lose its flag");
+    op = operation_at(&plan, later);
+    CHECK(op && op->use == JOURNAL_STAGED && !op->declaration, "a later ctime replaces a staged declaration");
+    op = operation_at(&plan, touched);
+    CHECK(op && op->use == JOURNAL_STAGED && !op->declaration, "a later mtime replaces a staged declaration");
+    for (size_t i = 0; i < 7; i++) {
+        op = operation_at(&plan, foreign[i]);
+        CHECK(op && op->use == JOURNAL_UNRESOLVED && !op->declaration, "a declaration of another file is ignored");
+    }
     op = operation_at(&plan, finished);
-    CHECK(op && op->use == JOURNAL_ELIGIBLE && op->declaration == at[2], "FINISHED activates the newest one");
+    CHECK(op && op->use == JOURNAL_ELIGIBLE && op->declaration == touched, "FINISHED activates the newest honest one");
+    op = operation_at(&plan, restored);
+    CHECK(op && op->use == JOURNAL_ELIGIBLE, "the newest declaration brought its own flags");
+}
+
+static void test_staged_again(void)
+{
+    staged_again(0);
+    staged_again(JOURNAL_GENERATION_VALUE_ONLY);
 }
 
 static void test_checkpoint_metadata(void)
