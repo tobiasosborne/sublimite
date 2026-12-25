@@ -267,6 +267,47 @@ static void publication_cases(layout *l, piece_reserve *reserve, work_pool *read
     ph_map_unref(&map);
 }
 
+static void repair_cases(layout *l, piece_reserve *reserve)
+{
+    static const uint8_t bytes[] = "one\ntwo\nthree\nfour";
+    piece_tree *tree;
+    piece_snapshot *snapshot;
+    assert(piece_open_copy(reserve, bytes, sizeof bytes - 1, &tree) == PIECE_OK);
+    assert(piece_snapshot_take(tree, &snapshot) == PIECE_OK);
+    layout_input in = input_for(snapshot, 0, 0);
+    in.intent.key.buffer = 3;
+    viewport_answer answer;
+    layout_view view;
+    assert(layout_begin(l, &in) == LAYOUT_READY);
+    finish(l, 4, &answer, &view);
+    assert(layout_present(l, &view));
+    piece_snapshot_release(snapshot);
+
+    for (uint64_t rev = 1; rev <= 3; ++rev) {
+        assert(piece_replace(tree, 8, 1, (const uint8_t *)"T", 1) == PIECE_OK);
+        assert(piece_snapshot_take(tree, &snapshot) == PIECE_OK);
+        in.source.snapshot = snapshot;
+        ++in.intent.serial;
+        ++in.intent.key.text;
+        in.update = LAYOUT_EDIT;
+        in.change = (edit_change){8, 1, 1, rev};
+        layout_view newer;
+        layout_row prefix, touched, a, b;
+        assert(layout_row_at(&view, 0, &prefix));
+        assert(layout_row_at(&view, 1, &touched));
+        assert(layout_begin(l, &in) == LAYOUT_READY);
+        finish(l, 1, &answer, &newer);
+        assert(layout_row_at(&newer, 0, &a) && layout_row_at(&newer, 1, &b));
+        if (rev > 1)
+            assert(a.cells == prefix.cells && a.hits == prefix.hits);
+        assert(b.cells != touched.cells); /* Insertion at/replace from a closed proof edge. */
+        assert(layout_present(l, &newer));
+        view = newer;
+        piece_snapshot_release(snapshot);
+    }
+    piece_close(tree);
+}
+
 int main(void)
 {
     base_arena arena;
@@ -299,6 +340,7 @@ int main(void)
     compare_flat(l, reserve, text, g, 0, g, 17); /* EOF on a grid. */
     free(text);
     motion_cases(l, reserve);
+    repair_cases(l, reserve);
     publication_cases(l, reserve, &reader);
     assert(layout_close(l) == LAYOUT_READY);
     piece_reserve_destroy(reserve);

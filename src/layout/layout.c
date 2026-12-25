@@ -61,6 +61,7 @@ typedef struct picture {
     uint64_t paint, revision, length;
     row_slot *directory;
     uint32_t real;
+    bool revision_known;
 } picture;
 
 typedef enum { LOAD_IDLE, LOAD_REVERSE, LOAD_REVERSE_SEAM, LOAD_RAW, LOAD_RAW_SEAM } load_phase;
@@ -130,7 +131,7 @@ struct layout {
     uint32_t middle, first, last, top, fill, margin, prefix;
     uint32_t group_index, group_at, group_end;
     bool group_active;
-    bool band_active, band_follow, exact;
+    bool band_follow, exact, share_prefix, relabel_only;
     uint64_t band_point, rank;
 
     uint32_t cell, unit;
@@ -1144,6 +1145,42 @@ layout_result layout_begin(layout *l, const layout_input *in)
     return LAYOUT_READY;
 }
 
+static bool same_geometry(layout_geometry a, layout_geometry b)
+{
+    return a.cols == b.cols && a.wrap_cols == b.wrap_cols && a.gutter_cols == b.gutter_cols &&
+           a.sidebar_cols == b.sidebar_cols && a.tab_cols == b.tab_cols && a.cell_px == b.cell_px &&
+           a.row_px == b.row_px && a.width_px == b.width_px && a.height_px == b.height_px &&
+           a.margin_rows == b.margin_rows;
+}
+
+static bool same_paint(const layout *l, const picture *p)
+{
+    return p->paint == l->input.paint.serial &&
+           p->answer.selection.caret == l->answer.selection.caret &&
+           p->answer.selection.mark == l->answer.selection.mark &&
+           p->answer.top.visual_end == l->answer.top.visual_end &&
+           p->answer.top.hscroll_cols == l->answer.top.hscroll_cols;
+}
+
+static bool consecutive_edit(const layout *l, const picture *p)
+{
+    edit_change c = l->input.change;
+    return l->input.update == LAYOUT_EDIT && p->view.serial && p->revision_known &&
+           p->revision < UINT64_MAX && c.revision == p->revision + 1 &&
+           p->view.key.buffer == l->input.intent.key.buffer &&
+           p->view.key.text != l->input.intent.key.text &&
+           c.off <= p->length && c.old_len <= p->length - c.off &&
+           c.new_len <= l->length && p->length - c.old_len == l->length - c.new_len;
+}
+
+static uint32_t writable_slot(const layout *l, uint32_t i)
+{
+    const picture *p = &l->pictures[l->active];
+    if (i < p->real)
+        return (p->directory[i].slot + l->limits.rows) % (2 * l->limits.rows);
+    return (1 - l->active) * l->limits.rows + i;
+}
+
 static void seal_picture(layout *l)
 {
     picture *p = candidate(l);
@@ -1155,14 +1192,28 @@ static void seal_picture(layout *l)
     p->answer = l->answer;
     p->paint = l->input.paint.serial;
     p->length = l->length;
-    p->revision = l->input.change.revision;
+    const picture *old = &l->pictures[l->active];
+    bool same_text = p->view.key.buffer == old->view.key.buffer &&
+                     p->view.key.text == old->view.key.text;
+    p->revision_known = l->input.update == LAYOUT_EDIT || (same_text && old->revision_known);
+    p->revision = l->input.update == LAYOUT_EDIT ? l->input.change.revision : old->revision;
     l->phase = PH_CANDIDATE;
 }
 
 static bool emit_row(layout *l, picture *p, size_t *credit)
 {
-    row_plan r = l->band[l->top + l->fill];
-    if (!l->wrap) {
+    const picture *old = &l->pictures[l->active];
+    uint32_t i = l->fill;
+    row_plan r = l->relabel_only ? (row_plan){.cert = old->directory[i].cert}
+                                 : l->band[l->top + i];
+    const row_slot *prior = i < old->real ? &old->directory[i] : NULL;
+    if (l->share_prefix && !l->relabel_only) {
+        uint64_t edit = l->input.change.off;
+        l->share_prefix = prior && edit > prior->hi && prior->cert.byte == r.cert.byte &&
+                          prior->cert.next == r.cert.next;
+    }
+    bool share = l->share_prefix || l->relabel_only;
+    if (!share && !l->wrap) {
         display_line *d = load_line(l, r.cert.line_start, true, r.cert.approximate, credit);
         uint64_t origin = l->answer.top.hscroll_cols;
         uint64_t edge = origin + minimum(l->columns, UINT64_MAX - origin);
@@ -1174,11 +1225,14 @@ static bool emit_row(layout *l, picture *p, size_t *credit)
     if (!*credit)
         return false;
     --*credit;
-    r.cert.ordinal = l->fill;
+    if (share)
+        r.cert = prior->cert;
+    r.cert.ordinal = i;
     r.cert.exact_line = l->rank;
     r.cert.has_exact_line = l->exact;
     l->rank += r.cert.newline;
-    p->directory[l->fill] = (row_slot){r.cert, r.lo, r.hi, (1 - l->active) * l->limits.rows + l->fill};
+    p->directory[i] = share ? *prior : (row_slot){r.cert, r.lo, r.hi, writable_slot(l, i)};
+    p->directory[i].cert = r.cert;
     ++l->fill;
     return true;
 }
@@ -1218,7 +1272,17 @@ layout_result layout_step(layout *l, size_t credit, viewport_answer *answer, lay
             l->group_active = false;
             l->fill = 0;
             p->real = 0;
+            l->share_prefix = false;
+            const picture *old = &l->pictures[l->active];
+            l->relabel_only = l->input.update == LAYOUT_RELABEL && old->view.serial &&
+                key_equal(l->input.intent.key, old->view.key) && same_paint(l, old) &&
+                same_geometry(l->input.geometry, old->geometry) &&
+                l->answer.top.byte == old->answer.top.byte && frame_equal(l->frame, old->view.frame);
             l->phase = l->frame.layout_rows && l->columns ? PH_BAND : PH_VALIDATE;
+            if (l->relabel_only && old->real) {
+                p->real = old->real;
+                l->phase = PH_RANK;
+            }
             break;
         }
         case PH_BAND:
@@ -1233,6 +1297,12 @@ layout_result layout_step(layout *l, size_t credit, viewport_answer *answer, lay
                                &l->frame))
                 return LAYOUT_CAPACITY;
             p->real = (uint32_t)minimum(l->frame.layout_rows, l->last - l->top);
+            const picture *prior = &l->pictures[l->active];
+            l->share_prefix = consecutive_edit(l, prior) && same_paint(l, prior) &&
+                l->input.intent.key.geometry == prior->view.key.geometry &&
+                same_geometry(l->input.geometry, prior->geometry) &&
+                l->answer.top.byte == prior->answer.top.byte &&
+                frame_equal(l->frame, prior->view.frame);
             l->phase = PH_RANK;
             break;
         case PH_RANK: {
