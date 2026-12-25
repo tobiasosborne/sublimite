@@ -442,3 +442,11 @@ clean:
 # paths are relative to their fixture roots, so import only our configurations.
 DEP_DIRS := $(wildcard $(addprefix $(B)/,$(CFGS)))
 -include $(if $(DEP_DIRS),$(shell find $(DEP_DIRS) -name '*.d'))
+
+# W2 font: check every byte of the signed bakes independently of runtime raster.
+$(B)/atlasbake: tools/atlasbake.c $(B)/rel/src/font/embedded.o
+	$(CC_RELEASE) $(WARN) $(REL_F) $(INC) -isystem vendor -Wno-unused-function $^ $(LDLIBS) -o $@
+.PHONY: check-font-bakes
+check-font-bakes: $(B)/atlasbake
+	$(B)/atlasbake
+check-lints: check-font-bakes
