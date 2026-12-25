@@ -26,6 +26,8 @@
 #define PAD_MAX (JOURNAL_PAGE_BYTES + JOURNAL_HEADER_BYTES - 1u)
 #define TARGET_MAX (60u + JOURNAL_PATH_MAX_BYTES)       /* (P) section 6 */
 #define GENERATION_MAX (72u + JOURNAL_PATH_MAX_BYTES)   /* (P) section 6 */
+/* (P) A37: PREPARED, a conflict checkpoint, the terminal. */
+#define BARRIERS 3u
 #define JOURNAL_MAIL UINT32_C(0x4a524e4c)               /* "JRNL" */
 
 /* ---- the ledger ----
@@ -43,6 +45,7 @@ struct journal_request {
     /* a barrier waiting in journal.syncs */
     uint64_t required_end;
     claim seal;
+    journal_cutoff *payer;  /* whose credit seal is; NULL: free capacity */
     journal_request *next;
 };
 
@@ -51,7 +54,7 @@ typedef struct owner {
     uint64_t id;
     journal_position boundary;      /* last complete text boundary */
     uint64_t by_reference;          /* last boundary that needs a source */
-    uint64_t binding, saved;        /* last independent decisions */
+    uint64_t binding, saved;        /* last independent decisions; a BASE decides saved anew */
     uint64_t origin_key;
     struct journal_command *command;
     struct checkpoint *checkpoint;  /* the producer with write authority */
@@ -132,7 +135,8 @@ struct journal_cutoff {
     uint64_t key;                   /* also the token */
     uint64_t sequence;              /* s */
     claim claim;
-    uint32_t seals;                 /* barriers still funded in claim */
+    uint32_t seals, slots;          /* barriers' PADs and requests left in claim */
+    uint64_t terminal_end;          /* of the appended terminal; 0: none yet */
     journal_cutoff *prev, *next;
 };
 
@@ -234,6 +238,16 @@ static void claim_spend(journal *j, claim *from, claim use)
 }
 
 static void claim_return(journal *j, claim *c) { claim_spend(j, c, *c); }
+
+/* The promise stays, another holder answers for it. */
+static void claim_move(claim *to, claim *from, claim part)
+{
+    ASSERT(from->bytes >= part.bytes && from->requests >= part.requests);
+    from->bytes -= part.bytes;
+    from->requests -= part.requests;
+    to->bytes += part.bytes;
+    to->requests += part.requests;
+}
 
 /* ---- requests ---- */
 
@@ -435,6 +449,7 @@ static void publish(journal *j)
         e->who->origin_key = b.generation_key;
         e->who->boundary = e->at;
         e->who->by_reference = e->at.sequence;
+        e->who->saved = e->at.sequence; /* the text of every older checkpoint is gone */
         break;
     }
     case JOURNAL_REC_INSERT:
@@ -499,6 +514,14 @@ static journal_err admission(const journal *j)
     case APPEND_CLEAR: break;
     }
     return JOURNAL_OK;
+}
+
+/* The owner's boundary and decisions move when a record is whole. Until a held
+ * one of its own lands they may be out of date, and nothing may rest on them.
+ * Every other reader of that state comes after admission. */
+static bool record_held(const journal *j, const owner *who)
+{
+    return j->append == APPEND_HELD && j->effect.who == who;
 }
 
 journal_condition journal_state(const journal *j)
@@ -687,6 +710,7 @@ journal_err journal_append(journal *j, const journal_record *r, journal_request 
     if (redeclared) redeclared->decl.flags = g.flags;
     *out = request_new(j, from);
     issue(j, from, r->type, r->payload, r->payload_len, (effect){.who = who, .request = *out});
+    if (cut && step == CUTOFF_TERMINAL) cut->terminal_end = j->end.file_end;
     return JOURNAL_OK;
 }
 
@@ -818,15 +842,17 @@ journal_err journal_capture(journal *j, uint64_t id, uint64_t displaced_key, siz
     ASSERT(destination_bytes > 0 && destination_bytes <= JOURNAL_PATH_MAX_BYTES);
     owner *who = owner_find(j, id);
     source *displaced = displaced_key ? source_find(j, displaced_key) : NULL;
-    ASSERT(who != NULL && (!displaced_key || (displaced && displaced->state == SOURCE_ACTIVE)));
+    ASSERT(who != NULL);
     journal_err e = admission(j);
     if (e != JOURNAL_OK) return e;
+    /* Only now: a torn declaration is a gap, not yet an active source. */
+    ASSERT(!displaced_key || (displaced && displaced->state == SOURCE_ACTIVE));
     bool embargo = displaced && !(displaced->decl.flags & JOURNAL_GENERATION_VALUE_ONLY);
     if (embargo && provisional_reference(j, displaced_key)) return JOURNAL_WAIT;
     /* (P) Section 6: the installed GENERATION, then FINISHED, which is longer
-     * than CANCELLED for any path; a barrier before the terminal and one after. */
+     * than CANCELLED for any path; and a seal for each barrier. */
     claim want = {(JOURNAL_HEADER_BYTES + 72u + destination_bytes) +
-                      (JOURNAL_HEADER_BYTES + 40u + destination_bytes) + 2u * PAD_MAX, 2, 4};
+                      (JOURNAL_HEADER_BYTES + 40u + destination_bytes) + BARRIERS * PAD_MAX, 2, 2 + BARRIERS};
     if (embargo) {
         want.bytes += JOURNAL_HEADER_BYTES + 72u + displaced->decl.location_len;
         want.sequences++;
@@ -841,7 +867,8 @@ journal_err journal_capture(journal *j, uint64_t id, uint64_t displaced_key, siz
         return JOURNAL_LIMIT;
     }
     /* The fresh key is unique in the lineage, so it serves as the token. */
-    *c = (journal_cutoff){.j = j, .who = who, .key = fresh->decl.key, .claim = got, .seals = 2,
+    *c = (journal_cutoff){.j = j, .who = who, .key = fresh->decl.key, .claim = got,
+                          .seals = BARRIERS, .slots = BARRIERS,
                           .sequence = who->boundary.sequence};
     LIST_PUSH(j->live_cutoffs, c);
     *info = (journal_capture_info){.position = who->boundary, .prior_key = who->origin_key,
@@ -860,6 +887,8 @@ void journal_cutoff_release(journal_cutoff *c)
     journal *j = c->j;
     source *s = source_find(j, c->key);
     if (s->state != SOURCE_ACTIVE) s->state = SOURCE_ABANDONED;
+    for (journal_request *q = j->syncs; q; q = q->next)
+        if (q->payer == c) q->payer = NULL; /* its unspent seal will be free */
     claim_return(j, &c->claim);
     LIST_REMOVE(j->live_cutoffs, c);
     base_pool_put(&j->cutoffs, c);
@@ -1059,7 +1088,7 @@ journal_err journal_checkpoint_request(journal *j, uint64_t id, piece_snapshot *
              * replacement is refused below. */
             checkpoint_revoke(old, JOURNAL_SUPERSEDED);
             old = NULL;
-        } else if (goal.minimum.sequence <= old->descriptor.covered_sequence &&
+        } else if (!record_held(j, who) && goal.minimum.sequence <= old->descriptor.covered_sequence &&
                    who->by_reference <= old->descriptor.covered_sequence) {
             old->request->refs++;
             *out = old->request;
@@ -1107,34 +1136,63 @@ journal_err journal_checkpoint_request(journal *j, uint64_t id, piece_snapshot *
 
 /* ---- barriers ---- */
 
+/* One part of a barrier's cost: free capacity first, then a credit of payer.
+ * Its last credit is kept for its own terminal (A37). *paid names the payer
+ * when a credit was spent. */
+static bool barrier_fund(journal *j, claim want, journal_cutoff *payer, uint32_t *credits, uint32_t kept,
+                         claim *out, journal_cutoff **paid)
+{
+    *paid = NULL;
+    if (claim_take(j, out, want)) return true;
+    if (!payer || payer->phase == CUTOFF_CAPTURED || *credits <= kept) return false;
+    (*credits)--;
+    *out = (claim){0};
+    claim_move(out, &payer->claim, want);
+    *paid = payer;
+    return true;
+}
+
+/* Gives back a seal, or what one PAD left of it. Only a whole one is still a
+ * credit of its payer. */
+static void seal_return(journal *j, claim *seal, journal_cutoff *payer)
+{
+    if (payer && seal->bytes == PAD_MAX) {
+        claim_move(&payer->claim, seal, *seal);
+        payer->seals++;
+    } else {
+        claim_return(j, seal);
+    }
+}
+
 journal_err journal_sync(journal *j, journal_cutoff *payer, journal_position through,
                          journal_request **out)
 {
-    (void)payer; /* base branch only: the crediting of A37 comes with v2-0fv.28 */
-    ASSERT(j != NULL && out != NULL);
-    ASSERT(through.image_epoch == j->end.image_epoch && through.file_end <= j->end.file_end);
+    ASSERT(j != NULL && out != NULL && (payer == NULL || payer->j == j));
     if (j->writeback == WRITEBACK_LOST) return JOURNAL_IO;
-    claim seal;
-    if (!claim_take(j, &seal, (claim){PAD_MAX, 0, 1})) {
-        /* An open save closes even in a full image: spend a barrier it reserved. */
-        journal_cutoff *c = j->live_cutoffs;
-        while (c && (c->phase == CUTOFF_CAPTURED || !c->seals)) c = c->next;
-        if (!c) return JOURNAL_LIMIT;
-        c->seals--;
-        seal = (claim){PAD_MAX, 0, 1};
-        claim_spend(j, &c->claim, seal);
-        bool moved = claim_take(j, &seal, seal);
-        ASSERT(moved);
+    /* The caller read a result that was not there yet. It may be by now. */
+    if (through.image_epoch == 0) return JOURNAL_WAIT;
+    ASSERT(through.image_epoch == j->end.image_epoch && through.file_end <= j->end.file_end);
+    bool durable = through.file_end <= j->durable.file_end;
+    bool terminal = payer && payer->terminal_end && through.file_end >= payer->terminal_end;
+    uint32_t kept = terminal ? 0 : 1;
+    claim seal = {0}, slot;
+    journal_cutoff *seal_payer = NULL, *slot_payer;
+    if (!durable && !barrier_fund(j, (claim){.bytes = PAD_MAX}, payer, payer ? &payer->seals : NULL, kept,
+                                  &seal, &seal_payer)) return JOURNAL_LIMIT;
+    if (!barrier_fund(j, (claim){.requests = 1}, payer, payer ? &payer->slots : NULL, kept, &slot,
+                      &slot_payer)) {
+        seal_return(j, &seal, seal_payer);
+        return JOURNAL_LIMIT;
     }
-    journal_request *q = request_new(j, &seal);
-    q->seal = seal;
-    q->required_end = through.file_end;
+    journal_request *q = request_new(j, &slot);
     *out = q;
-    if (q->required_end <= j->durable.file_end) {
-        claim_return(j, &q->seal);
+    if (durable) {
         request_finish(q, JOURNAL_OK, JOURNAL_DURABLE, j->durable);
         return JOURNAL_OK;
     }
+    q->seal = seal;
+    q->payer = seal_payer;
+    q->required_end = through.file_end;
     journal_request **tail = &j->syncs;
     while (*tail) tail = &(*tail)->next;
     *tail = q;
@@ -1199,7 +1257,7 @@ static void barrier_received(journal *j)
             continue;
         }
         *at = q->next;
-        claim_return(j, &q->seal);
+        seal_return(j, &q->seal, q->payer);
         q->result.native_error = covered ? 0 : (int)b->err;
         if (covered) request_finish(q, JOURNAL_OK, JOURNAL_DURABLE, j->durable);
         else request_finish(q, JOURNAL_IO, JOURNAL_POSSIBLE, (journal_position){0});
@@ -1323,10 +1381,7 @@ journal_err journal_writer_open(journal **out, os_file *image, const journal_wri
 journal_err journal_close(journal *j)
 {
     ASSERT(j != NULL);
-    /* A held frame whose caller has let go of its request pins nothing. */
-    const journal_request *held = j->append == APPEND_HELD ? j->effect.request : NULL;
-    size_t requests = j->requests.live - (held && held->refs == 1);
-    if (requests || j->commands.live || j->checkpoints.live || j->cutoffs.live ||
+    if (j->requests.live || j->commands.live || j->checkpoints.live || j->cutoffs.live ||
         j->barrier_state == BARRIER_RUNNING) return JOURNAL_WAIT;
     os_file_close(&j->image);
     release_storage(j);
