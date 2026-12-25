@@ -1481,6 +1481,69 @@ static void t_back_unsynced(void)
     }
 }
 
+/* A caller that quits only closes: it asks for no move again. Close ends in
+ * every phase of both moves, also if the disk, the memory or the directory
+ * never answers, and although a barrier waits that only the journal holds. */
+static void t_quit(void)
+{
+    enum { IN, IN_REFUSED, IN_REFUSED_BY_NAME, IN_REFUSED_BY_DIRECTORY, BACK, BACK_FULL, BACK_NAME, BACK_DIRECTORY, HOWS };
+    for (int how = 0; how < HOWS; how++) {
+        for (int turns_first = 0; turns_first < 3; turns_first++) { /* how far it came before the end */
+            session s;
+            place p = place_new();
+            session_start(&s, pool, reserve, p.path, 0);
+            journal *j = s.r.j;
+            a_id = rig_owner(&s.r);
+            submit_insert(&s.r, a_id, 0, "abc");
+            journal_request *last = key(&s.r, a_id, 0, 'x'), *turn = NULL, *y = NULL;
+            if (how == IN_REFUSED_BY_NAME || how == IN_REFUSED_BY_DIRECTORY) {
+                rename_blinds = how == IN_REFUSED_BY_NAME;
+                dir_fails = how == IN_REFUSED_BY_DIRECTORY;
+                REQUIRE(journal_rotate(j, &turn) == JOURNAL_OK);
+                journal_condition stuck = rename_blinds ? JOURNAL_NAME_UNCERTAIN : JOURNAL_PARENT_PENDING;
+                while (journal_state(j) != stuck || journal_runnable(j)) {
+                    session_turn(&s);
+                    os_sleep_ns(20000);
+                }
+            }
+            if (how >= BACK) REQUIRE(move_in(&s) == JOURNAL_OK);
+            if (how >= BACK) submit_insert(&s.r, a_id, 0, "y");
+            refuse_memory = how > IN && how < BACK;
+            disk_full = how == BACK_FULL;
+            rename_blinds = rename_blinds || how == BACK_NAME;
+            dir_fails = dir_fails || how == BACK_DIRECTORY;
+            journal_position at = journal_request_result(last).position;
+            if (how >= BACK) { /* one that is not durable there yet */
+                journal_request_release(last);
+                last = key(&s.r, a_id, 0, 'z');
+                at = journal_request_result(last).position;
+            }
+            REQUIRE(journal_sync(j, NULL, at, &y) == JOURNAL_OK && journal_request_result(y).status == JOURNAL_WAIT);
+            REQUIRE((how < BACK ? journal_to_memory(j) : journal_to_disk(j, 0)) == JOURNAL_WAIT);
+            for (int i = 0; i < turns_first * 20; i++) {
+                session_turn(&s);
+                os_sleep_ns(20000);
+            }
+            journal_request_release(y);
+            journal_request_release(last);
+            if (turn) journal_request_release(turn);
+            session_drop(&s);
+            for (unsigned turns = 0; journal_close(j) != JOURNAL_OK; turns++) {
+                if (turns >= 5000) fprintf(stderr, "quit %d, %d: state %d\n", how, turns_first, (int)journal_state(j));
+                REQUIRE(turns < 5000); /* (E) 100 ms and more, for a worker's one small file */
+                session_turn(&s);
+                os_sleep_ns(20000);
+            }
+            close(s.r.fd);
+            refuse_memory = disk_full = rename_blinds = rename_unseen = dir_fails = false;
+            session_start(&s, pool, reserve, p.path, 0);
+            REQUIRE(holds(&s, "xabc") || (how >= BACK && holds(&s, "zyxabc")));
+            session_close(&s);
+            place_remove(&p);
+        }
+    }
+}
+
 /* ---- beside an ordinary rotation ---- */
 
 /* The disk refuses at some point of a rotation, or after one, and the image
@@ -1672,7 +1735,7 @@ int main(void)
         {"start_copies", t_start_copies}, {"start_refused", t_start_refused},
         {"back_fails", t_back_fails}, {"back_rename", t_back_rename}, {"back_aside", t_back_aside},
         {"back_killed", t_back_killed}, {"leftover", t_leftover}, {"report_name", t_report_name}, {"back_unsynced", t_back_unsynced}, {"copy_taken", t_copy_taken},
-        {"same_inode", t_same_inode}, {"deleted_room", t_deleted_room}, {"table_full", t_table_full}, {"rotation", t_rotation},
+        {"same_inode", t_same_inode}, {"deleted_room", t_deleted_room}, {"table_full", t_table_full}, {"quit", t_quit}, {"rotation", t_rotation},
     };
     const char *only = getenv("ONLY");
     REQUIRE(piece_reserve_create(&reserve) == PIECE_OK);

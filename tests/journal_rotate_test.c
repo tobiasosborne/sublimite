@@ -1409,12 +1409,27 @@ static void t_rotate_empty(void)
     place_remove(&p);
 }
 
+/* The image goes into memory (v2-a9c), or comes back. */
+static void move_image(session *s, bool back)
+{
+    for (unsigned turns = 0; journal_in_memory(s->r.j) == back; turns++) {
+        REQUIRE(turns < 100000);
+        journal_err e = back ? journal_to_disk(s->r.j, 0) : journal_to_memory(s->r.j);
+        REQUIRE(e == JOURNAL_OK || e == JOURNAL_WAIT);
+        session_turn(s);
+        if (!journal_runnable(s->r.j)) os_sleep_ns(20000);
+    }
+}
+
 /* Everything a caller may still hold from before a rotation, given to every
- * call that takes it: positions, keys and declarations. how 1 lets a second
- * rotation follow, 2 a lost writeback. */
+ * call that takes it: positions, keys and declarations. A second rotation may
+ * follow, a lost writeback, a move into memory, and that with the way back;
+ * the last two also without any rotation, which forgets nothing. */
 static void t_rotate_held(void)
 {
-    for (int how = 0; how < 3; how++) {
+    enum { ONCE, TWICE, LOST, INTO_MEMORY, AND_BACK, ONLY_INTO_MEMORY, ONLY_BACK, HOWS };
+    for (int how = 0; how < HOWS; how++) {
+        const bool rotates = how < ONLY_INTO_MEMORY;
         place p = place_new();
         session s;
         session_start(&s, pool, reserve, p.path, 0);
@@ -1431,13 +1446,19 @@ static void t_rotate_held(void)
         submit_tabs(&s.r, (const uint64_t[]){owner, idle}, 2);
         settle(&s, idle);
         change_mode(kept_path); /* and so the image takes a ctime that kept_decl lacks */
-        REQUIRE(rotated(&s).status == JOURNAL_OK);
+        if (rotates) REQUIRE(rotated(&s).status == JOURNAL_OK);
         journal_position after = journal_request_result(edit).position;
-        if (how == 1) {
+        if (how >= INTO_MEMORY) move_image(&s, false);
+        if (how == AND_BACK || how == ONLY_BACK) {
+            submit_insert(&s.r, idle, 0, "z");
+            after = journal_request_result(edit).position; /* of the image in memory */
+            move_image(&s, true);
+        }
+        if (how == TWICE) {
             settle(&s, idle);
             REQUIRE(rotated(&s).status == JOURNAL_OK);
         }
-        if (how == 2) {
+        if (how == LOST) {
             journal_request *k = key(&s.r, idle, 0, 'k');
             lose_writeback(&s, journal_request_result(k).position, NULL, NULL);
             journal_request_release(k);
@@ -1462,27 +1483,28 @@ static void t_rotate_held(void)
         }
         journal_request_release(edit);
         /* keys */
-        REQUIRE(journal_range_allowed(s.r.j, kept) && !journal_range_allowed(s.r.j, left));
+        REQUIRE(journal_range_allowed(s.r.j, kept) && journal_range_allowed(s.r.j, left) == !rotates);
         journal_command *c = NULL;
         size_t n = 0;
         journal_restore copy = {0, left, 0, 4};
         REQUIRE(journal_command_begin(s.r.j, owner, (journal_member_claim){.count = 1, .framed_bytes = 64, .largest_frame = 64},
                                       JOURNAL_REC_COMMAND_COMMIT, 0, &c) == JOURNAL_OK);
         REQUIRE(journal_restore_encode(journal_command_payload(c), 32, &n, &copy) == JOURNAL_CODEC_OK);
-        REQUIRE(journal_command_member(c, JOURNAL_REC_COMMAND_RESTORE_BASE_RANGE, n) == JOURNAL_SOURCE);
+        REQUIRE(journal_command_member(c, JOURNAL_REC_COMMAND_RESTORE_BASE_RANGE, n) == (rotates ? JOURNAL_SOURCE : JOURNAL_OK));
         journal_command_abort(c);
         uint8_t payload[72 + 4096];
         journal_request *q = NULL;
         journal_record rec = {.type = JOURNAL_REC_BASE, .owner = owner, .payload = payload};
         REQUIRE(journal_base_encode(payload, sizeof payload, &n, &(journal_base){left, 6}) == JOURNAL_CODEC_OK);
         rec.payload_len = n;
-        REQUIRE(journal_append(s.r.j, &rec, &q) == JOURNAL_SOURCE);
+        if (rotates) REQUIRE(journal_append(s.r.j, &rec, &q) == JOURNAL_SOURCE);
         /* declarations */
         rec = (journal_record){.type = JOURNAL_REC_GENERATION, .payload = payload};
         left_decl.flags = kept_decl.flags = JOURNAL_GENERATION_VALUE_ONLY;
         REQUIRE(journal_generation_encode(payload, sizeof payload, &n, &left_decl) == JOURNAL_CODEC_OK);
         rec.payload_len = n;
-        REQUIRE(journal_append(s.r.j, &rec, &q) == JOURNAL_SOURCE);
+        REQUIRE(journal_append(s.r.j, &rec, &q) == (rotates ? JOURNAL_SOURCE : JOURNAL_OK));
+        if (!rotates) journal_request_release(q);
         submit_restore(&s.r, owner, 0, kept, 0, 4);
         (void)submit_generation(&s.r, &kept_decl);
         REQUIRE(!journal_range_allowed(s.r.j, kept));
@@ -1497,6 +1519,7 @@ static void t_rotate_held(void)
             REQUIRE(journal_capture(s.r.j, owner, i ? kept : left, 5, &info, &cut) == JOURNAL_OK);
             journal_cutoff_release(cut);
         }
+        if (journal_in_memory(s.r.j)) move_image(&s, true);
         reopen(&s, &p);
         REQUIRE(s.result.status == JOURNAL_OK && says(&s, owner, "keptekept text"));
         REQUIRE(!journal_range_allowed(s.r.j, kept)); /* the flag reached the image */

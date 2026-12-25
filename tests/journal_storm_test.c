@@ -8,7 +8,12 @@
  * code to judge. Worker jobs run only while the UI thread waits for them, so a
  * seed repeats exactly.
  *
- * STORM_SEEDS=first,count  STORM_TRACE=1  STORM_DIR=a directory for the files
+ * Every seed runs a second time with the image also going into memory and back
+ * (v2-a9c), at any point and in place of a repair. A kill then shows what the
+ * journal's name held last: the state at the move, or at the rename of a way
+ * back that did not come to its end.
+ *
+ * STORM_SEEDS=first,count  STORM_MOVES=0 or 1, only that  STORM_TRACE=1  STORM_DIR=a directory for the files
  * STORM_KEEP=where the image of a failed seed goes */
 #include "journal_recover_fixture.h"
 
@@ -57,6 +62,10 @@ typedef struct world {
     bool maybe;                 /* log[entries] may have happened */
     uint32_t base;              /* entries that a start made */
     bool compacted;             /* a rotation took the name, and its end was not seen */
+    bool moves;                 /* this run has them */
+    bool in_memory, named_maybe;/* the image is; and log[named] may be under the name as well */
+    uint32_t named;             /* entries that the image under the name holds then */
+    bool copy_left;             /* the last process left a copy beside the journal: it may be told of */
     bool lost, holes;           /* the machine went down since the last whole start; ever with dropped pages */
     uint64_t next_id;
     uint64_t ids[IDS];          /* hash of the text with that id */
@@ -76,10 +85,12 @@ static uint32_t unattended;     /* the start found a save of theirs open, and th
 
 enum { SEEN_START, SEEN_KILL, SEEN_LOSS, SEEN_QUIT, SEEN_ROTATED, SEEN_SUPERSEDED, SEEN_BLOCKED, SEEN_ROTATE_IO, SEEN_COPY,
        SEEN_UNRESOLVED, SEEN_SAVE, SEEN_CANCEL, SEEN_RANGE, SEEN_CHECKPOINT, SEEN_LIMIT, SEEN_TORN, SEEN_PARENT,
-       SEEN_NAME, SEEN_FOREIGN, SEEN_PENDING, SEEN_DAMAGED, SEEN_CLEAN, SEEN_FORGOTTEN, SEEN_REOPEN, SEEN_OLD_IMAGE, SEEN_N };
+       SEEN_NAME, SEEN_FOREIGN, SEEN_PENDING, SEEN_DAMAGED, SEEN_CLEAN, SEEN_FORGOTTEN, SEEN_REOPEN, SEEN_OLD_IMAGE,
+       SEEN_MOVED, SEEN_BACK, SEEN_MOVE_FAILED, SEEN_BACK_FAILED, SEEN_MEMORY_LOST, SEEN_N };
 static const char *seen_names[SEEN_N] = {"starts", "kills", "losses", "quits", "rotated", "superseded", "blocked", "rotate_io",
     "copies", "unresolved", "saves", "cancels", "ranges", "checkpoints", "limits", "torn", "parent_failed",
-    "name_unknown", "foreign", "pending", "damaged", "clean", "forgotten", "reopened", "old_image"};
+    "name_unknown", "foreign", "pending", "damaged", "clean", "forgotten", "reopened", "old_image",
+    "moved", "moved_back", "move_failed", "back_failed", "ended_in_memory"};
 
 static uint32_t rnd(uint32_t below)
 {
@@ -241,10 +252,12 @@ static void inode_forget(uint64_t ino)
     if (ino == W->name_now || ino == W->name_durable) return;
     for (uint32_t i = 0; i < W->inodes; i++) if (W->disk[i].ino == ino) { W->disk[i] = W->disk[--W->inodes]; return; }
 }
+static dev_t home;                  /* where the files are; a memory file is elsewhere */
 static void on_disk(int fd, bool ok)
 {
     struct stat st;
     REQUIRE(fstat(fd, &st) == 0 && st.st_size <= IMAGE);
+    if (st.st_dev != home) return;
     inode *d = inode_of(st.st_ino);
     uint32_t n = (uint32_t)st.st_size;
     if (!ok) { /* what was dirty is gone, and nobody will hear of it again */
@@ -332,8 +345,13 @@ os_err __wrap_os_rename_at(const os_dir *a, const char *from, const os_dir *b, c
     bool bad = step("rename");
     if (bad && rnd(2)) return OS_E_IO;
     if (rotating) W->compacted = true;
+    uint64_t before = ino_at(journal_path);
     os_err e = __real_os_rename_at(a, from, b, to, m);
     W->name_now = ino_at(journal_path);
+    if (W->in_memory && W->name_now != before) { /* nothing is typed during a way back */
+        W->named = W->entries;
+        W->named_maybe = W->maybe;
+    }
     if (armed && W->died_at && !rnd(4)) W->died_at = W->steps + 1 + rnd(4);
     (void)step("after rename");
     return bad ? OS_E_IO : e;
@@ -457,6 +475,7 @@ static void keep_image(void)
 static void on_mail(const work_msg *m, void *ud) { (void)ud; (void)journal_receive(J, m); }
 
 static void rotation_seen(void);
+static void memory_seen(void);
 /* Everything the workers have, then one turn. */
 static void pump(void)
 {
@@ -468,11 +487,49 @@ static void pump(void)
     building = false;
     (void)work_mailbox_drain(S.r.pool, on_mail, NULL);
     journal_service(J);
+    memory_seen();
     rotation_seen();
 }
 static void durable_to(uint32_t n)
 {
+    if (W->in_memory) return; /* the word means only memory there */
     if (n > W->durable) { W->durable = n; say("  durable to %u", n); }
+}
+/* The move is over in one turn, and so is the way back. */
+static void memory_seen(void)
+{
+    bool now = journal_in_memory(J);
+    if (now == W->in_memory) return;
+    CHECK(W->moves, "in memory unasked");
+    if (now) {
+        W->named = W->entries;
+        W->named_maybe = W->maybe;
+    }
+    W->in_memory = now;
+    W->seen[now ? SEEN_MOVED : SEEN_BACK]++;
+    say("%u: %s", W->entries, now ? "in memory" : "back on the disk");
+    if (!now) durable_to(W->entries); /* the image was whole and synced before its directory was */
+}
+/* One of the two, to its end or not. */
+static void move(bool back, bool whole)
+{
+    for (int turn = 0; whole || rnd(8); turn++) {
+        CHECK(turn < 4000, "a move never ends, back %d, state %d", back, (int)journal_state(J));
+        journal_err e = back ? journal_to_disk(J, 0) : journal_to_memory(J);
+        memory_seen();
+        if (e == JOURNAL_OK) {
+            CHECK(journal_in_memory(J) != back, "a move is over and nothing moved");
+            return;
+        }
+        CHECK(e == JOURNAL_WAIT || e == JOURNAL_IO || e == JOURNAL_NOMEM, "move, back %d: %d", back, (int)e);
+        if (e != JOURNAL_WAIT) {
+            CHECK(!back || journal_in_memory(J) || !W->in_memory, "a failed way back left memory");
+            W->seen[back ? SEEN_BACK_FAILED : SEEN_MOVE_FAILED]++;
+            say("  move failed, back %d: %d", back, (int)e);
+            if (!whole) return;
+        }
+        pump();
+    }
 }
 /* Brings the journal back to work. False: it could not (faults go on). */
 static bool mend(void)
@@ -482,6 +539,11 @@ static bool mend(void)
         if (c == JOURNAL_HEALTHY) return true;
         if (c == JOURNAL_WRITEBACK_LOST) W->seen[SEEN_COPY]++;
         if (c == JOURNAL_NAME_UNCERTAIN) W->seen[SEEN_NAME]++;
+        if (W->moves && !journal_in_memory(J) && !rnd(6)) {
+            move(false, rnd(2));
+            pump();
+            continue;
+        }
         journal_err e = journal_reconcile(J);
         CHECK(e == JOURNAL_OK || e == JOURNAL_WAIT || e == JOURNAL_IO || e == JOURNAL_NOMEM, "reconcile %d", (int)e);
         pump();
@@ -884,7 +946,7 @@ static void rotation_seen(void)
             for (int j = 0; j < LIVE; j++) if (L[j].o == i) { memcpy(L[j].s.on, now.on, sizeof now.on); L[j].s.deps = now.deps; }
         }
         durable_to(W->entries);
-        W->compacted = false;
+        if (!W->in_memory) W->compacted = false; /* else a move ended it, and the name is not synced */
         for (int j = 0; j < LIVE; j++) {
             dep *of = &L[j].key_dep;
             of->attested = of->attested && of->size <= 4096;
@@ -923,6 +985,10 @@ static void op_rotate(bool wait)
     if (wait) for (int i = 0; i < 6; i++) { if (journal_state(J) != JOURNAL_HEALTHY) (void)mend(); pump(); }
     checks_read();
     journal_err e = journal_rotate(J, &rotating);
+    if (journal_in_memory(J)) {
+        CHECK(e == JOURNAL_SUPERSEDED, "rotate in memory: %d", (int)e);
+        return;
+    }
     if (later(e, "rotate")) { rotating = NULL; return; }
     rotating_from = W->entries;
     memcpy(rotating_changes, W->changes, sizeof rotating_changes);
@@ -1333,6 +1399,11 @@ static void start_session(work_pool *pool)
     struct stat st;
     if (!rnd(3) && stat(journal_path, &st) == 0) limit = (uint64_t)st.st_size + 40000 + rnd(40000);
     W->seen[SEEN_START]++;
+    char beside[220];
+    (void)snprintf(beside, sizeof beside, "%s.copy", journal_path);
+    W->copy_left = ino_at(beside) != 0;
+    (void)snprintf(beside, sizeof beside, "%s.unreported-1", journal_path);
+    W->copy_left = W->copy_left || ino_at(beside) != 0;
     /* the pump of the fixture: nothing but the start itself runs */
     S = (session){.r = {.pool = pool, .fd = -1}, .reserve = reserve};
     session_start(&S, pool, reserve, journal_path, limit);
@@ -1340,9 +1411,17 @@ static void start_session(work_pool *pool)
     while (atomic_load(&jobs) > 0) os_sleep_ns(3000);
     atomic_store(&gate, false);
     if (S.damages) W->seen[SEEN_DAMAGED]++;
-    CHECK(S.result.status == JOURNAL_OK || S.result.status == JOURNAL_SOURCE || (S.result.status == JOURNAL_DAMAGED && W->holes),
+    CHECK(S.result.status == JOURNAL_OK || S.result.status == JOURNAL_SOURCE ||
+              (S.result.status == JOURNAL_DAMAGED && (W->holes || W->copy_left)),
           "start ended %d", (int)S.result.status);
     /* Which prefix of the truth is this? */
+    if (W->in_memory) { /* what was in memory alone is gone, as the user was told */
+        W->seen[SEEN_MEMORY_LOST]++;
+        CHECK(W->named <= W->entries && W->durable <= W->named, "driver: %u named, %u durable", W->named, W->durable);
+        W->entries = W->named;
+        W->maybe = W->named_maybe;
+        W->in_memory = false;
+    }
     uint32_t last = W->entries + (W->maybe ? 1 : 0), first = lost ? W->durable : W->entries, found = UINT32_MAX;
     const char *why = NULL, *newest = NULL;
     for (uint32_t c = last + 1; c-- > first;) {
@@ -1528,6 +1607,7 @@ static void session_run(void)
         uint32_t k = rnd(100);
         if (k < 14) { pump(); continue; }
         if (k < 18) { op_rotate(rnd(4) != 0); continue; }
+        if (W->moves && !rnd(12)) { move(journal_in_memory(J), rnd(4) != 0); continue; }
         if (k < 24) { op_sync(); continue; }
         if (k < 27) { op_tabs(); continue; }
         if (k < 33) { foreign((int)rnd(FILES)); continue; }
@@ -1561,9 +1641,11 @@ static void session_run(void)
     }
     if (rotating) journal_request_release(rotating);
     rotating = NULL;
+    if (W->in_memory && rnd(3)) move(true, true);
+    bool only_close = W->moves && rnd(2); /* nobody repairs: past a gap nobody has to get */
     for (int turn = 0; journal_close(J) != JOURNAL_OK; turn++) {
         CHECK(turn < 4000, "close never ends, state %d", (int)journal_state(J));
-        if (journal_state(J) != JOURNAL_HEALTHY) (void)journal_reconcile(J);
+        if (journal_state(J) != JOURNAL_HEALTHY && (!only_close || journal_state(J) == JOURNAL_GAP)) (void)journal_reconcile(J);
         pump();
     }
     armed = false;
@@ -1602,6 +1684,11 @@ static void lose_machine(void)
     (void)snprintf(fresh, sizeof fresh, "%s.new", journal_path);
     (void)unlink(fresh);
     if (rnd(2)) put_file(fresh, b, n ? rnd(n) : 0);
+    if (W->moves) { /* and of a copy any part, or nothing */
+        (void)snprintf(fresh, sizeof fresh, "%s.copy", journal_path);
+        if (ino_at(fresh) && rnd(2)) REQUIRE(truncate(fresh, rnd(IMAGE / 8)) == 0);
+        else if (rnd(2)) (void)unlink(fresh);
+    }
     W->lost = true;
     if (d->hole_from != d->hole_to) W->holes = true;
     uint32_t was = d->size;
@@ -1613,10 +1700,11 @@ static void lose_machine(void)
     say("MACHINE LOST: %s image, %u bytes, %u were durable", newest ? "the" : "the older", n, was);
 }
 
-static bool run_seed(uint64_t seed)
+static bool run_seed(uint64_t seed, bool moves)
 {
     memset(W, 0, offsetof(world, seen));
     W->seed = seed * UINT64_C(0x9e3779b97f4a7c15) + 1;
+    W->moves = moves;
     for (int f = 0; f < FILES; f++) {
         uint8_t b[CAP];
         (void)unlink(user_path[f]);
@@ -1635,7 +1723,7 @@ static bool run_seed(uint64_t seed)
         REQUIRE(waitpid(child, &status, 0) == child);
         bool killed = WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL;
         if (!killed && !(WIFEXITED(status) && !WEXITSTATUS(status))) {
-            (void)fprintf(stderr, "seed %llu, session %d: %s %d\n", (unsigned long long)seed, s,
+            (void)fprintf(stderr, "seed %llu%s, session %d: %s %d\n", (unsigned long long)seed, moves ? " with moves" : "", s,
                           WIFSIGNALED(status) ? "signal" : "exit", WIFSIGNALED(status) ? WTERMSIG(status) : WEXITSTATUS(status));
             return false;
         }
@@ -1667,8 +1755,13 @@ int main(int argc, char **argv)
     for (int f = 0; f < FILES; f++) REQUIRE(snprintf(user_path[f], sizeof user_path[f], "%s/file%d", dir, f) < (int)sizeof user_path[f]);
     W = mmap(NULL, sizeof *W, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
     REQUIRE(W != MAP_FAILED);
+    struct stat st;
+    REQUIRE(stat(dir, &st) == 0);
+    home = st.st_dev;
     unsigned failed = 0;
-    for (uint64_t s = first; s < first + count; s++) failed += !run_seed(s);
+    const char *only = getenv("STORM_MOVES");
+    for (int moves = 0; moves < 2; moves++)
+        for (uint64_t s = first; s < first + count && (!only || atoi(only) == moves); s++) failed += !run_seed(s, moves);
     (void)printf("storm: %" PRIu64 " seeds, %u failed;", count, failed);
     for (int i = 0; i < SEEN_N; i++) (void)printf(" %s %" PRIu64, seen_names[i], W->seen[i]);
     (void)printf(" MiB %" PRIu64 "\n", W->total >> 20);

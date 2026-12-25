@@ -2136,9 +2136,17 @@ journal_recovery *journal_request_recovery(const journal_request *q) { return q-
 journal_err journal_close(journal *j)
 {
     ASSERT(j != NULL);
+    /* The next call of a move or a repair would report that it failed and go on
+     * from there. Who quits calls none, so the journal goes on by itself. */
+    if (j->switching == SWITCH_FAILED && j->candidate->kind == CANDIDATE_COPY) {
+        candidate_drop(j);
+        j->switching = j->fallback;
+    }
     /* A rotation that waits for the name or the directory may wait for ever, and
-     * every barrier with it. Whichever image the name shows holds every record. */
-    bool stuck = j->switching == SWITCH_NAME_UNKNOWN || j->switching == SWITCH_PARENT_FAILED;
+     * every barrier with it. Whichever image the name shows holds every record.
+     * After a lost writeback no barrier is answered before a repair. */
+    bool stuck = j->switching == SWITCH_NAME_UNKNOWN || j->switching == SWITCH_PARENT_FAILED ||
+                 j->writeback == WRITEBACK_LOST;
     uint32_t ours = 0; /* requests that nobody else holds */
     if (stuck && j->rotation) ours += j->rotation->refs == 1;
     if (stuck) for (const journal_request *q = j->syncs; q; q = q->next) ours += q->refs == 1;

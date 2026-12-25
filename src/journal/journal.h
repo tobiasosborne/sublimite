@@ -1113,7 +1113,10 @@ bool journal_recovery_next(journal_request *recovery, journal_recovery_item *out
 /* Close returns WAIT and preserves the writer while any request lives,
  * including a completed request held by its caller or an internally
  * retained request awaiting physical retirement. It also waits for
- * commands and cutoffs. Success consumes the writer. */
+ * commands and cutoffs. Success consumes the writer. A caller that has let
+ * everything go and only turns and closes gets there, whatever a switch of
+ * images met, but not past a gap: its record is the caller's to repair or move.
+ * An image in memory ends with the writer. */
 journal_err journal_close(journal *j);
 
 /* A record argument supplies the known type, owner and encoded payload.
