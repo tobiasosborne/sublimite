@@ -28,6 +28,32 @@ os_err __wrap_os_file_pwrite_once(os_file *f, const void *buf, size_t n, uint64_
     return __real_os_file_pwrite_once(f, buf, n, offset, done);
 }
 
+os_err __real_os_file_sync(os_file *f);
+os_err __wrap_os_file_sync(os_file *f);
+os_err __wrap_os_file_sync(os_file *f)
+{
+    app_script_hold(&app_script_shared->hold_temp, &app_script_shared->temp_waiting);
+    return __real_os_file_sync(f);
+}
+
+os_err __real_os_dir_sync(os_dir *d);
+os_err __wrap_os_dir_sync(os_dir *d);
+os_err __wrap_os_dir_sync(os_dir *d)
+{
+    return app_script_once(&app_script_shared->fail_dir_sync) ? OS_E_IO : __real_os_dir_sync(d);
+}
+
+os_err __real_os_rename_at(const os_dir *from_dir, const char *from, const os_dir *to_dir, const char *to,
+                           os_rename_mode mode);
+os_err __wrap_os_rename_at(const os_dir *from_dir, const char *from, const os_dir *to_dir, const char *to,
+                           os_rename_mode mode);
+os_err __wrap_os_rename_at(const os_dir *from_dir, const char *from, const os_dir *to_dir, const char *to,
+                           os_rename_mode mode)
+{
+    app_script_hold(&app_script_shared->hold_rename, &app_script_shared->rename_waiting);
+    return __real_os_rename_at(from_dir, from, to_dir, to, mode);
+}
+
 os_err __real_os_path_canonical(const char *path, char *out, size_t cap);
 os_err __wrap_os_path_canonical(const char *path, char *out, size_t cap);
 os_err __wrap_os_path_canonical(const char *path, char *out, size_t cap)

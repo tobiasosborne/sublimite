@@ -12,6 +12,7 @@
 #include "edit/edit.h"
 #include "file/file.h"
 #include "journal/journal.h"
+#include "savectl/savectl.h"
 #include "work/work.h"
 
 /* One record or barrier this app waits for. NULL is none. */
@@ -57,6 +58,20 @@ typedef struct app_count {
     uint32_t generation;
 } app_count;
 
+/* STAND-IN until v2-0fv.30 puts the derived constant of this name into
+ * journal.h (delete this line then). (G) 64 KiB: without rotation each save
+ * may be followed by one more copy of the text in the image, so this bounds
+ * the image's growth; a longer draft leans on its file until it is saved. */
+#define JOURNAL_SELF_CONTAINED_LIMIT (UINT64_C(1) << 16)
+
+/* One by-value checkpoint that makes unsaved text independent of its file
+ * (wave1-app-spec.md, erratum 9). */
+typedef enum cover_step {
+    COVER_NONE,
+    COVER_DUE,           /* at the next idle moment of text, save and journal */
+    COVER_RUNNING
+} cover_step;
+
 struct app_buffer {
     app *a;
     app_buffer *prev, *next;    /* session order */
@@ -69,12 +84,26 @@ struct app_buffer {
     journal_request *effect;    /* the open's or close's record or barrier */
     file *acquiring;
     char open_path[OS_PATH_MAX];
-    file_target binding;        /* path "" for untitled */
+    file_target binding;        /* path "" for untitled; the version of the file
+                                 * that the user knows */
     piece_tree *tree;           /* owned until edit exists, then borrowed */
     file_source *source;
     uint64_t origin;            /* its bytes' generation, 0 for none */
     edit_buffer *edit;
     uint64_t saved_id;          /* content of the file as last read or saved */
+
+    savectl *ctl;               /* NULL before the edit, and after a refused claim */
+    uint64_t ctl_saved;         /* its saved ID as last seen */
+    uint64_t key;               /* the declared generation at the binding's name */
+    bool marked;                /* edit holds the cutoff of ctl's save */
+    bool settled;               /* ctl's save has ended; edit has not heard */
+    unsigned resolves;          /* taken by the transaction being ended */
+    bool apart;                 /* saved without ctl, which knows an older file */
+    bool emptied;               /* the text was given up and is gone */
+    bool leans;                 /* recovery of the text needs its file as it was */
+    cover_step cover;
+    journal_request *cover_request;
+
     app_save_state save;        /* the last request's */
     uint64_t saves_ended;       /* two in a row can end alike */
     app_diagnosis save_why;     /* of any end but APP_SAVE_SAVED */
@@ -109,18 +138,32 @@ typedef enum drain_step {
     DRAIN_WINDOW, DRAIN_SETTLE, DRAIN_RECORD, DRAIN_SYNC, DRAIN_RETIRE, DRAIN_CLOSE
 } drain_step;
 
-/* One save at a time, on a worker, from the published snapshot. The job
- * owns every field but handle until it is physically finished. */
+/* What a save waits for, in order. */
+typedef enum save_step {
+    SAVE_SETTLE,         /* the controller's last transaction, which a failure left */
+    SAVE_LOOK,           /* a worker's look at the file */
+    SAVE_COVER,          /* the text in the journal, before its file is given up */
+    SAVE_ADMIT,          /* a moment at which the controller admits it */
+    SAVE_REPLACE,        /* a controller for the version agreed to */
+    SAVE_RUN,            /* the controller's transaction */
+    SAVE_DIRECT          /* a worker's write, without the journal */
+} save_step;
+
+/* One save at a time. While handle names a job it owns text, accept, found,
+ * err, native and out. */
 typedef struct app_save_job {
-    work_handle handle;         /* epoch 0: idle */
-    app_buffer *b;
-    piece_snapshot *text;
-    uint64_t content_id;
-    file_expectation expect, found;
+    app_buffer *b;              /* NULL: idle */
+    save_step step;
+    work_handle handle;         /* epoch 0: no job is out */
     unsigned consent, needs;    /* app_consent */
-    bool held;                  /* needs is why; err is then unused */
-    bool bookmarked;            /* edit holds the cutoff */
+    file_expectation found;     /* by the look */
+    file_expectation accept;    /* the version to replace */
+    uint64_t token;             /* of the admitted transaction, else 0 */
+    piece_snapshot *text;       /* SAVE_DIRECT */
+    uint64_t content_id;
+    bool bookmarked;            /* edit holds the cutoff of a direct write */
     int err;                    /* file_err */
+    os_err native;
     file_save_outcome out;
 } app_save_job;
 
@@ -154,6 +197,7 @@ struct app {
     app_session_state session;
     drain_step drain;
     journal *log;
+    bool repair_failed;         /* a torn record could not be completed */
     os_dir journal_dir;         /* and its leaf: this run's image, removed at a clean end */
     char journal_name[OS_NAME_MAX];
     app_call quit;
@@ -235,8 +279,22 @@ void app_view_record(app_buffer *b);
 /* Text changed: a barrier becomes due. */
 void app_session_text(app *a);
 
+/* The record of a torn write cannot be completed, or the disk lost some. */
+bool app_journal_down(const app *a);
+/* b's text by value, with target and the ID of target's content. OK, WAIT,
+ * or REFUSED. */
+app_result app_checkpoint(app_buffer *b, const journal_target *target, uint64_t saved_id,
+                          journal_request **out);
+/* Asks for b's text to be made independent of its file. */
+void app_cover_due(app_buffer *b);
+
 /* ---- app_save ---- */
 void app_save_service(app *a);
+/* The controller of b's binding, with b's saved ID. */
+app_diagnosis app_save_attach(app_buffer *b);
+/* Ends the controller: OK once it has gone, WAIT while an effect is out,
+ * REFUSED when only the user's word could end it. discard is that word. */
+app_result app_save_close(app_buffer *b, bool discard);
 
 /* ---- app_window ---- */
 /* The input and paint share of a turn. */
@@ -251,6 +309,8 @@ uint64_t app_window_deadline_ns(const app_window *w);
 
 /* ---- app_buffers ---- */
 void app_identity_of(const os_stat *st, journal_wire_identity *out);
+/* An empty text in place of b's, whose controller cannot let it go. */
+app_diagnosis app_buffer_empty(app_buffer *b);
 app_buffer *app_buffer_find(app *a, uint64_t owner);
 /* An edit is admitted and unfinished. */
 bool app_buffer_editing(const app_buffer *b);

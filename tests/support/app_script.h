@@ -15,10 +15,13 @@ typedef struct app_script {
     _Atomic int fail_sync;      /* once */
     _Atomic int torn_appends;   /* that many appends write short */
     _Atomic int hold_canonical; /* file acquisition waits while set */
+    _Atomic int hold_rename;    /* a save waits before its rename while set */
+    _Atomic int hold_temp;      /* a save's written text waits before its sync */
+    _Atomic int fail_dir_sync;  /* that many */
     _Atomic uint64_t map_from;  /* smallest mapped original, 0 for the policy's */
     /* observations */
     _Atomic uint64_t turns, appends, syncs, sync_waiting;
-    _Atomic uint64_t acquire_waiting;
+    _Atomic uint64_t acquire_waiting, rename_waiting, temp_waiting;
 } app_script;
 
 extern app_script *app_script_shared;

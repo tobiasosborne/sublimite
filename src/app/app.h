@@ -20,7 +20,8 @@ typedef enum app_origin {
     APP_ORIGIN_FILE,       /* file_err */
     APP_ORIGIN_EDIT,       /* edit_err */
     APP_ORIGIN_JOURNAL,    /* journal_err */
-    APP_ORIGIN_PLAT        /* plat_code */
+    APP_ORIGIN_PLAT,       /* plat_code */
+    APP_ORIGIN_SAVECTL     /* savectl_err */
 } app_origin;
 
 typedef enum app_err {
@@ -43,6 +44,7 @@ typedef enum app_err {
     APP_ERR_UNRESOLVED,       /* recovered bytes await their verified source */
     APP_ERR_NOT_BOUND,        /* SAVE on a buffer without a file */
     APP_ERR_UNSUPPORTED,      /* its bead has not landed */
+    APP_ERR_LOCKED,           /* another editor holds the session */
     APP_ERR_COUNT
 } app_err;
 

@@ -40,6 +40,7 @@ fuzz/xcursor_fuzz.c := fuzz
 tests/app_caret_test.c := san
 tests/app_conn_test.c := san
 tests/app_paint_test.c := san tsan
+tests/app_save_test.c := san
 tests/app_stream_test.c := san
 tests/app_test.c := san tsan
 tests/base_test.c := san tsan

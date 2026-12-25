@@ -453,8 +453,10 @@ static void interest(app *a)
  * a disk that keeps refusing costs one attempt per event, not a loop. */
 static void repair(app *a)
 {
-    if (a->log && journal_state(a->log) == JOURNAL_GAP && journal_reconcile(a->log) != JOURNAL_WAIT)
-        a->moved = true;
+    if (!a->log || journal_state(a->log) != JOURNAL_GAP) return;
+    journal_err e = journal_reconcile(a->log);
+    if (a->repair_failed != (e == JOURNAL_WAIT) || e != JOURNAL_WAIT) a->moved = true;
+    a->repair_failed = e == JOURNAL_WAIT;
 }
 
 /* A broken stream ends with its diagnosis on ID 0, after every command that

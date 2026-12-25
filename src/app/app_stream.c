@@ -8,6 +8,7 @@
 #include "journal/journal.h"
 #include "os/os.h"
 #include "plat/plat.h"
+#include "savectl/savectl.h"
 
 typedef enum tail_kind { TAIL_NONE, TAIL_TEXT, TAIL_PATH } tail_kind;
 
@@ -236,6 +237,7 @@ const char *app_origin_name(app_origin origin)
     case APP_ORIGIN_EDIT: return "EDIT";
     case APP_ORIGIN_JOURNAL: return "JOURNAL";
     case APP_ORIGIN_PLAT: return "PLAT";
+    case APP_ORIGIN_SAVECTL: return "SAVECTL";
     }
     return "";
 }
@@ -252,7 +254,7 @@ static const char *app_name(app_err e)
     NAME(APP_ERR_, OPEN_FAILED); NAME(APP_ERR_, CLOSING); NAME(APP_ERR_, BUSY);
     NAME(APP_ERR_, OTHER_DEPENDENT); NAME(APP_ERR_, UNCLASSIFIED);
     NAME(APP_ERR_, UNRESOLVED); NAME(APP_ERR_, NOT_BOUND);
-    NAME(APP_ERR_, UNSUPPORTED);
+    NAME(APP_ERR_, UNSUPPORTED); NAME(APP_ERR_, LOCKED);
     case APP_ERR_COUNT: break;
     }
     return "";
@@ -313,6 +315,16 @@ static const char *plat_name(plat_code c)
     return "";
 }
 
+static const char *savectl_name(savectl_err e)
+{
+    switch (e) {
+    NAME(SAVECTL_, OK); NAME(SAVECTL_, BUSY); NAME(SAVECTL_, CLOSED); NAME(SAVECTL_, CHANGED);
+    NAME(SAVECTL_, SOURCE); NAME(SAVECTL_, NOMEM); NAME(SAVECTL_, LIMIT);
+    NAME(SAVECTL_, UNSUPPORTED); NAME(SAVECTL_, FILE_IO); NAME(SAVECTL_, JOURNAL_IO);
+    }
+    return "";
+}
+
 const char *app_code_name(app_origin origin, int code)
 {
     switch (origin) {
@@ -323,6 +335,7 @@ const char *app_code_name(app_origin origin, int code)
     case APP_ORIGIN_EDIT: return edit_name((edit_result)code);
     case APP_ORIGIN_JOURNAL: return journal_name((journal_err)code);
     case APP_ORIGIN_PLAT: return plat_name((plat_code)code);
+    case APP_ORIGIN_SAVECTL: return savectl_name((savectl_err)code);
     }
     return "";
 }

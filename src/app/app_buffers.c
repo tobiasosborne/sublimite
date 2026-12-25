@@ -230,6 +230,7 @@ static void publish(app_buffer *b)
     s.active.anchor = app_caret_snap(v, s.active.anchor);
     edit_result r = edit_select(b->edit, s);
     ASSERT(r == EDIT_OK);
+    if (b->ctl) savectl_content_identity(b->ctl, at.content_id);
     b->maintain_due = true;
     b->a->moved = true;
     app_session_text(b->a);
@@ -244,6 +245,9 @@ static app_result edited(app_buffer *b, edit_result r)
     case EDIT_WAIT: return app_wait();
     case EDIT_SUSPENDED: {
         if (app_buffer_editing(b)) return app_ok();
+        /* Not begun, because a record is torn: the next turn completes it, or
+         * the text is refused and stays as it is. */
+        if (journal_state(b->a->log) == JOURNAL_GAP && !app_journal_down(b->a)) return app_wait();
         app_diagnosis why = app_journal_why(b->a);
         return (app_result){ APP_REFUSED, why };
     }
@@ -519,6 +523,38 @@ static app_diagnosis construct(app_buffer *b)
     b->rank_serial = 1;
     b->maintain_due = true;
     b->counting = mapped ? COUNT_DUE : COUNT_NONE;
+    b->key = b->origin;
+    b->leans = b->origin != 0;
+    (void)app_save_attach(b);   /* a refusal is told by the save, which asks again */
+    return app_why(APP_ORIGIN_NONE, 0);
+}
+
+/* The new edit comes first, so that a refusal leaves everything as it was.
+ * Its ID is above every one that a save can still name. */
+app_diagnosis app_buffer_empty(app_buffer *b)
+{
+    app *a = b->a;
+    edit_boundary at;
+    piece_tree *tree = NULL;
+    edit_buffer *edit = NULL;
+    edit_read(b->edit, &at);
+    uint64_t id = at.content_id > b->saved_id ? at.content_id : b->saved_id;
+    if (piece_open_copy(a->reserve, NULL, 0, &tree) != PIECE_OK) return app_why(APP_ORIGIN_EDIT, EDIT_NOMEM);
+    edit_options eo = { .tree = tree, .journal = a->log, .buffer_id = b->owner,
+                        .history_cap_bytes = undo_default_cap_bytes(),
+                        .validate = file_backing_validate, .current_id = id + 1u };
+    edit_result r = edit_create(&edit, &eo);
+    if (r != EDIT_OK) {
+        piece_close(tree);
+        return app_why(APP_ORIGIN_EDIT, (int)r);
+    }
+    if (b->marked) edit_save_boundary(b->edit, EDIT_SAVE_RELEASED);
+    b->marked = false;
+    count_retire(b, COUNT_NONE);
+    edit_destroy(b->edit);
+    b->edit = edit;
+    b->tree = tree;
+    savectl_content_identity(b->ctl, id + 1u);
     return app_why(APP_ORIGIN_NONE, 0);
 }
 
@@ -629,11 +665,12 @@ bool app_buffer_retire(app_buffer *b)
 {
     app *a = b->a;
     if (a->active == b) activate(a, NULL);
-    if (!file_retire(b)) return false;
+    if (!file_retire(b) || app_save_close(b, true).status != APP_OK) return false;
     /* A request let go of pins nothing; its frame stays with the journal. */
     if (b->effect) journal_request_release(b->effect);
     if (b->view_request) journal_request_release(b->view_request);
-    b->effect = b->view_request = NULL;
+    if (b->cover_request) journal_request_release(b->cover_request);
+    b->effect = b->view_request = b->cover_request = NULL;
     count_retire(b, COUNT_NONE);
     if (b->edit) edit_destroy(b->edit);
     else if (b->tree) piece_close(b->tree);
@@ -652,6 +689,9 @@ static void close_service(app_buffer *b)
     switch (b->close) {
     case CLOSE_SETTLE:
         if (app_buffer_editing(b) || a->saving.b == b) return;
+        r = app_save_close(b, true);
+        if (r.status == APP_REFUSED) app_send_refused(a, &b->call, r.why);
+        if (r.status != APP_OK) return;
         b->close = CLOSE_OMIT;
         b->listed = app_tabs_change(a);
         return;

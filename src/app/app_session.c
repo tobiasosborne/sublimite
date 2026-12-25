@@ -190,6 +190,103 @@ void app_view_record(app_buffer *b)
         (void)view_append(b, &b->view_request);
 }
 
+/* ---- text without its file ------------------------------------------------ */
+
+bool app_journal_down(const app *a)
+{
+    switch (journal_state(a->log)) {
+    case JOURNAL_GAP: return a->repair_failed;
+    case JOURNAL_WRITEBACK_LOST:
+    case JOURNAL_NAME_UNCERTAIN: return true;
+    case JOURNAL_RECOVERING:
+    case JOURNAL_PARENT_PENDING:
+    case JOURNAL_HEALTHY: break;
+    }
+    return false;
+}
+
+app_result app_checkpoint(app_buffer *b, const journal_target *target, uint64_t saved_id,
+                          journal_request **out)
+{
+    edit_boundary at;
+    /* A final on its way: the journal may be ahead of the text. */
+    if (edit_read(b->edit, &at) == EDIT_FINAL_PENDING) return app_wait();
+    bool mapped = piece_view_backing(piece_snapshot_view(at.snapshot)) != NULL;
+    journal_checkpoint_goal goal = { .current_id = at.content_id, .saved_id = saved_id };
+    journal_err e = journal_checkpoint_request(b->a->log, b->owner, at.snapshot, goal, target,
+                                               mapped ? file_backing_validate : NULL, NULL, out);
+    if (e == JOURNAL_WAIT) return app_wait();
+    if (e != JOURNAL_OK) return app_refuse(APP_ORIGIN_JOURNAL, (int)e);
+    b->a->moved = true;
+    return app_ok();
+}
+
+void app_cover_due(app_buffer *b)
+{
+    if (b->leans && b->cover == COVER_NONE) b->cover = COVER_DUE;
+}
+
+/* The first unsaved text that a small file has to bring back. */
+static bool uncovered(const app_buffer *b)
+{
+    edit_boundary at;
+    if (!b->leans || edit_read(b->edit, &at) != EDIT_IDLE || at.content_id == b->saved_id) return false;
+    const piece_view *v = piece_snapshot_view(at.snapshot);
+    return !piece_view_backing(v) && piece_length(v) <= JOURNAL_SELF_CONTAINED_LIMIT;
+}
+
+/* The binding of a text whose save is under way is that save's. */
+static bool cover_may_start(const app_buffer *b)
+{
+    const app *a = b->a;
+    if (journal_state(a->log) != JOURNAL_HEALTHY || app_buffer_editing(b)) return false;
+    if (a->saving.b == b && a->saving.step != SAVE_COVER) return false;
+    if (b->apart || !b->ctl) return true;
+    savectl_phase p = savectl_get_model(b->ctl).phase;
+    return p == SAVECTL_IDLE_CLEAN || p == SAVECTL_IDLE_CHANGED;
+}
+
+static void cover_end(app_buffer *b)
+{
+    b->cover = COVER_NONE;
+    b->leans = false;           /* or nothing can be done, until the next save */
+    b->a->moved = true;
+}
+
+static void cover_service(app_buffer *b)
+{
+    journal_result got;
+    journal_target t;
+    app_result r;
+    switch (b->cover) {
+    case COVER_NONE:
+        if (b->state != BUF_LIVE || !uncovered(b)) return;
+        b->cover = COVER_DUE;
+        /* fallthrough */
+    case COVER_DUE:
+        if (!cover_may_start(b)) return;
+        app_target_of(&b->binding, &t);
+        r = app_checkpoint(b, &t, b->saved_id, &b->cover_request);
+        if (r.status == APP_OK) b->cover = COVER_RUNNING;
+        if (r.status == APP_REFUSED) cover_end(b);
+        return;
+    case COVER_RUNNING:
+        switch (app_effect_poll(b->a, &b->cover_request, &got)) {
+        case EFFECT_PENDING: return;
+        case EFFECT_FAILED:
+            if (got.status == JOURNAL_SOURCE) cover_end(b);
+            else b->cover = COVER_DUE;
+            return;
+        case EFFECT_NONE:
+        case EFFECT_DONE:
+            cover_end(b);
+            app_session_text(b->a);     /* durable with the text around it */
+            return;
+        }
+        return;
+    }
+}
+
 /* ---- the idle barrier -----------------------------------------------------
  * Text reaches the page cache with its keystroke and the disk with a barrier
  * a while after the first text since the last one: one flush a second at
@@ -296,7 +393,7 @@ static bool settled(app *a)
     for (const app_buffer *b = a->first; b; b = b->next) {
         if (b->state != BUF_LIVE || app_buffer_editing(b)) return false;
     }
-    return !a->saving.b;
+    return true;
 }
 
 /* Everybody the parent could still ask is gone: a drain that only an
@@ -324,6 +421,7 @@ static void draining(app *a)
         a->drain = DRAIN_SETTLE;
         a->moved = true;
     }
+    if (a->saving.b) return;    /* it ends, also without the journal */
     if (journal_state(a->log) != JOURNAL_HEALTHY) {
         drain_stuck(a, app_journal_why(a));
         return;
@@ -336,6 +434,12 @@ static void draining(app *a)
     case DRAIN_WINDOW: return;
     case DRAIN_SETTLE:
         if (!settled(a) || a->barrier_request) return;
+        for (app_buffer *b = a->first; b; b = b->next) {
+            r = app_save_close(b, true);
+            if (r.status == APP_REFUSED) drain_stuck(a, r.why);
+            left |= r.status != APP_OK;
+        }
+        if (left) return;
         for (app_buffer *b = a->first; b; b = b->next) app_view_record(b);
         a->drain_version = app_tabs_change(a);
         a->drain = DRAIN_RECORD;
@@ -399,6 +503,8 @@ void app_session_service(app *a)
         draining(a);
         break;
     }
+    for (app_buffer *b = a->first; b; b = b->next)
+        if (b->edit) cover_service(b);
     if (a->session == SESSION_SERVING || a->barrier_request) barrier_service(a);
     tabs_service(a);
 }

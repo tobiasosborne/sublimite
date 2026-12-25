@@ -1,7 +1,9 @@
-/* Saving the active file: one worker job at a time over the published
- * snapshot, and its outcome on the UI thread. The crash-safe transaction
- * (savectl, v2-0fv.31) replaces the job; until then the journal is not told
- * about a save. */
+/* Saving a text through its save controller (savectl), one save at a time,
+ * and what the controller asks of its host: checkpoints, the fence and the
+ * settlement. A save looks at the file first, on a worker; what stands in its
+ * way is told in the buffer's needs and agreed to by the next request. When
+ * the journal takes no records, the text goes to the disk without it.
+ * UI thread only. */
 #ifndef APP_APP_SAVE_H
 #define APP_APP_SAVE_H
 
@@ -23,10 +25,11 @@ typedef enum app_consent {
     APP_CONSENT_PROTECTED = 2   /* a file without write permission; it keeps its mode */
 } app_consent;
 
-/* OK started the job. REFUSED: no file name, or a save is running. consent
- * is a set of app_consent; REPLACE counts only after a save that ended HELD.
- * One look at the file gives every fact, so a request that agrees to all of
- * needs is held again only by a file that has changed since. */
+/* OK began the save, of the text as it is when the look has ended. REFUSED:
+ * no file name, or a save is running. consent is a set of app_consent;
+ * REPLACE counts only after a save that ended HELD. One look at the file
+ * gives every fact, so a request that agrees to all of needs is held again
+ * only by a file that has changed since. */
 app_result app_save_request(app_buffer *b, unsigned consent);
 
 #endif
