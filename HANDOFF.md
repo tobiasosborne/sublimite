@@ -31,7 +31,6 @@ See the last section of today's worklog entry. Wip branches that matter:
 
 ## Open with the advisor
 
-- The source of the self-contained size (2b-3): see A33. The brief and L5 erratum 9 stand until the advisor rules.
 - The append figures of 2b-1 go to the advisor before its design is locked.
 
 ## Open for Tobias

@@ -291,7 +291,7 @@ T1–T4 hold (Astra). T5 (a foreign rename after our rename, then our death befo
 - Self-contained size: a buffer whose text is at or below a stated size is made self-contained in the journal
   (CHECKPOINT_BY_VALUE of its text) once it has an acknowledged edit, written off the typing path by the worker; from then
   on nothing it needs can be replaced by anyone. Only larger buffers stay BASE-relative and carry T5's exposure and the
-  ordinary external-replacement one. The size is derived (measured journal append rate and what a worker may write per
+  ordinary external-replacement one. (Derivation SUPERSEDED by L5 erratum 9, see A33.) The size is derived (measured journal append rate and what a worker may write per
   checkpoint without delaying other journal work; v1's whole-text versus delta split at the pin cited as evidence), in
   L2-2's brief. Until that checkpoint is durable the first edits are BASE-relative as designed; the typing path does not
   change.
@@ -422,7 +422,9 @@ W1 as first written (two open checkpoints of one buffer share an indistinguishab
    (ii) §5.4: exceptional recovery after writeback loss, or sequence/budget exhaustion, while a token or group is live.
        A fresh complete image with acknowledgments suspended is acceptable there, because typing has already stopped.
        It is specified in the runtime brief, with headroom checked before a capture or group start.
-   (iii) §4.7: the self-contained size is re-derived from fair append service, not from lease occupancy.
+   (iii) SUPERSEDED (advisor, 2026-12-25, A33): the size is L5 erratum 9's constant, v1's whole-text/delta split,
+   reduced only if one framed checkpoint plus margin exceeds the rotation budget. The old text was: ~~§4.7: the
+   self-contained size is re-derived from fair append service, not from lease occupancy.~~
 Remaining seams:
 - The three file handoffs (L2-1 brief).
 - The generation-membership fence (§1.7): a session-owner rule, which goes into the L5 app_buffers brief and savectl's
@@ -567,12 +569,22 @@ Tobias's decisions of 2026-12-25. They override older text in this repository.
   savectl drives the sequence through `journal_capture`, `journal_append` and `journal_sync`. L2-3 proves the order and
   the kill cuts at journal level.
 - **`journal_capture`** had no owner. 2b-1 owns it, with `journal_cutoff_release`.
-- **The self-contained size (2b-3): reported back, not changed.** The ruling of today was that A23 and A28 rule 8(iii)
-  win over the 2b-3 brief, so the size would be derived from measured append service. The full text shows a later signed
-  decision. L5 erratum 9, signed 2026-11-25 after A23 and A28 (both 2026-11-24), fixes the constant at v1's
-  whole-text/delta split, reduced only if one framed checkpoint plus a stated margin exceeds the rotation budget. The
-  brief quotes it. The later text also has the better reason: under A28 a checkpoint no longer delays typing, so the
-  append rate does not bound the size, and a constant taken from one machine's rate is not portable. The brief stands
-  until the advisor rules again. 2b-3 still measures and reports the time to durability.
+- **The self-contained size (2b-3).** L5 erratum 9 and the 2b-3 brief stand (advisor, 2026-12-25). They replace the
+  derivation from append service in A23 and A28 rule 8(iii), which are older (2026-11-24 against 2026-11-25). The
+  constant is v1's whole-text/delta split, reduced only if one framed checkpoint plus a stated margin exceeds the
+  rotation budget. Under A28 a checkpoint no longer delays typing, so the append rate does not bound the size, and a
+  constant from one machine's rate is not portable. 2b-3 still measures and reports the time to durability at the limit
+  under fair service, because files above the limit are the ones exposed to A23's accepted loss window.
 - **Viewport E10.** One sentence was false (forward segmentation from inside a cluster). It is corrected in
-  wave2-viewport-layout-spec.md with the counter-example. The code did not change.
+  wave2-viewport-layout-spec.md with the counter-example. The code did not change. The advisor accepted the correction and
+  keeps the walker (2026-12-25). The issuer's duty is A34.
+
+## A34. Every caret source snaps to a cluster edge (advisor, 2026-12-25)
+The viewport walker accepts a caret inside a cluster and does not correct it (E10), so correctness rests on the issuer.
+- L5 snaps every caret to a cluster edge before it stores it. The sources are: edits that join clusters, undo and redo,
+  reload, session restore, `file:line:col` jumps, mouse hits and find results.
+- ONE shared function does the snap. No caller has its own.
+- Minimal L5 (v2-0fv.34) owns the function and the sources it has. app_paint (mouse hits), cmd and keys, and find use the
+  same function for the sources that first enter there.
+- Acceptance includes five U+1F1E6 with the caret at byte 4, arriving once through an edit and once through session
+  restore.
