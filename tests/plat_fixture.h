@@ -30,7 +30,7 @@ os_err __wrap_os_waitset_modify(os_waitset *ws, int fd, unsigned mask, uint64_t 
  * carry an XGE variable-length payload. Root/client traffic still runs
  * through the private live server and the owner uses the shipped XI decoder. */
 static uint8_t f_xi_opcode, f_xtest_opcode;
-static xcb_atom_t f_xi_marker;
+static xcb_atom_t f_xi_marker, f_wm_protocols;
 static _Atomic unsigned f_cursor_requests;
 
 xcb_void_cookie_t __real_xcb_change_window_attributes(xcb_connection_t *, xcb_window_t, uint32_t, const void *);
@@ -210,14 +210,21 @@ int __wrap_xcb_poll_for_reply(xcb_connection_t *c, unsigned int request, void **
     return done;
 }
 
+/* The close requests the owner is done with: it asks for the next event. */
+static _Atomic unsigned f_closes_handled;
+
 xcb_generic_event_t *__real_xcb_poll_for_event(xcb_connection_t *c);
 xcb_generic_event_t *__wrap_xcb_poll_for_event(xcb_connection_t *c);
 xcb_generic_event_t *__wrap_xcb_poll_for_event(xcb_connection_t *c)
 {
+    static bool closing;                    /* the owner's thread alone */
+    if (c != f_x && closing) (void)atomic_fetch_add(&f_closes_handled, 1);
+    if (c != f_x) closing = false;
     xcb_generic_event_t *e = __real_xcb_poll_for_event(c);
     if (!e || c == f_x) return e;
     if ((e->response_type & 0x7fu) == XCB_CLIENT_MESSAGE) {
         const xcb_client_message_event_t *m = (const xcb_client_message_event_t *)e;
+        closing = m->type == f_wm_protocols;
         if (m->type == f_xi_marker) {
             uint32_t form = m->data.data32[0], total = m->data.data32[1];
             bool answered = m->data.data32[2] != 0;
@@ -271,6 +278,8 @@ static inline void f_init(void)
     f_xtest_opcode = f_extension("XTEST");
     atomic_store(&f_xi_known, false);
     f_xi_marker = f_atom("_SUBLIMITE_TEST_XGE");
+    f_wm_protocols = f_atom("WM_PROTOCOLS");
+    atomic_store(&f_closes_handled, 0);
     atomic_store(&f_cursor_requests, 0);
 }
 
@@ -458,6 +467,15 @@ static inline void f_owner_idle(unsigned entry)
     }
 }
 
+static inline void f_closes(unsigned count)
+{
+    uint64_t end = os_now_ns() + F_LIMIT;
+    while (atomic_load(&f_closes_handled) < count) {
+        REQUIRE(os_now_ns() < end);
+        os_sleep_ns(UINT64_C(1000000));
+    }
+}
+
 static inline void f_map_change(void)
 {
     xcb_keysym_t key[] = {'z', 'Z'};
@@ -482,7 +500,7 @@ static inline void f_resources(const char *value)
 static inline void f_close_message(void)
 {
     xcb_client_message_event_t m = {.response_type = XCB_CLIENT_MESSAGE, .format = 32,
-        .window = f_window, .type = f_atom("WM_PROTOCOLS"), .data.data32 = {f_atom("WM_DELETE_WINDOW")}};
+        .window = f_window, .type = f_wm_protocols, .data.data32 = {f_atom("WM_DELETE_WINDOW")}};
     f_send(&m, sizeof m);
 }
 

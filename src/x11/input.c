@@ -139,10 +139,13 @@ bool x11_input_key(x11_input *in, const xcb_key_press_event_t *ev, bool press, u
     uint8_t bit = (uint8_t)(1u << (k & 7));
     bool swallowed = (in->swallowed[(k >> 3) & 31] & bit) != 0;
     in->swallowed[(k >> 3) & 31] &= (uint8_t)~bit;
+    bool stale = press && (in->stale[(k >> 3) & 31] & bit) != 0;
+    if (!press) in->stale[(k >> 3) & 31] &= (uint8_t)~bit;
     bool was_down = is_down(in, k);
     set_down(in, k, press);
     translate(in, k, ev->state, out);
     out->u.key.action = press ? PLAT_PRESS : PLAT_RELEASE;
+    out->u.key.stale = stale;
     out->t0_ns = x11_clock_map(&in->clock, ev->time, now_ns);
     /* The core mask describes state before this transition. Apply the key to
      * xkb after translating it, then keep the post-event state for repeat. */
@@ -254,11 +257,19 @@ bool x11_focus_relevant(uint8_t mode, uint8_t detail) {
     return true;
 }
 
+void x11_input_arrived(x11_input *in) { memset(in->stale, 0xff, sizeof in->stale); }
+
+void x11_input_listed(x11_input *in, const uint8_t keys[31]) {
+    for (uint32_t i = 1; i < sizeof in->stale; i++) in->stale[i] &= keys[i - 1];
+}
+
+/* No release was told of these keys: what comes of them next may be a repeat. */
 static void release_all(x11_input *in) {
     for (uint32_t k = 0; k < 256; k++)
         if (is_down(in, k)) xkb_state_update_key(in->state, k, XKB_KEY_UP);
     sync_state(in, 0);
     in->rep_state = 0;
+    for (uint32_t i = 0; i < sizeof in->down; i++) in->stale[i] |= in->down[i];
     memset(in->down, 0, sizeof in->down);
     memset(in->swallowed, 0, sizeof in->swallowed);
     in->held_buttons = 0;

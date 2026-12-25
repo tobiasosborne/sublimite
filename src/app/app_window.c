@@ -69,12 +69,12 @@ typedef enum window_frame {
 
 /* A question the status row asks. Ctrl+Enter alone answers it, pressed after
  * the question was presented: the key that asks never answers, however often
- * it comes. It is withdrawn with its message. */
+ * it comes, and the key that answers never asks. It is withdrawn with its
+ * message. */
 typedef enum window_ask {
     ASK_NONE,
     ASK_DISCARD,        /* close over unsaved text */
-    ASK_REPLACE,        /* save over another program's change */
-    ASK_PROTECTED       /* save over a file without write permission */
+    ASK_REPLACE         /* save over the file, for all the buffer's needs */
 } window_ask;
 
 typedef enum window_title {
@@ -149,8 +149,7 @@ struct app_window {
     uint64_t asks;              /* counts the questions */
     uint64_t frame_asks, shown_asks, title_asks;    /* the one the begun frame, the accepted one, the title shows, or 0 */
     uint64_t asked_ns;          /* when it was known to be presented, or 0 */
-    bool enter_down;            /* no release of an Enter key was told since its press */
-    unsigned consent;           /* app_consent given since the last other command */
+    unsigned agreed;            /* app_consent of the running save that Ctrl+Enter began */
     bool save_due;              /* asked for while a save ran */
     const char *path;           /* as given; NULL once its open has failed */
     const char *note;           /* of the settings, until the size is known */
@@ -675,14 +674,13 @@ static void font_size(app_window *w, double points)
     font_request_now(w);
 }
 
-static void save(app_window *w, app_buffer *b)
+static void save(app_window *w, app_buffer *b, unsigned consent)
 {
-    if (w->a->saving.b) {
-        w->save_due = true;
+    app_result r = app_save_request(b, consent);
+    if (r.status == APP_OK) {
+        w->agreed = consent;
         return;
     }
-    app_result r = app_save_request(b, w->consent);
-    if (r.status == APP_OK) return;
     if (r.why.origin == APP_ORIGIN_APP && r.why.code == APP_ERR_NOT_BOUND)
         say(w, "This text has no file name, and Save As is not in the preview yet");
     else if (r.why.origin == APP_ORIGIN_APP && r.why.code == APP_ERR_BUSY)
@@ -719,7 +717,10 @@ static window_run run(app_window *w, app_buffer *b, const cmd *c, uint64_t t0)
     case CMD_DELETE: return edit_key(w, b, c, 0, t0);
     case CMD_UNDO: return edited(w, b, app_buffers_replay(b, UNDO_REPLAY_UNDO));
     case CMD_REDO: return edited(w, b, app_buffers_replay(b, UNDO_REPLAY_REDO));
-    case CMD_SAVE: save(w, b); return RUN_DONE;
+    case CMD_SAVE:
+        if (w->a->saving.b) w->save_due = true;
+        else save(w, b, APP_CONSENT_NONE);
+        return RUN_DONE;
     case CMD_FONT_LARGER: font_size(w, w->points + FONT_POINTS_STEP); return RUN_DONE;
     case CMD_FONT_SMALLER: font_size(w, w->points - FONT_POINTS_STEP); return RUN_DONE;
     case CMD_FONT_RESET: font_size(w, w->first_points); return RUN_DONE;
@@ -769,8 +770,7 @@ static bool enters(const plat_key *k) { return cmd_key(k->keysym, 0, NULL, 0).id
 static window_run agree(app_window *w, uint64_t received_ns)
 {
     if (w->ask == ASK_NONE || !w->asked_ns || received_ns < w->asked_ns) return RUN_DONE;
-    window_ask to = w->ask;
-    if (to == ASK_DISCARD) {
+    if (w->ask == ASK_DISCARD) {
         withdraw(w);
         quit(w, true);
         return RUN_DONE;
@@ -778,8 +778,7 @@ static window_run agree(app_window *w, uint64_t received_ns)
     app_buffer *b = ready(w);
     if (!b) return waits(w);
     withdraw(w);
-    w->consent |= to == ASK_REPLACE ? APP_CONSENT_REPLACE : APP_CONSENT_PROTECTED;
-    save(w, b);
+    save(w, b, b->needs);
     return RUN_DONE;
 }
 
@@ -787,12 +786,9 @@ static window_run key(app_window *w, const plat_event *e)
 {
     const plat_key *k = &e->u.key;
     if (enters(k)) {
-        /* A key held over a change of the focus comes as a new press. */
-        bool fresh = k->action == PLAT_PRESS && !w->enter_down;
+        /* A stale press may be of a key that went down in another window. */
         unsigned mods = k->mods & ~(unsigned)(PLAT_MOD_CAPS | PLAT_MOD_NUM);
-        window_run r = fresh && mods == PLAT_MOD_CTRL ? agree(w, e->t0_ns) : RUN_DONE;
-        if (r == RUN_AGAIN) return r;
-        w->enter_down = k->action != PLAT_RELEASE;
+        if (k->action == PLAT_PRESS && !k->stale && mods == PLAT_MOD_CTRL) return agree(w, e->t0_ns);
     }
     if (k->action == PLAT_RELEASE) return RUN_DONE;
     cmd c = cmd_key(k->keysym, k->mods, k->utf8, k->text == PLAT_TEXT_INLINE ? k->len : 0);
@@ -802,7 +798,6 @@ static window_run key(app_window *w, const plat_event *e)
     if (c.id == CMD_QUIT) return leave(w);
     app_buffer *b = ready(w);
     if (!b) return waits(w);
-    w->consent = APP_CONSENT_NONE;
     w->quit = QUIT_NONE;
     if (w->message) say(w, NULL);
     measure_key(w, e->t0_ns);
@@ -1189,6 +1184,24 @@ static void title(app_window *w, const app_buffer *b)
     else w->a->moved = true;    /* the window's thread is at the one before */
 }
 
+/* The question for everything a request has to agree to. */
+static const char *held_by(unsigned needs)
+{
+    if (!(needs & APP_CONSENT_PROTECTED)) return "Changed on disk. Ctrl+Enter replaces it";
+    if (!(needs & APP_CONSENT_REPLACE)) return "Write-protected. Ctrl+Enter replaces it";
+    return "Changed on disk and write-protected. Ctrl+Enter replaces it";
+}
+
+/* What an answered save found beyond the agreed facts. */
+static const char *news(const app_buffer *b, unsigned agreed)
+{
+    if (b->found.presence == FILE_ABSENT) return "Deleted on disk, nothing written. Ctrl+S asks again";
+    if (b->needs & ~agreed & APP_CONSENT_PROTECTED)
+        return "Now write-protected, nothing replaced. Ctrl+S asks again";
+    if (agreed & APP_CONSENT_REPLACE) return "Changed on disk again, nothing replaced. Ctrl+S asks again";
+    return "Changed on disk, nothing replaced. Ctrl+S asks again";
+}
+
 /* What changes the picture without a key: the end of a save or of the line
  * count, and the state of the journal. */
 static void outcomes(app_window *w, app_buffer *b)
@@ -1209,28 +1222,27 @@ static void outcomes(app_window *w, app_buffer *b)
     bool due = w->save_due;
     w->save_due = false;
     if (due && (b->save == APP_SAVE_FAILED || (b->save == APP_SAVE_SAVED && unsaved(b)))) {
-        app_result r = app_save_request(b, APP_CONSENT_NONE);
-        if (r.status == APP_OK) return;     /* a close that waits waits for this one */
-        say_why(w, "Not saved: ", r.why, "");
-        w->quit = QUIT_NONE;
+        save(w, b, APP_CONSENT_NONE);
+        if (!b->a->saving.b) w->quit = QUIT_NONE;   /* a close that waits waits for this one */
         return;
     }
     switch (b->save) {
     case APP_SAVE_NONE:
     case APP_SAVE_RUNNING: return;
     case APP_SAVE_SAVED: say(w, "Saved"); break;
-    case APP_SAVE_CHANGED:
-        w->consent = APP_CONSENT_NONE;  /* what was agreed to is gone */
-        ask(w, ASK_REPLACE, "Changed on disk. Ctrl+Enter replaces it");
-        break;
-    case APP_SAVE_PROTECTED:
-        ask(w, ASK_PROTECTED, "Write-protected. Ctrl+Enter replaces it");
+    case APP_SAVE_HELD:
+        /* Ctrl+S or a close since the answer asks; the answer itself never. */
+        if (w->agreed && !due && w->quit == QUIT_NONE) say(w, news(b, w->agreed));
+        else ask(w, ASK_REPLACE, held_by(b->needs));
         break;
     case APP_SAVE_FAILED:
-        if (b->save_why.native == OS_E_NOENT) say(w, "Not saved: its directory does not exist");
+        if (b->save_why.origin == APP_ORIGIN_FILE && b->save_why.code == FILE_ERR_NOTREG)
+            say(w, "No longer a regular file, nothing replaced");
+        else if (b->save_why.native == OS_E_NOENT) say(w, "Not saved: its directory does not exist");
         else say_why(w, "Not saved: ", b->save_why, "");
         break;
     }
+    w->agreed = APP_CONSENT_NONE;
     if (w->quit == QUIT_SAVING) {
         w->quit = QUIT_NONE;
         if (b->save == APP_SAVE_SAVED) quit(w, false);

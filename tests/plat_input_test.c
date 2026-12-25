@@ -72,6 +72,21 @@ int main(void)
     x11_input_ungrab(&in, held);
     ASSERT(key(&in, 50, false, XCB_MOD_MASK_SHIFT, &e));
 
+    /* A key that was down as the keyboard came gives a stale press, and new
+     * ones after its release. Without the server's list every key may be one. */
+    x11_input_focus_reset(&in);
+    x11_input_arrived(&in);
+    ASSERT(key(&in, 26, true, 0, &e) && e.u.key.stale && e.u.key.action == PLAT_PRESS);
+    ASSERT(key(&in, 26, false, 0, &e) && !e.u.key.stale);
+    ASSERT(key(&in, 26, true, 0, &e) && !e.u.key.stale && key(&in, 26, false, 0, &e));
+    x11_input_listed(&in, held); /* Shift */
+    ASSERT(key(&in, 24, true, XCB_MOD_MASK_SHIFT, &e) && !e.u.key.stale);
+    ASSERT(key(&in, 50, true, XCB_MOD_MASK_SHIFT, &e) && e.u.key.stale);
+    /* So does one that is still down as the layout changes. */
+    ASSERT(x11_input_set_keymap(&in, xkb_keymap_ref(map)) == 0);
+    ASSERT(key(&in, 24, true, 0, &e) && e.u.key.stale && key(&in, 24, false, 0, &e));
+    ASSERT(key(&in, 24, true, 0, &e) && !e.u.key.stale && key(&in, 24, false, 0, &e));
+
     /* 32-bit ms wrap: four elapsed ticks, with observation later still. */
     x11_clock clock = {0};
     ASSERT(x11_clock_map(&clock, UINT32_MAX - 1, 10000000) == 10000000);
@@ -81,5 +96,5 @@ int main(void)
     ASSERT(x11_dpi(0, true, 640, 480, 160, 120) == 96);
     x11_input_destroy(&in);
     xkb_context_unref(ctx);
-    puts("x11 input: dead keys, compose, cancellation, overlength, AltGr, grabs, time wrap and DPI fallback passed");
+    puts("x11 input: dead keys, compose, cancellation, overlength, AltGr, grabs, stale keys, time wrap and DPI fallback passed");
 }

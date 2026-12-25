@@ -30,6 +30,7 @@
 #define PATIENCE_MS 20000
 #define SCREEN_W 1920
 #define SCREEN_H 1200
+#define BUILT_IN_CELL_H 15     /* (P) src/font/atlas_ascii_15.h */
 
 static pid_t xvfb, editor;
 static char root[512], display[16];
@@ -170,7 +171,7 @@ static void press(uint8_t code, bool down)
 }
 
 enum { CTRL = 0xffe3, SHIFT = 0xffe1, ENTER = 0xff0d, BACK = 0xff08, HOME = 0xff50, END = 0xff57, LEFT = 0xff51,
-       RIGHT = 0xff53, ESC = 0xff1b, KP_ENTER = 0xff8d };    /* X11/keysymdef.h */
+       RIGHT = 0xff53, ESC = 0xff1b, KP_ENTER = 0xff8d, ALT = 0xffe9 };    /* X11/keysymdef.h */
 
 static void chord(uint32_t mod, uint32_t mod2, uint32_t sym)
 {
@@ -247,7 +248,11 @@ static bool caret_find(const picture *p, int *cx, int *cy)
     return false;
 }
 
-/* A saturated block between unsaturated text: blue far above red. */
+/* A saturated block between unsaturated text: blue far above red. The caret
+ * stands in the text's first row, below the tabs, and both rows are a cell
+ * high, so a block that is cut or drawn over is not on the grid it gives. Nor
+ * is the first frame's built-in font the one that stays (P: 11 pt at 120 dpi
+ * are 18 px). */
 static bool calibrate(const picture *p)
 {
     int x0 = p->w, y0 = p->h, x1 = -1, y1 = -1;
@@ -264,7 +269,7 @@ static bool calibrate(const picture *p)
         }
     if (x1 < 0) return false;
     cell.x = x0; cell.y = y0; cell.w = x1 - x0 + 1; cell.h = y1 - y0 + 1;
-    return cell.w >= 4 && cell.h >= 8 && cell.w < cell.h;
+    return cell.w >= 4 && cell.h > BUILT_IN_CELL_H && cell.w < cell.h && cell.y == cell.h && cell.x % cell.w == 0;
 }
 
 static bool caret_at(const picture *p, int row, int col)
@@ -295,14 +300,21 @@ static bool inked(const picture *p, int row, int col)
 
 /* The messages the cases look for. The window shows them in the file's rows
  * too, which spares the harness a font: file() puts them there. */
-static const char *const says_what[] = { "Saved", "Not saved: ", "Changed on disk. Ctrl+Enter replaces it",
-                                         "Unsaved changes. Ctrl+Enter discards them and closes, Ctrl+S saves",
-                                         "Write-protected. Ctrl+Enter replaces it",
+#define ASK_REPLACE "Changed on disk. Ctrl+Enter replaces it"
+#define ASK_PROTECTED "Write-protected. Ctrl+Enter replaces it"
+#define ASK_BOTH "Changed on disk and write-protected. Ctrl+Enter replaces it"
+#define ASK_DISCARD "Unsaved changes. Ctrl+Enter discards them and closes, Ctrl+S saves"
+#define NEWS_AGAIN "Changed on disk again, nothing replaced. Ctrl+S asks again"
+#define NEWS_CHANGED "Changed on disk, nothing replaced. Ctrl+S asks again"
+#define NEWS_PROTECTED "Now write-protected, nothing replaced. Ctrl+S asks again"
+#define NEWS_DELETED "Deleted on disk, nothing written. Ctrl+S asks again"
+#define NEWS_NO_FILE "No longer a regular file, nothing replaced"
+static const char *const says_what[] = { "Saved", "Not saved: ", ASK_REPLACE, ASK_DISCARD, ASK_PROTECTED, ASK_BOTH,
+                                         NEWS_AGAIN, NEWS_CHANGED, NEWS_PROTECTED, NEWS_DELETED, NEWS_NO_FILE,
                                          "Font size 12 pt", "Font size 11 pt", "font size 11 pt" };
 #define FIRST_SAID 1    /* the row of the first */
-static const char *const ask_replace = "Changed on disk. Ctrl+Enter replaces it",
-                  *const ask_protected = "Write-protected. Ctrl+Enter replaces it",
-                  *const ask_discard = "Unsaved changes. Ctrl+Enter discards them and closes, Ctrl+S saves";
+static const char *const ask_replace = ASK_REPLACE, *const ask_protected = ASK_PROTECTED,
+                  *const ask_both = ASK_BOTH, *const ask_discard = ASK_DISCARD;
 
 /* Which pixels of n cells are ink, whatever the two colours are. */
 static void mask(const picture *p, int px0, int py0, int n, uint8_t *out)
@@ -1031,8 +1043,11 @@ static void replace_asks(void)
     CHECK(holds_text(path, others) && says(ask_replace) && title_marked());
     put_text(path, theirs);
     answer(ENTER);
+    WAIT_FOR(says(NEWS_AGAIN));
+    CHECK(holds_text(path, theirs) && title_marked());
+    chord(CTRL, 0, 's');
+    WAIT_FOR(says(ask_replace));
     linger();
-    CHECK(holds_text(path, theirs) && says(ask_replace) && title_marked());
     answer(ENTER);
     WAIT_FOR(holds_text(path, file_of("abmine")));
     WAIT_FOR(says("Saved"));
@@ -1053,11 +1068,12 @@ static bool mode_is(const char *path, mode_t mode)
 }
 
 /* A file without write permission has a question of its own, by the rules of
- * the other two, and neither permission stands for the other. */
+ * the other two, and one that is changed as well a third that names both: its
+ * one answer covers both. */
 static void write_protected(void)
 {
     static const mode_t modes[] = { 0444, 0400 };
-    const char *ask = ask_protected, *other = ask_replace;
+    const char *ask = ask_protected;
     const char *path = in_root("locked.txt"), *const args[] = { path, NULL };
     int status;
     for (size_t i = 0; i < sizeof modes / sizeof *modes; i++) {
@@ -1090,26 +1106,15 @@ static void write_protected(void)
         WAIT_FOR(says("Saved"));
         CHECK(mode_is(path, modes[i]));
 
-        const char *theirs = file_of("THEIRS"), *others = file_of("OTHERS");
+        const char *theirs = file_of("THEIRS");
         key('c');
         WAIT_FOR(shows_caret(0, 3));
         locked(path, theirs, modes[i]);
         chord(CTRL, 0, 's');
-        WAIT_FOR(says(other));
+        WAIT_FOR(says(ask_both));
         linger();
+        CHECK(holds_text(path, theirs) && mode_is(path, modes[i]));
         answer(ENTER);
-        WAIT_FOR(says(ask));
-        linger();
-        CHECK(holds_text(path, theirs));
-        locked(path, others, modes[i]);
-        answer(ENTER);
-        WAIT_FOR(says(other));
-        linger();
-        answer(KP_ENTER);
-        WAIT_FOR(says(ask));
-        linger();
-        CHECK(holds_text(path, others));
-        answer(KP_ENTER);
         WAIT_FOR(holds_text(path, file_of("abcmine")));
         WAIT_FOR(says("Saved"));
         CHECK(mode_is(path, modes[i]));
@@ -1173,7 +1178,18 @@ static const unsigned pauses_ms[] = { 0, 2, 10, 20, 40, 100 };
 #define PAUSES (sizeof pauses_ms / sizeof *pauses_ms)
 
 /* Unsaved text "a" before the messages; what saving it then meets. */
-typedef enum hurdle { FREE, CHANGED, PROTECTED } hurdle;
+typedef enum hurdle { FREE, CHANGED, PROTECTED, BOTH } hurdle;
+static const char *first_line(hurdle h) { return h == CHANGED || h == BOTH ? "THEIRS" : "mine"; }
+static const char *question_of(hurdle h)
+{
+    return h == FREE ? ask_discard : h == CHANGED ? ask_replace : h == PROTECTED ? ask_protected : ask_both;
+}
+static void ask_for(hurdle h)
+{
+    chord(CTRL, 0, h == FREE ? 'q' : 's');
+    WAIT_FOR(says(question_of(h)));
+    linger();               /* its frame is presented */
+}
 
 static const char *unsaved_start(const char *name, hurdle meets)
 {
@@ -1183,6 +1199,7 @@ static const char *unsaved_start(const char *name, hurdle meets)
     key('a');
     WAIT_FOR(shows_caret(0, 1));
     if (meets == CHANGED) put_text(path, file_of("THEIRS"));
+    if (meets == BOTH) locked(path, file_of("THEIRS"), 0444);
     return path;
 }
 
@@ -1331,12 +1348,18 @@ static void questions(void)
             chord(CTRL, 0, asks);
             WAIT_FOR(says(all[q]));
             linger();
+            chord(CTRL, SHIFT, keypad ? KP_ENTER : ENTER);  /* no other chord answers */
+            chord(CTRL, ALT, keypad ? KP_ENTER : ENTER);
+            linger();
+            CHECK(alive(&status) && holds_text(path, file_of(first)) && says(all[q]));
             if (q == 1) {               /* another version since: the old answer is void */
                 put_text(path, file_of("OTHERS"));
                 answer(keypad ? KP_ENTER : ENTER);
                 linger();
                 CHECK(holds_text(path, file_of("OTHERS")));
-                WAIT_FOR(says(ask_replace));
+                WAIT_FOR(says(NEWS_AGAIN));
+                chord(CTRL, 0, asks);
+                WAIT_FOR(says(all[q]));
                 linger();
             }
             answer(keypad ? KP_ENTER : ENTER);
@@ -1418,6 +1441,16 @@ static void early_answer(void)
             free_loop();
             linger();
             CHECK(alive(&status) && says(question));
+            /* Nor does a question that follows inherit the word of the last. */
+            put(in_root("hold-present"), "", 0);
+            chord(CTRL, 0, 'q');
+            linger();
+            answer(ENTER);
+            linger();
+            CHECK(alive(&status));
+            CHECK(unlink(in_root("hold-present")) == 0);
+            linger();
+            CHECK(alive(&status) && says(question));
         }
         answer(ENTER);
         if (save) {
@@ -1427,6 +1460,227 @@ static void early_answer(void)
         } else {
             CHECK(ended() == 0 && journals() == 0 && holds_text(path, file_of("mine")));
         }
+    }
+}
+
+/* ---- a key that was down before the keyboard came ---- */
+
+static xcb_window_t other_window(void)
+{
+    xcb_window_t w = xcb_generate_id(x);
+    uint32_t events[2] = { 1, XCB_EVENT_MASK_KEY_PRESS };
+    (void)xcb_create_window(x, XCB_COPY_FROM_PARENT, w, top, SCREEN_W - 100, SCREEN_H - 100, 90, 90, 0,
+        XCB_WINDOW_CLASS_INPUT_OUTPUT, XCB_COPY_FROM_PARENT, XCB_CW_OVERRIDE_REDIRECT | XCB_CW_EVENT_MASK, events);
+    (void)xcb_map_window(x, w);
+    xcb_generic_error_t *e = xcb_request_check(x, xcb_set_input_focus_checked(x, XCB_INPUT_FOCUS_PARENT, w,
+                                                                             XCB_CURRENT_TIME));
+    CHECK(!e);
+    return w;
+}
+
+static void focus_editor(void)
+{
+    (void)xcb_set_input_focus(x, XCB_INPUT_FOCUS_PARENT, window, XCB_CURRENT_TIME);
+    (void)xcb_flush(x);
+}
+
+static void keyboard_grab(void)
+{
+    xcb_grab_keyboard_reply_t *r = xcb_grab_keyboard_reply(x,
+        xcb_grab_keyboard(x, 0, top, XCB_CURRENT_TIME, XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC), NULL);
+    CHECK(r && r->status == XCB_GRAB_STATUS_SUCCESS);
+    free(r);
+}
+
+/* Ctrl+Enter goes down for another program, whose window closes or whose
+ * grab ends, and is still down when the keyboard is the editor's. The server
+ * then repeats it (P: Xvfb first after 660 ms) as a press nobody made here. */
+static void held_elsewhere(bool grab)
+{
+    static const unsigned held_ms[] = { 100, 300, 700, 1200 };
+    int status;
+    for (hurdle h = FREE; h <= PROTECTED; h++) {
+        const char *path = unsaved_start(grab ? "grab.txt" : "elsewhere.txt", h);
+        ask_for(h);
+        for (size_t i = 0; i < sizeof held_ms / sizeof *held_ms; i++) {
+            xcb_window_t other = 0;
+            if (grab) keyboard_grab();
+            else other = other_window();
+            press(code_of(CTRL), true);
+            press(code_of(ENTER), true);
+            (void)xcb_flush(x);
+            (void)usleep(50000);
+            if (grab) {
+                (void)xcb_ungrab_keyboard(x, XCB_CURRENT_TIME);
+                (void)xcb_flush(x);
+            } else {
+                (void)xcb_destroy_window(x, other);
+                focus_editor();
+            }
+            (void)usleep(held_ms[i] * 1000u);
+            press(code_of(ENTER), false);
+            press(code_of(CTRL), false);
+            (void)xcb_flush(x);
+            linger();
+            CHECK(alive(&status) && holds_text(path, file_of(first_line(h))) && says(question_of(h)));
+        }
+        /* One fresh Enter answers, here with a Ctrl that was down before. */
+        xcb_window_t other = other_window();
+        press(code_of(CTRL), true);
+        (void)xcb_destroy_window(x, other);
+        focus_editor();
+        linger();
+        key(ENTER);
+        press(code_of(CTRL), false);
+        (void)xcb_flush(x);
+        if (h == FREE) {
+            CHECK(ended() == 0 && journals() == 0 && holds_text(path, file_of("mine")));
+        } else {
+            WAIT_FOR(holds_text(path, file_of("amine")));
+            WAIT_FOR(says("Saved"));
+            quit(0);
+        }
+        (void)unlink(path);
+    }
+}
+static void held_in_window(void) { held_elsewhere(false); }
+static void held_in_grab(void) { held_elsewhere(true); }
+
+/* A focus without the server's list of the keys that are down: Enter counts
+ * as held until its release. */
+static void no_key_list(void)
+{
+    int status;
+    const char *path = unsaved_start("no-list.txt", FREE);
+    ask_for(FREE);
+    xcb_focus_in_event_t e = { .response_type = XCB_FOCUS_IN, .event = window,
+                               .detail = XCB_NOTIFY_DETAIL_NONLINEAR, .mode = XCB_NOTIFY_MODE_NORMAL };
+    char wire[32] = { 0 };
+    memcpy(wire, &e, sizeof e);
+    (void)xcb_send_event(x, 0, window, 0, wire);
+    answer(ENTER);
+    linger();
+    CHECK(alive(&status) && says(ask_discard) && holds_text(path, file_of("mine")));
+    answer(ENTER);
+    CHECK(ended() == 0 && journals() == 0);
+}
+
+/* ---- an answer covers what its question named ---- */
+
+typedef enum event { WRITTEN, LOCKED, DELETED, DIRECTORY } event;
+
+/* What the answered save finds beyond that is news and no question: nothing
+ * is replaced, and Ctrl+Enter then does nothing. Ctrl+S asks for all of it,
+ * and that answer saves. */
+static void new_facts(void)
+{
+    static const struct { hurdle asked; event then; const char *news; hurdle next; } rows[] = {
+        { CHANGED, WRITTEN, NEWS_AGAIN, CHANGED },      { CHANGED, LOCKED, NEWS_PROTECTED, BOTH },
+        { CHANGED, DELETED, NEWS_DELETED, CHANGED },    { CHANGED, DIRECTORY, NEWS_NO_FILE, CHANGED },
+        { PROTECTED, WRITTEN, NEWS_CHANGED, BOTH },     { PROTECTED, DELETED, NEWS_DELETED, CHANGED },
+        { PROTECTED, DIRECTORY, NEWS_NO_FILE, CHANGED }, { BOTH, WRITTEN, NEWS_AGAIN, BOTH },
+        { BOTH, DELETED, NEWS_DELETED, CHANGED },
+    };
+    int status;
+    for (size_t i = 0; i < sizeof rows / sizeof *rows; i++) {
+        const char *path = unsaved_start("facts.txt", rows[i].asked), *now = file_of("OTHERS");
+        bool file = rows[i].then == WRITTEN || rows[i].then == LOCKED;
+        ask_for(rows[i].asked);
+        CHECK(unlink(path) == 0);
+        if (file) locked(path, now, rows[i].next == BOTH ? 0444 : 0644);
+        if (rows[i].then == DIRECTORY) CHECK(mkdir(path, 0755) == 0);
+        for (int twice = 0; twice < 2; twice++) {
+            answer(ENTER);
+            WAIT_FOR(says(rows[i].news));
+            linger();
+            struct stat st;
+            CHECK(alive(&status) && title_marked() && says(rows[i].news));
+            if (file) CHECK(holds_text(path, now));
+            else if (rows[i].then == DELETED) CHECK(stat(path, &st) != 0);
+            else CHECK(stat(path, &st) == 0 && S_ISDIR(st.st_mode));
+        }
+        if (rows[i].then == DIRECTORY) {
+            chord(CTRL, 0, 's');            /* no question: no answer could make it a file */
+            linger();
+            CHECK(says(rows[i].news) && rmdir(path) == 0);
+        }
+        ask_for(rows[i].next);
+        answer(ENTER);
+        WAIT_FOR(holds_text(path, file_of("amine")));
+        WAIT_FOR(says("Saved"));
+        CHECK(!file || mode_is(path, rows[i].next == BOTH ? 0444 : 0644));
+        quit(0);
+        CHECK(unlink(path) == 0);
+    }
+}
+
+/* The file changes again before the answer, which comes as a double press. */
+static void answered_twice(void)
+{
+    static const unsigned apart_ms[] = { 0, 40, 70, 200 };
+    const char *path = unsaved_start("twice.txt", CHANGED);
+    for (size_t i = 0; i < sizeof apart_ms / sizeof *apart_ms; i++) {
+        ask_for(CHANGED);
+        put_text(path, file_of("OTHERS"));
+        answer(ENTER);
+        (void)usleep(apart_ms[i] * 1000u);
+        answer(ENTER);
+        linger();
+        CHECK(holds_text(path, file_of("OTHERS")) && title_marked());
+        WAIT_FOR(says(NEWS_AGAIN));
+    }
+    /* A save asked for while the answered one runs may ask. */
+    ask_for(CHANGED);
+    put_text(path, file_of("THEIRS"));
+    hold_loop();
+    answer(ENTER);
+    chord(CTRL, 0, 's');
+    free_loop();
+    WAIT_FOR(says(ask_replace));
+    CHECK(holds_text(path, file_of("THEIRS")));
+    linger();
+    answer(ENTER);
+    WAIT_FOR(holds_text(path, file_of("amine")));
+    WAIT_FOR(says("Saved"));
+    quit(0);
+}
+
+/* A letter the journal held is published while the question stands: it was
+ * asked about another text. */
+static void text_moves_on(void)
+{
+    int status;
+    (void)unsaved_start("moves.txt", FREE);
+    put(in_root("full-disk"), "", 0);
+    key('b');
+    linger();
+    ask_for(FREE);
+    CHECK(shows_caret(0, 1) && unlink(in_root("full-disk")) == 0);
+    pointer(0, 5, 0, false);        /* any turn repairs the record */
+    WAIT_FOR(shows_caret(0, 2));
+    linger();
+    CHECK(!says(ask_discard));
+    answer(ENTER);
+    linger();
+    CHECK(alive(&status) && title_marked());
+    quit_discard();
+}
+
+/* Pictures the measure must not be taken from: a caret cut below or above
+ * (a frame is drawn in rows), and the built-in font of a first frame. */
+static void measure(void)
+{
+    enum { W = 200, H = 120 };
+    static const struct { int x, y, w, h; bool whole; } carets[] = {
+        { 70, 20, 10, 20, true }, { 70, 20, 10, 16, false }, { 70, 24, 10, 16, false }, { 56, 15, 8, 15, false } };
+    static uint32_t px[W * H];
+    for (size_t i = 0; i < sizeof carets / sizeof *carets; i++) {
+        picture p = { .px = px, .w = W, .h = H };
+        for (int k = 0; k < W * H; k++) {
+            int cx = k % W - carets[i].x, cy = k / W - carets[i].y;
+            px[k] = cx >= 0 && cx < carets[i].w && cy >= 0 && cy < carets[i].h ? 0x1f66c1u : 0xfbfbffu;
+        }
+        CHECK(calibrate(&p) == carets[i].whole);
     }
 }
 
@@ -1918,7 +2172,8 @@ int main(int argc, char **argv)
         CASE(early_resize), CASE(small_sizes), CASE(unseen), CASE(waiting), CASE(full_disk),
         CASE(replace_asks), CASE(write_protected), CASE(font_sizes), CASE(discard_asks), CASE(double_quit), CASE(double_save),
         CASE(held_quit), CASE(held_save), CASE(questions), CASE(question_replaced), CASE(early_answer), CASE(narrow_question),
-        CASE(new_file), CASE(save_behind), CASE(slow_quit),
+        CASE(held_in_window), CASE(held_in_grab), CASE(no_key_list), CASE(new_facts), CASE(answered_twice),
+        CASE(text_moves_on), CASE(measure), CASE(new_file), CASE(save_behind), CASE(slow_quit),
         CASE(pointing), CASE(failed_says), CASE(saved_twice), CASE(changed_twice), CASE(failed_twice),
         CASE(saved_then_closed), CASE(failed_not_closed), CASE(cut_short),
         ALONE(typing), ALONE(large), ALONE(idle) };
