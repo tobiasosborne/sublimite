@@ -173,18 +173,7 @@ static void t_base(void)
     }
 }
 
-typedef struct map_owner {
-    os_file file;
-    os_map map;
-    os_fault_id fault;
-    piece_backing backing;
-    size_t owners;
-    journal *j;
-    size_t refuse_after_frames;
-} map_owner;
-
-static void map_acquire(void *ctx) { ((map_owner *)ctx)->owners++; }
-static void map_release(void *ctx) { ((map_owner *)ctx)->owners--; }
+typedef edit_map map_owner;
 
 static bool valid(void *ctx, const piece_backing *b)
 {
@@ -196,32 +185,13 @@ static bool valid(void *ctx, const piece_backing *b)
 static void open_mapped(edit_fixture *f, map_owner *m, const uint8_t *bytes, size_t len,
                         uint64_t generation, journal *j)
 {
-    *m = (map_owner){.j = j, .refuse_after_frames = SIZE_MAX};
-    os_dir dir;
-    ECHECK(os_dir_open(&dir, "build") == OS_OK);
-    ECHECK(os_file_open_anon(&m->file, &dir) == OS_OK);
-    os_dir_close(&dir);
-    size_t done;
-    ECHECK(os_file_write(&m->file, bytes, len, &done) == OS_OK && done == len);
-    ECHECK(os_map_file(&m->map, &m->file, 0, len) == OS_OK);
-    ECHECK(os_fault_register(&m->map, &m->fault) == OS_OK);
-    m->backing = (piece_backing){m->map.addr, len, m->fault, m, map_acquire, map_release};
-    f->j = j;
-    ECHECK(piece_reserve_create(&f->reserve) == PIECE_OK);
-    ECHECK(piece_open_mapped(f->reserve, &m->backing, &f->tree) == PIECE_OK);
-    edit_options o = {.tree = f->tree, .journal = j, .buffer_id = EDIT_TEST_OWNER,
-                      .history_cap_bytes = undo_default_cap_bytes(), .validate = valid,
-                      .ctx = m, .current_id = 1, .saved_id = 1, .original_generation = generation};
-    ECHECK(edit_create(&f->edit, &o) == EDIT_OK);
+    em_open(f, m, bytes, len, generation, j, valid);
 }
 
 static void close_mapped(edit_fixture *f, map_owner *m)
 {
     ef_close(f);
-    ECHECK(m->owners == 0);
-    os_fault_retire(m->fault);
-    os_unmap(&m->map);
-    os_file_close(&m->file);
+    em_close(m);
 }
 
 static bool refuse_snapshot;
@@ -984,6 +954,38 @@ static void t_bookmarks(void)
     ef_close(&f);
 }
 
+/* Two commands of one kind, then one undo: 1 group when they join. */
+static void burst(edit_kind kind, edit_splice first, edit_splice second, uint64_t apart, bool joins)
+{
+    static const uint8_t text[] = "abcdefgh";
+    edit_fixture f;
+    ef_open(&f, text, 8, undo_default_cap_bytes(), small_journal());
+    ECHECK(ef_finish(f.edit, edit_replace(f.edit, kind, first, 5)) == EDIT_OK);
+    ef_submit(f.edit);
+    ECHECK(edit_replace(f.edit, kind, second, 5 + apart) == EDIT_OK);
+    ef_submit(f.edit);
+    replay(f.edit, UNDO_REPLAY_UNDO);
+    edit_boundary b = boundary(f.edit, EDIT_IDLE);
+    ECHECK((b.content_id == 1) == joins);
+    if (joins) ef_text(f.edit, text, 8);
+    ef_close(&f);
+}
+
+static void t_bursts(void)
+{
+    const uint64_t window = UINT64_C(300000000); /* v1 undo.h:67 */
+    for (uint64_t late = 0; late <= 1; late++) {
+        burst(EDIT_TYPE, (edit_splice){3, 0, key, 2}, (edit_splice){5, 0, key, 1}, window + late, !late);
+        burst(EDIT_DELETE_FORWARD, (edit_splice){3, 2, NULL, 0}, (edit_splice){3, 1, NULL, 0}, window + late, !late);
+        burst(EDIT_BACKSPACE, (edit_splice){3, 2, NULL, 0}, (edit_splice){2, 1, NULL, 0}, window + late, !late);
+    }
+    burst(EDIT_TYPE, (edit_splice){3, 0, key, 2}, (edit_splice){3, 0, key, 1}, 0, false);
+    burst(EDIT_DELETE_FORWARD, (edit_splice){3, 2, NULL, 0}, (edit_splice){2, 1, NULL, 0}, 0, false);
+    burst(EDIT_BACKSPACE, (edit_splice){3, 2, NULL, 0}, (edit_splice){3, 1, NULL, 0}, 0, false);
+    /* Typing over a selection is a compound replacement. */
+    burst(EDIT_TYPE, (edit_splice){3, 2, key, 1}, (edit_splice){4, 0, key, 1}, 0, false);
+}
+
 static void t_selection_and_branch(void)
 {
     edit_fixture f;
@@ -1047,7 +1049,7 @@ int main(int argc, char **argv)
         {"replay-refusal", t_replay_refusal}, {"stream-conflict", t_stream_conflict_and_repair},
         {"selection-branch", t_selection_and_branch}, {"eviction", t_eviction},
         {"MUST-FIX-2", t_trace}, {"fence", t_fence}, {"bookmarks-burst", t_bookmarks},
-        {"more", t_more}, {"one-record", t_one_record}, {"embargo", t_embargo}, {"lost", t_lost},
+        {"bursts", t_bursts}, {"more", t_more}, {"one-record", t_one_record}, {"embargo", t_embargo}, {"lost", t_lost},
         {"abort-order", t_abort_order}, {"source-coordinates", t_source_coordinates}
     };
     ECHECK(argc <= 2);
