@@ -241,6 +241,10 @@ LDFLAGS_journal_save_test := $(LDFLAGS_journal_kill_test)
 # journal image switches (v2-0fv.30): each disk step, reservation and submission
 # of a switch can be refused, and a rename can lie.
 LDFLAGS_journal_rotate_test := -Wl,--wrap=os_file_pwrite,--wrap=os_file_pwrite_once,--wrap=os_file_pread,--wrap=os_file_sync,--wrap=os_file_sync_data,--wrap=os_dir_sync,--wrap=os_rename_at,--wrap=os_stat_at,--wrap=base_arena_init,--wrap=work_submit
+# its landing review: findings by hand, and random sessions with kills and
+# lost machines.
+LDFLAGS_journal_rotate_review_test := -Wl,--wrap=os_dir_sync
+LDFLAGS_journal_storm_test := -Wl,--wrap=os_file_pwrite,--wrap=os_file_pwrite_once,--wrap=os_file_pread,--wrap=os_file_sync,--wrap=os_file_sync_data,--wrap=os_file_set_size,--wrap=os_dir_sync,--wrap=os_rename_at,--wrap=os_stat_at,--wrap=os_file_open_at,--wrap=work_submit
 # journal recovery (v2-0fv.29): refused disk steps and reservations, a full
 # pool, and a source replaced between its proof and its use.
 LDFLAGS_journal_recover_model_test := -Wl,--wrap=os_file_sync,--wrap=os_dir_sync
