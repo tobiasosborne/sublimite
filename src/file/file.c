@@ -361,22 +361,16 @@ bool file_backing_validate(void *ctx, const piece_backing *backing)
 /* ---- save core ------------------------------------------------------------ */
 
 #ifdef FILE_TEST_HOOKS
-static void (*sync_step_hook)(void *ctx, int step);
-static void *sync_step_ctx;
-void file_test_set_step_hook(file *f, void (*step)(void *ctx, int step), void *ctx)
+static void (*step_hook)(void *ctx, int step);
+static void *step_ctx;
+void file_test_set_step_hook(void (*step)(void *ctx, int step), void *ctx)
 {
-    if (f != NULL) {
-        f->step_hook = step;
-        f->step_ctx = ctx;
-    } else {
-        sync_step_hook = step;
-        sync_step_ctx = ctx;
-    }
+    step_hook = step;
+    step_ctx = ctx;
 }
-#define STEP(hook, ctx, which) \
-    do { if ((hook) != NULL) (hook)((ctx), (which)); } while (0)
+#define STEP(which) do { if (step_hook != NULL) step_hook(step_ctx, (which)); } while (0)
 #else
-#define STEP(hook, ctx, which) ((void)0)
+#define STEP(which) ((void)0)
 #endif
 
 /* Write v in decimal at dst; returns the byte count. */
@@ -393,16 +387,6 @@ static bool stopped(const work_ctx *stop)
 {
     return stop != NULL && work_should_stop(stop);
 }
-
-typedef struct prepare_args {
-    const char *dest_path;
-    const piece_snapshot *snap;
-    const file_expectation *expect;
-    unsigned flags;
-    const work_ctx *stop;  /* optional: worker cancellation */
-    void (*step)(void *, int);
-    void *step_ctx;
-} prepare_args;
 
 static void temp_reset(file_temp *t)
 {
@@ -463,10 +447,10 @@ static int copy_metadata(file_temp *t, os_file *dst, os_err *oserr)
  * destination (advisor ruling, MF7). Special bits travel only with the
  * owner, that is through the copy. The destination opens non-blocking
  * with the leaf not followed, so a FIFO or device never waits (MF9). */
-static int temp_metadata(file_temp *t, const prepare_args *a, os_err *oserr)
+static int temp_metadata(file_temp *t, os_err *oserr)
 {
     uint32_t perm = 0666u & ~os_creation_mask();
-    if (a->expect->presence == FILE_PRESENT) {
+    if (t->expect.presence == FILE_PRESENT) {
         os_file dst = OS_FILE_INIT;
         os_err e = os_file_open_at(&dst, &t->dir, t->base,
                                    OS_OPEN_READ | OS_OPEN_NONBLOCK | OS_OPEN_NOFOLLOW);
@@ -478,11 +462,11 @@ static int temp_metadata(file_temp *t, const prepare_args *a, os_err *oserr)
                 if (oserr != NULL) *oserr = e;
                 rc = FILE_ERR_IO;
             } else if (ds.kind == OS_KIND_FILE &&
-                       identity_eq(&ds.id, &a->expect->stat.id)) {
+                       identity_eq(&ds.id, &t->expect.stat.id)) {
                 rc = copy_metadata(t, &dst, oserr);
                 os_file_close(&dst);
                 return rc;
-            } else if ((a->flags & FILE_SAVE_FORCE) == 0) {
+            } else if ((t->flags & FILE_SAVE_FORCE) == 0) {
                 rc = FILE_ERR_CHANGED; /* not the file we were told to replace */
             } else {
                 perm = ds.perm & 0777u; /* FORCE over what is there now */
@@ -490,7 +474,7 @@ static int temp_metadata(file_temp *t, const prepare_args *a, os_err *oserr)
             os_file_close(&dst);
             if (rc != FILE_OK) return rc;
         } else if (e != OS_E_NOENT && e != OS_E_NOTDIR) {
-            perm = a->expect->stat.perm & 0777u; /* present, unreadable */
+            perm = t->expect.stat.perm & 0777u; /* present, unreadable */
         }
     }
     os_err e = os_file_set_perm(&t->fd, perm);
@@ -501,8 +485,12 @@ static int temp_metadata(file_temp *t, const prepare_args *a, os_err *oserr)
     return FILE_OK;
 }
 
-static int temp_prepare_core(file_temp *t, const prepare_args *a, os_err *oserr)
+int file_temp_prepare_job(file_temp *t, const char *dest_path,
+                          const piece_snapshot *snap,
+                          const file_expectation *expect, unsigned flags,
+                          const work_ctx *stop, os_err *oserr)
 {
+    ASSERT(t != NULL && dest_path != NULL && snap != NULL && expect != NULL);
     switch (t->state) {
     case FILE_TEMP_EMPTY:
     case FILE_TEMP_DONE:
@@ -513,19 +501,19 @@ static int temp_prepare_core(file_temp *t, const prepare_args *a, os_err *oserr)
         return FILE_ERR_STATE;
     }
     temp_reset(t);
-    t->expect = *a->expect;
-    t->flags = a->flags;
+    t->expect = *expect;
+    t->flags = flags;
     t->state = FILE_TEMP_DONE; /* every early refusal owns nothing */
-    if (a->expect->presence == FILE_PRESENT && a->expect->stat.kind != OS_KIND_FILE)
+    if (expect->presence == FILE_PRESENT && expect->stat.kind != OS_KIND_FILE)
         return FILE_ERR_NOTREG; /* refused before any open or wait (MF9) */
     /* The source is the snapshot's own (owner read O1; erratum 5): the
      * file_source of the file-created mapping S reads. A mapping file did
      * not create cannot be validated, so it is refused. No caller can
      * lend "no source" for a mapped snapshot. */
-    const piece_backing *sb = piece_view_backing(piece_snapshot_view(a->snap));
+    const piece_backing *sb = piece_view_backing(piece_snapshot_view(snap));
     if (sb != NULL && !backing_is_ours(sb)) return FILE_ERR_STATE;
     char dirpath[OS_PATH_MAX];
-    os_err e = split_path(a->dest_path, dirpath, sizeof dirpath, t->base, sizeof t->base);
+    os_err e = split_path(dest_path, dirpath, sizeof dirpath, t->base, sizeof t->base);
     if (e == OS_OK) e = os_dir_open(&t->dir, dirpath);
     if (e != OS_OK) {
         if (oserr != NULL) *oserr = e;
@@ -574,13 +562,13 @@ static int temp_prepare_core(file_temp *t, const prepare_args *a, os_err *oserr)
             return FILE_ERR_IO;
         }
     }
-    STEP(a->step, a->step_ctx, 1 /* TEMP_CREATED */);
+    STEP(1 /* TEMP_CREATED */);
 
     /* Write the snapshot's whole text, CRC32C over S as it goes. */
     uint32_t tab[256];
     crc_table(tab);
     uint32_t crc = 0;
-    const piece_view *view = piece_snapshot_view(a->snap);
+    const piece_view *view = piece_snapshot_view(snap);
     uint64_t total = piece_length(view), done = 0;
     bool mid_fired = false;
     piece_iter it;
@@ -589,7 +577,7 @@ static int temp_prepare_core(file_temp *t, const prepare_args *a, os_err *oserr)
     size_t run_len;
     int rc = FILE_OK;
     while ((run_len = piece_iter_next(&it, &run)) != 0) {
-        if (stopped(a->stop)) { rc = FILE_ERR_CANCELLED; break; }
+        if (stopped(stop)) { rc = FILE_ERR_CANCELLED; break; }
         crc = crc_update(tab, crc, run, run_len);
         size_t off = 0;
         while (off < run_len) {
@@ -605,12 +593,12 @@ static int temp_prepare_core(file_temp *t, const prepare_args *a, os_err *oserr)
         }
         if (rc != FILE_OK) break;
         if (!mid_fired && done * 2 >= total) {
-            STEP(a->step, a->step_ctx, 2 /* MID_WRITE */);
+            STEP(2 /* MID_WRITE */);
             mid_fired = true;
         }
     }
-    if (rc == FILE_OK && !mid_fired) STEP(a->step, a->step_ctx, 2);
-    if (rc == FILE_OK) STEP(a->step, a->step_ctx, 3 /* TEMP_WRITTEN */);
+    if (rc == FILE_OK && !mid_fired) STEP(2);
+    if (rc == FILE_OK) STEP(3 /* TEMP_WRITTEN */);
     /* After the last mapped load the write used, the retained source in
      * full: its poll is the closing poll (the snapshot's backing is this
      * source's, one fault id), and its fd stat catches a same-size
@@ -620,7 +608,7 @@ static int temp_prepare_core(file_temp *t, const prepare_args *a, os_err *oserr)
         os_err ve = OS_OK;
         if (file_source_validate(t->source, &ve) != FILE_OK) rc = FILE_ERR_SOURCE;
     }
-    if (rc == FILE_OK) rc = temp_metadata(t, a, oserr);
+    if (rc == FILE_OK) rc = temp_metadata(t, oserr);
     if (rc == FILE_OK) {
         e = os_file_sync(&t->fd);
         if (e != OS_OK) {
@@ -629,7 +617,7 @@ static int temp_prepare_core(file_temp *t, const prepare_args *a, os_err *oserr)
         }
     }
     if (rc == FILE_OK) {
-        STEP(a->step, a->step_ctx, 4 /* FSYNCED */);
+        STEP(4 /* FSYNCED */);
         e = os_file_stat(&t->fd, &t->fd_stat);
         if (e != OS_OK) {
             if (oserr != NULL) *oserr = e;
@@ -698,8 +686,7 @@ static int temp_verify_installed(const file_temp *t, file_save_outcome *out)
     return FILE_OK;
 }
 
-static int temp_barrier_and_verify(file_temp *t, const prepare_args *hooks,
-                                   file_save_outcome *out)
+static int temp_barrier_and_verify(file_temp *t, file_save_outcome *out)
 {
     os_err e = os_dir_sync(&t->dir);
     if (e != OS_OK) {
@@ -713,7 +700,7 @@ static int temp_barrier_and_verify(file_temp *t, const prepare_args *hooks,
         t->state = FILE_TEMP_INSTALLED_UNSYNCED;
         return FILE_ERR_DIRSYNC;
     }
-    if (hooks != NULL) STEP(hooks->step, hooks->step_ctx, 6 /* DIR_SYNCED */);
+    STEP(6 /* DIR_SYNCED */);
     int rc = temp_verify_installed(t, out);
     t->state = FILE_TEMP_HELD;
     return rc;
@@ -786,8 +773,7 @@ static rename_effect observe_rename(const file_temp *t, const file_expectation *
     return RENAME_UNKNOWN;
 }
 
-static int temp_publish_core(file_temp *t, const prepare_args *hooks,
-                             file_save_outcome *out)
+int file_temp_publish(file_temp *t, file_save_outcome *out)
 {
     ASSERT(t != NULL && out != NULL);
     memset(out, 0, sizeof *out);
@@ -853,19 +839,20 @@ static int temp_publish_core(file_temp *t, const prepare_args *hooks,
         }
     }
     t->tmp[0] = '\0'; /* the temp name is gone: nothing there is ours */
-    if (hooks != NULL) STEP(hooks->step, hooks->step_ctx, 5 /* RENAMED */);
+    STEP(5 /* RENAMED */);
     if (displaced) t->pair = source_rebaseline(t->source, before_err, &before);
     /* A FOREIGN pair still takes the barrier: the rename happened. */
-    return temp_barrier_and_verify(t, hooks, out);
+    return temp_barrier_and_verify(t, out);
 }
 
-static int temp_retry_core(file_temp *t, file_save_outcome *out)
+int file_temp_retry_barrier(file_temp *t, file_save_outcome *out)
 {
+    ASSERT(t != NULL && out != NULL);
     memset(out, 0, sizeof *out);
     out->pub = FILE_PUB_NONE;
     switch (t->state) {
     case FILE_TEMP_INSTALLED_UNSYNCED:
-        return temp_barrier_and_verify(t, NULL, out);
+        return temp_barrier_and_verify(t, out);
     case FILE_TEMP_HELD: {
         /* After an uncertain rename the barrier is owed only once the
          * path is proven to be the held fd; no proof, no sync. */
@@ -876,7 +863,7 @@ static int temp_retry_core(file_temp *t, file_save_outcome *out)
             out->oserr = oe;
             return FILE_ERR_CONFLICT;
         }
-        return temp_barrier_and_verify(t, NULL, out);
+        return temp_barrier_and_verify(t, out);
     }
     case FILE_TEMP_EMPTY:
     case FILE_TEMP_SYNCED:
@@ -954,31 +941,7 @@ int file_temp_prepare(file_temp *t, const char *dest_path,
                       const file_expectation *expect, unsigned flags,
                       os_err *oserr)
 {
-    ASSERT(t != NULL && dest_path != NULL && snap != NULL && expect != NULL);
-    prepare_args a = {
-        .dest_path = dest_path, .snap = snap, .expect = expect, .flags = flags,
-    };
-#ifdef FILE_TEST_HOOKS
-    a.step = sync_step_hook;
-    a.step_ctx = sync_step_ctx;
-#endif
-    return temp_prepare_core(t, &a, oserr);
-}
-
-int file_temp_publish(file_temp *t, file_save_outcome *out)
-{
-    prepare_args hooks = {0};
-#ifdef FILE_TEST_HOOKS
-    hooks.step = sync_step_hook;
-    hooks.step_ctx = sync_step_ctx;
-#endif
-    return temp_publish_core(t, &hooks, out);
-}
-
-int file_temp_retry_barrier(file_temp *t, file_save_outcome *out)
-{
-    ASSERT(t != NULL && out != NULL);
-    return temp_retry_core(t, out);
+    return file_temp_prepare_job(t, dest_path, snap, expect, flags, NULL, oserr);
 }
 
 int file_temp_verify(const file_temp *t, file_expectation *installed,
@@ -1385,78 +1348,6 @@ static void reload_job_fn(work_ctx *ctx)
     acquire_work(f, &f->reload_job, &f->reload_result, f->path, ctx, false);
 }
 
-/* ---- save jobs -------------------------------------------------------------- */
-
-static void save_post(file *f, work_ctx *ctx)
-{
-    file_msg_wire w = { .f = f, .status = f->save_status,
-                        .mode = (uint32_t)f->save_outcome.pub,
-                        .size = f->save_temp.witness.size,
-                        .oserr = (int32_t)f->save_outcome.oserr };
-    publish_or_continue(ctx, f->save_msg_kind, &w);
-}
-
-/* Off the UI: rewrite the destination with a canonical directory, so a
- * relative or symlinked spelling of file_path(f) is recognized as the
- * file's own path at settle (review N-D). The leaf is kept: a symlink
- * leaf is replaced, never followed, so it is another path. Left as given
- * when the directory cannot be resolved (prepare then refuses it). */
-static void canonical_dest(char dest[OS_PATH_MAX])
-{
-    char dir[OS_PATH_MAX], leaf[OS_NAME_MAX], canon[OS_PATH_MAX];
-    if (split_path(dest, dir, sizeof dir, leaf, sizeof leaf) != OS_OK ||
-        os_path_canonical(dir, canon, sizeof canon) != OS_OK)
-        return;
-    size_t dn = strlen(canon), ln = strlen(leaf);
-    bool root = dn == 1 && canon[0] == '/';
-    if (dn + (root ? 0u : 1u) + ln >= OS_PATH_MAX) return;
-    if (!root) canon[dn++] = '/';
-    memcpy(canon + dn, leaf, ln + 1);
-    copy_str(dest, canon);
-}
-
-static void save_job_fn(work_ctx *ctx)
-{
-    file *f = ctx->arg;
-    if (atomic_load(&f->save_job.progress) == FILE_JOB_RESULT_READY) {
-        save_post(f, ctx);
-        return;
-    }
-    prepare_args hooks = {0};
-#ifdef FILE_TEST_HOOKS
-    hooks.step = f->step_hook;
-    hooks.step_ctx = f->step_ctx;
-#endif
-    uint32_t kind = FILE_MSG_SAVE_DONE;
-    switch (f->save_op) {
-    case FILE_SAVE_OP_PREPARE: {
-        canonical_dest(f->save_dest);
-        prepare_args a = hooks;
-        a.dest_path = f->save_dest;
-        a.snap = f->save_snap;
-        a.expect = &f->save_expect;
-        a.flags = f->save_flags;
-        a.stop = ctx;
-        os_err oe = OS_OK;
-        int rc = temp_prepare_core(&f->save_temp, &a, &oe);
-        f->save_status = rc;
-        f->save_outcome.pub = rc == FILE_OK ? FILE_PUB_NONE : FILE_PUB_PRE_RENAME;
-        f->save_outcome.oserr = oe;
-        if (rc == FILE_OK) kind = FILE_MSG_SAVE_PREPARED;
-        break;
-    }
-    case FILE_SAVE_OP_PUBLISH:
-        f->save_status = temp_publish_core(&f->save_temp, &hooks, &f->save_outcome);
-        break;
-    case FILE_SAVE_OP_RETRY:
-        f->save_status = temp_retry_core(&f->save_temp, &f->save_outcome);
-        break;
-    }
-    f->save_msg_kind = kind;
-    atomic_store(&f->save_job.progress, FILE_JOB_RESULT_READY);
-    save_post(f, ctx);
-}
-
 static int submit_job(file *f, file_job_slot *slot, void (*fn)(work_ctx *),
                       uint32_t generation)
 {
@@ -1472,76 +1363,6 @@ static int submit_job(file *f, file_job_slot *slot, void (*fn)(work_ctx *),
 static bool slot_finished(const file *f, const file_job_slot *slot)
 {
     return slot->h.epoch == 0 || work_handle_finished(f->pool, slot->h);
-}
-
-static void save_release_inputs(file *f)
-{
-    if (f->save_snap != NULL) {
-        piece_snapshot_release(f->save_snap);
-        f->save_snap = NULL;
-    }
-}
-
-/* The phase a settled job leaves, from custody alone. A cancelled job's
- * synced, unpublished temp is discarded; every exposed effect is kept. */
-static file_save_phase settled_phase(const file *f, bool cancelled)
-{
-    switch (f->save_temp.state) {
-    case FILE_TEMP_SYNCED:
-        return cancelled ? FILE_SAVE_IDLE : FILE_SAVE_PREPARED;
-    case FILE_TEMP_INSTALLED_UNSYNCED:
-        return FILE_SAVE_UNSYNCED;
-    case FILE_TEMP_HELD:
-        return FILE_SAVE_HELD;
-    case FILE_TEMP_EMPTY:
-    case FILE_TEMP_DONE:
-        return FILE_SAVE_IDLE;
-    }
-    return FILE_SAVE_IDLE;
-}
-
-/* UI: install a finished save job's result, from its message or, after
- * a cancel, from the record once the handle is physically finished. */
-static void save_settle(file *f, bool cancelled)
-{
-    save_release_inputs(f); /* only the prepare reads them */
-    file_save_phase ph = settled_phase(f, cancelled);
-    switch (f->save_temp.state) {
-    case FILE_TEMP_SYNCED:
-        if (cancelled) file_temp_discard(&f->save_temp);
-        break;
-    case FILE_TEMP_HELD:
-        if (f->save_outcome.pub == FILE_PUB_VERIFIED && strcmp(f->save_dest, f->path) == 0) {
-            f->baseline = f->save_outcome.installed;
-            f->changed = false;
-            f->last_reasons = FILE_CHG_NONE;
-        }
-        break;
-    case FILE_TEMP_EMPTY:
-    case FILE_TEMP_INSTALLED_UNSYNCED:
-    case FILE_TEMP_DONE:
-        break;
-    }
-    if (f->save_status != FILE_OK) f->oserr = f->save_outcome.oserr;
-    f->save_phase = ph;
-}
-
-/* Settle a cancelled save whose job has physically finished. Non-const
- * entry points only: it may unlink and close (review N5). */
-static void save_reap(file *f)
-{
-    switch (f->save_phase) {
-    case FILE_SAVE_CANCELLING:
-        if (work_handle_finished(f->pool, f->save_job.h)) save_settle(f, true);
-        return;
-    case FILE_SAVE_IDLE:
-    case FILE_SAVE_PREPARING:
-    case FILE_SAVE_PREPARED:
-    case FILE_SAVE_PUBLISHING:
-    case FILE_SAVE_UNSYNCED:
-    case FILE_SAVE_HELD:
-        return;
-    }
 }
 
 /* ---- decode / install ------------------------------------------------------- */
@@ -1594,9 +1415,7 @@ int file_msg_decode(const work_msg *m, file_msg *out)
     switch (m->kind) {
     case FILE_MSG_OPEN_READY:
     case FILE_MSG_OPEN_FAILED:
-    case FILE_MSG_SAVE_DONE:
     case FILE_MSG_PREFIX_READY:
-    case FILE_MSG_SAVE_PREPARED:
     case FILE_MSG_RELOAD_READY:
     case FILE_MSG_RELOAD_FAILED:
         break;
@@ -1613,12 +1432,8 @@ int file_msg_decode(const work_msg *m, file_msg *out)
     case FILE_MSG_PREFIX_READY:
         slot = &f->open_job;
         break;
-    case FILE_MSG_RELOAD_READY:
-    case FILE_MSG_RELOAD_FAILED:
+    default: /* RELOAD_READY, RELOAD_FAILED: the kinds were checked above */
         slot = &f->reload_job;
-        break;
-    default:
-        slot = &f->save_job;
         break;
     }
     /* Only the job this slot names (review N8): its work slot, epoch and
@@ -1654,8 +1469,7 @@ int file_msg_decode(const work_msg *m, file_msg *out)
         if (w.status == FILE_OK) install_open(f, &f->open_result);
         else withdraw_open(f, &f->open_result, (os_err)w.oserr);
         return 0;
-    case FILE_MSG_RELOAD_READY:
-    case FILE_MSG_RELOAD_FAILED:
+    default: /* RELOAD_READY, RELOAD_FAILED */
         if (f->reload_state != FILE_RELOAD_ACQUIRING) return 1;
         if (w.status == FILE_OK) {
             f->reload_state = FILE_RELOAD_READY;
@@ -1665,20 +1479,6 @@ int file_msg_decode(const work_msg *m, file_msg *out)
             f->reload_state = FILE_RELOAD_NONE;
         }
         return 0;
-    default:
-        switch (f->save_phase) {
-        case FILE_SAVE_PREPARING:
-        case FILE_SAVE_PUBLISHING:
-            save_settle(f, false);
-            return 0;
-        case FILE_SAVE_IDLE:
-        case FILE_SAVE_PREPARED:
-        case FILE_SAVE_UNSYNCED:
-        case FILE_SAVE_HELD:
-        case FILE_SAVE_CANCELLING:
-            return 1;
-        }
-        return 1;
     }
 }
 
@@ -1690,8 +1490,6 @@ int file_open_begin(file *f, work_pool *pool, const char *path,
     ASSERT(f != NULL && pool != NULL && path != NULL);
     ASSERT(f->pool == NULL); /* zeroed caller storage */
     f->watch = (os_watch)OS_WATCH_INIT;
-    f->save_temp.fd = (os_file)OS_FILE_INIT;
-    f->save_temp.dir = (os_dir)OS_DIR_INIT;
     if (bounded_len(path, OS_PATH_MAX) >= (size_t)OS_PATH_MAX) {
         f->oserr = OS_E_NAMETOOLONG;
         return FILE_ERR_IO;
@@ -1712,29 +1510,16 @@ void file_close_begin(file *f)
     file_watch_stop(f);
     /* Every handle, finished or not: a finished job's undrained message
      * then becomes stale in the pool too (header MESSAGES). */
-    file_job_slot *slots[] = { &f->open_job, &f->reload_job, &f->save_job };
+    file_job_slot *slots[] = { &f->open_job, &f->reload_job };
     for (size_t i = 0; i < sizeof slots / sizeof slots[0]; i++)
         if (slots[i]->h.epoch != 0) work_cancel(f->pool, slots[i]->h);
-    switch (f->save_phase) {
-    case FILE_SAVE_PREPARING:
-    case FILE_SAVE_PUBLISHING:
-        f->save_phase = FILE_SAVE_CANCELLING;
-        break;
-    case FILE_SAVE_IDLE:
-    case FILE_SAVE_PREPARED:
-    case FILE_SAVE_UNSYNCED:
-    case FILE_SAVE_HELD:
-    case FILE_SAVE_CANCELLING:
-        break;
-    }
 }
 
 bool file_close_ready(file *f)
 {
     ASSERT(f != NULL);
     if (f->pool == NULL) return true;
-    return slot_finished(f, &f->open_job) && slot_finished(f, &f->reload_job) &&
-           slot_finished(f, &f->save_job);
+    return slot_finished(f, &f->open_job) && slot_finished(f, &f->reload_job);
 }
 
 void file_close_finish(file *f)
@@ -1744,9 +1529,6 @@ void file_close_finish(file *f)
         bool ready = file_close_ready(f);
         ASSERT(ready);
         file_watch_stop(f);
-        save_reap(f);
-        file_temp_discard(&f->save_temp);
-        save_release_inputs(f);
         acquired_dispose(&f->open_result);
         acquired_dispose(&f->reload_result);
         if (f->backing != NULL) backing_release_cb(f->backing);
@@ -1896,7 +1678,6 @@ void file_reload_discard(file *f)
 bool file_check(file *f, uint32_t *reasons)
 {
     ASSERT(f != NULL);
-    if (f->pool != NULL) save_reap(f);
     uint32_t bits = FILE_CHG_NONE;
     if (file_prefix_ready(f)) {
         file_expectation now;
@@ -2033,170 +1814,4 @@ bool file_watch_poll(file *f)
         if (hit) (void)file_check(f, NULL);
         if (e != OS_OK || n < 8) return f->changed;
     }
-}
-
-/* ---- asynchronous save ----------------------------------------------------- */
-
-int file_save_begin(file *f, piece_snapshot *snap, const char *dest_path,
-                    const file_expectation *expect, unsigned flags,
-                    uint32_t generation)
-{
-    ASSERT(f != NULL && snap != NULL && dest_path != NULL && expect != NULL);
-    ASSERT(f->pool != NULL);
-    save_reap(f);
-    switch (f->save_phase) {
-    case FILE_SAVE_IDLE:
-        break;
-    case FILE_SAVE_PREPARING:
-    case FILE_SAVE_PREPARED:
-    case FILE_SAVE_PUBLISHING:
-    case FILE_SAVE_UNSYNCED:
-    case FILE_SAVE_HELD:
-    case FILE_SAVE_CANCELLING:
-        return FILE_ERR_BUSY;
-    }
-    if (bounded_len(dest_path, OS_PATH_MAX) >= (size_t)OS_PATH_MAX) {
-        f->oserr = OS_E_NAMETOOLONG;
-        return FILE_ERR_IO;
-    }
-    copy_str(f->save_dest, dest_path);
-    f->save_expect = *expect;
-    f->save_flags = flags;
-    f->save_snap = piece_snapshot_retain(snap);
-    temp_reset(&f->save_temp);
-    memset(&f->save_outcome, 0, sizeof f->save_outcome);
-    f->save_status = FILE_OK;
-    f->save_op = FILE_SAVE_OP_PREPARE;
-    int rc = submit_job(f, &f->save_job, save_job_fn, generation);
-    if (rc != FILE_OK) {
-        save_release_inputs(f);
-        return rc;
-    }
-    f->save_phase = FILE_SAVE_PREPARING;
-    return FILE_OK;
-}
-
-int file_save_publish(file *f)
-{
-    ASSERT(f != NULL);
-    switch (f->save_phase) {
-    case FILE_SAVE_PREPARED:
-        break;
-    case FILE_SAVE_IDLE:
-    case FILE_SAVE_PREPARING:
-    case FILE_SAVE_PUBLISHING:
-    case FILE_SAVE_UNSYNCED:
-    case FILE_SAVE_HELD:
-    case FILE_SAVE_CANCELLING:
-        return FILE_ERR_STATE;
-    }
-    f->save_op = FILE_SAVE_OP_PUBLISH;
-    int rc = submit_job(f, &f->save_job, save_job_fn, f->save_job.generation);
-    if (rc == FILE_OK) f->save_phase = FILE_SAVE_PUBLISHING;
-    return rc;
-}
-
-int file_save_retry_barrier(file *f)
-{
-    ASSERT(f != NULL);
-    save_reap(f);
-    switch (f->save_phase) {
-    case FILE_SAVE_UNSYNCED:
-    case FILE_SAVE_HELD:
-        break;
-    case FILE_SAVE_IDLE:
-    case FILE_SAVE_PREPARING:
-    case FILE_SAVE_PREPARED:
-    case FILE_SAVE_PUBLISHING:
-    case FILE_SAVE_CANCELLING:
-        return FILE_ERR_STATE;
-    }
-    f->save_op = FILE_SAVE_OP_RETRY;
-    int rc = submit_job(f, &f->save_job, save_job_fn, f->save_job.generation);
-    if (rc == FILE_OK) f->save_phase = FILE_SAVE_PUBLISHING;
-    return rc;
-}
-
-void file_save_abandon(file *f)
-{
-    ASSERT(f != NULL);
-    if (f->pool == NULL) return;
-    save_reap(f);
-    switch (f->save_phase) {
-    case FILE_SAVE_IDLE:
-    case FILE_SAVE_CANCELLING: /* still running: settled once finished */
-        return;
-    case FILE_SAVE_PREPARING:
-    case FILE_SAVE_PUBLISHING:
-        work_cancel(f->pool, f->save_job.h);
-        f->save_phase = FILE_SAVE_CANCELLING;
-        save_reap(f);
-        return;
-    case FILE_SAVE_PREPARED:
-    case FILE_SAVE_UNSYNCED:
-    case FILE_SAVE_HELD:
-        file_temp_discard(&f->save_temp);
-        save_release_inputs(f);
-        f->save_phase = FILE_SAVE_IDLE;
-        return;
-    }
-}
-
-bool file_save_busy(const file *f)
-{
-    ASSERT(f != NULL);
-    switch (f->save_phase) {
-    case FILE_SAVE_PREPARING:
-    case FILE_SAVE_PUBLISHING:
-        return true;
-    case FILE_SAVE_CANCELLING:
-        return !work_handle_finished(f->pool, f->save_job.h);
-    case FILE_SAVE_IDLE:
-    case FILE_SAVE_PREPARED:
-    case FILE_SAVE_UNSYNCED:
-    case FILE_SAVE_HELD:
-        return false;
-    }
-    return false;
-}
-
-file_save_phase file_save_phase_of(const file *f)
-{
-    ASSERT(f != NULL);
-    switch (f->save_phase) {
-    case FILE_SAVE_CANCELLING:
-        return work_handle_finished(f->pool, f->save_job.h) ? settled_phase(f, true)
-                                                            : FILE_SAVE_CANCELLING;
-    case FILE_SAVE_IDLE:
-    case FILE_SAVE_PREPARING:
-    case FILE_SAVE_PREPARED:
-    case FILE_SAVE_PUBLISHING:
-    case FILE_SAVE_UNSYNCED:
-    case FILE_SAVE_HELD:
-        return f->save_phase;
-    }
-    return f->save_phase;
-}
-
-const file_witness *file_save_witness(const file *f)
-{
-    ASSERT(f != NULL);
-    switch (file_save_phase_of(f)) {
-    case FILE_SAVE_PREPARED:
-    case FILE_SAVE_UNSYNCED:
-    case FILE_SAVE_HELD:
-        return &f->save_temp.witness;
-    case FILE_SAVE_IDLE:
-    case FILE_SAVE_PREPARING:
-    case FILE_SAVE_PUBLISHING:
-    case FILE_SAVE_CANCELLING:
-        return NULL;
-    }
-    return NULL;
-}
-
-const file_save_outcome *file_save_outcome_of(const file *f)
-{
-    ASSERT(f != NULL);
-    return &f->save_outcome;
 }
