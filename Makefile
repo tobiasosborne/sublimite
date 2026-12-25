@@ -517,6 +517,12 @@ check-lints: check-tabs-exports
 check-tabs-exports: $(call libs_desc,rel) $(B)/rel/src/main.o
 	python3 -B tools/check_exports.py $(symbol_inputs) --module tabs
 
+# Cmd: L5 runs the commands and applies the edits (v2-4tr.7).
+check-lints: check-cmd-exports
+.PHONY: check-cmd-exports
+check-cmd-exports: $(call libs_desc,rel) $(B)/rel/src/main.o
+	python3 -B tools/check_exports.py $(symbol_inputs) --module cmd
+
 # Raster transport witnesses interpose the real owner-side XCB intake.
 RASTER_TRANSPORT_WRAPS := xcb_present_select_input_checked xcb_shm_query_version_reply raster_draw_row xcb_sync_query_fence xcb_poll_for_reply os_now_ns xcb_poll_for_event xcb_poll_for_queued_event xcb_disconnect
 LDFLAGS_raster_transport_test := $(foreach s,$(RASTER_TRANSPORT_WRAPS),-Wl,--wrap=$(s))

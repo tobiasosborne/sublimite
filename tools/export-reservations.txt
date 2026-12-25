@@ -189,4 +189,16 @@ tabs_release v2-4tr.5 # The Ctrl release that ends the cycle.
 tabs_strip v2-4tr.5 # app_paint draws the strip row.
 tabs_hit v2-4tr.5 # L5 maps a pointer column to a tab.
 
+# Wave 2 keys, the answers behind them and the start-up setting. L5 is the caller.
+cmd_key v2-4tr.7 # L5 turns a key press into a command or text.
+cmd_key_up v2-4tr.7 # The Ctrl release that ends the Ctrl+Tab cycle.
+cmd_insert v2-4tr.7 # Typed text over the selection, and the closing brace.
+cmd_newline v2-4tr.7 # Enter.
+cmd_tab v2-4tr.7 # Tab, and Tab over several lines.
+cmd_unindent v2-4tr.7 # Shift+Tab.
+cmd_backspace v2-4tr.7 # Backspace.
+cmd_delete v2-4tr.7 # Delete.
+cmd_word_delete v2-4tr.7 # Ctrl+Backspace and Ctrl+Delete, after viewport's word walk.
+config_load v2-4tr.7 # L5 reads the font size once at start.
+
 render_driver_xshm wave2-render-spec # Backend-facing public factory for the XShm owner.
