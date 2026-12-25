@@ -115,6 +115,21 @@ sigaction              os # query, install and reset the SIGBUS action (fault se
 sigemptyset            os # empty mask for the fault chain's default action
 unlinkat               os # directory-relative name removal
 write                  os # sequential write or eventfd signal
+environ                os # snapshot the environment under the os lock at spawn
+kill                   os # terminate only the child capture's reserved process group
+pipe2                  os # close-on-exec stdout pipe for child capture
+poll                   os # wait for pipe readiness with cancellation and deadline checks
+posix_spawn            os # create a child without running editor code after fork
+posix_spawn_file_actions_adddup2 os # redirect child stdout into the capture pipe
+posix_spawn_file_actions_addopen os # redirect child stdin and stderr to /dev/null
+posix_spawn_file_actions_destroy os # release child spawn file actions
+posix_spawn_file_actions_init os # initialize child spawn file actions
+posix_spawnattr_destroy os # release child process-group attributes
+posix_spawnattr_init   os # initialize child process-group attributes
+posix_spawnattr_setflags os # request isolated process-group creation
+posix_spawnattr_setpgroup os # isolate the child helper from the editor's group
+waitid                 os # observe child exit without releasing its PID
+waitpid                os # reap the reserved child before returning
 
 # vendor_ts: the vendored tree-sitter runtime (lib.o) and grammar scanners, a
 # pseudo-module of their own so src/hl inherits none of these. Upstream code,
@@ -148,27 +163,9 @@ __libc_malloc base # glibc allocation beneath the Law-2 interposer
 __libc_realloc base # glibc allocation beneath the Law-2 interposer
 __cpu_indicator_init base # compiler runtime CPU capability initialization (process-global)
 __cpu_model base # compiler runtime CPU feature bits (process-global)
-# font: bounded outline unwinding and the isolated WORK_BULK fontconfig child.
-__errno_location font # distinguish an interrupted waitpid from a failed reap
+# font: bounded donor outline unwinding and ordinary math/string operations.
 __longjmp_chk font # fortified unwind to the current thread's outline boundary
 __memmove_chk font # fortified GSUB lookup and glyph-array shifts
 _setjmp font # establish the outline boundary
-close font # close both ends of the child pipe on every outcome
-environ font # inherit the user's fontconfig environment for fc-match
-fcntl font # keep pipe descriptors outside stdio and set nonblocking reads
-kill font # terminate only the isolated fc-match process group
-pipe2 font # close-on-exec stdout pipe for fc-match
-poll font # wait on the pipe with a cancellation checkpoint
-posix_spawn font # execute fc-match without running editor code after fork
-posix_spawn_file_actions_addclose font # discard unused child pipe descriptors
-posix_spawn_file_actions_adddup2 font # send the helper reply down the pipe
-posix_spawn_file_actions_addopen font # discard helper stderr
-posix_spawn_file_actions_destroy font # release spawn actions
-posix_spawn_file_actions_init font # build the bounded set of spawn actions
-posix_spawnattr_destroy font # release spawn attributes
-posix_spawnattr_init font # initialize spawn attributes
-posix_spawnattr_setflags font # request isolated process group creation
-posix_spawnattr_setpgroup font # isolate the helper from the editor's process group
 sqrt font # donor outline subdivision and transform
 strncasecmp font # compare requested and returned family names as in v1
-waitpid font # reap the spawned helper before returning on every outcome

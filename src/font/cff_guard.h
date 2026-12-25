@@ -1,7 +1,8 @@
 /* Type 2 preflight, adapted from vendor/stb_truetype.h (same license).
  * Kept in the font boundary so no unchecked float conversion occurs before
- * admission. The vendor interpreter runs only after identical preflight.
- * Coordinates must also fit stb's signed 16-bit output vertices. */
+ * admission. Both validation and raster use this interpreter because the
+ * donor's step cap cannot be debited from caller or face grants. Coordinates
+ * must fit stb's signed 16-bit output vertices. */
 static void font_cff_coord(float x, float y)
 {
     if (!isfinite(x) || !isfinite(y) || x < -32768.0f || x > 32767.0f ||

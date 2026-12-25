@@ -36,15 +36,15 @@ publication. The baseline for this checkout was `f257904`.
   tries one bounded Fontconfig answer per unresolved scalar and commits its
   new snapshot only after the key has coverage. Reply coverage is checked
   before spending the byte grant. The helper is physically reaped on both
-  normal return and cancellation. The process-group, spawn, pipe setup and
-  poll imports are scoped to `font`. Stream reads and file I/O use `os`.
+  normal return and cancellation. After the landing review, process-group
+  ownership, spawning, polling and reaping live in `os_run_capture`.
 
 The `src/font/stb_truetype.h` alias points to the existing vendored header.
 The lane runner's reduced fixture checkout copies `src/` and omits
 `vendor/`. Its ordinary copy follows the alias and preserves the header
 needed for the fixture's builds.
 
-## Acceptance receipts
+## Initial acceptance receipts
 
 Run logs are under `build/font-receipts/` in the implementation checkout.
 
@@ -77,11 +77,6 @@ thread-CPU samples so the p99 rank has one observation above it.
 
 ## Contract questions
 
-- A16 says that all bare default-text Extended_Pictographic characters have
-  width one. The pinned L1 width calculation gives width two to twelve of
-  them, including U+3030 WAVY DASH. Font preserves the span supplied in the
-  signed key. The test records the discrepancies while checking presentation
-  and comparisons for both spans. The width rule belongs to layout/L1.
 - The interface passes presentation per key and lacks explicit per-face
   presentation metadata. The implementation uses the v1 monochrome
   U+1F600 coverage probe and successful whole-cluster GSUB as evidence.
@@ -91,14 +86,10 @@ thread-CPU samples so the p99 rank has one observation above it.
   substitution can shadow an installed exact family. The v1 library code
   used a second query without configuration substitution for that case.
   The signed helper contract gives no equivalent second-pass instruction.
-- The v2 OS interface removed process spawning and reaping, and this
-  bead's file scope excludes `src/os`. The implementation registers the
-  v1 helper's process imports for `font`. The ownership of a shared OS
-  process primitive remains a boundary question.
 - The CPU benchmark samples fixed fixture grants. Worst-case CPU over the
   entire range of caller-supplied tile and work grants remains unverified.
 
-## Inventory
+## Initial inventory
 
 The harvest's `gcc -x c -fpreprocessed -dD -E -P` nonblank count gives
 2,579 lines of module C and headers, excluding the existing vendor-header
@@ -107,3 +98,42 @@ total 14,616 lines by the same method. The signed 14,495-line baseline
 grows by 121 data lines for both tight marker spans at both sizes. The
 two regeneration tools account for 158 further code lines with their
 comments and blank lines excluded.
+
+
+## Landing review send-back
+
+The A16 erratum settles the cell width question. Font takes the span from
+L1, including the twelve East Asian Wide default-text pictographs. The
+presentation rule still chooses text for a bare pictograph.
+
+| Item | Red | Green |
+|---|---|---|
+| M1 Child capture | `m1-red.log` records the real Fontconfig reply being discarded with ignored SIGCHLD. The OS witness failed to compile before the new API existed. | `os_test.green.log` covers inherited SIG_IGN and SA_NOCLDWAIT, a successful child exit and early stdout closure, no such program, stop by callback, a child ignoring TERM, and a grandchild holding the pipe past the deadline. The tests count descriptors and verify both reaps. `review-real.log` confirms the expected DejaVu Sans Mono pathname. |
+| M2 Cmap sentinel | `font_selection_test.red.log` fails primary selection after changing the U+FFFF delta to 0x8001. | `font_selection_test.green.log` admits that delta and the 0xFFFF range offset. All three of the review's installed Rotis faces are admitted in `review-real.log`. Out-of-range glyphs settle as missing when looked up. |
+| M3 CFF visits | `font_bounds_test.red.log` shows that a 65,535-glyph face needing 3,407,820 interpreter visits was accepted over its 3,246,496-visit ceiling. | `font_bounds_test.green.log` rejects that face with FONT_LIMIT and admits the companion witness with 3,211,215 visits below its 3,246,472 ceiling. The per-face grant covers every executed charstring and shared subroutine. The table parser retains its separate byte-walk bound. |
+| M4 Text from colour fonts | `m4-red.log` shows U+1F600 U+FE0E settling EMPTY despite a later outline. | `font_system_test.green.log` verifies that the generated COLR face yields to the later outline for U+1F600 and retains priority for a glyph with an ordinary outline. |
+
+These receipts live in `build/font-sendback/`. Child capture uses an
+absolute deadline and a 50 ms cancellation poll ceiling, one quarter of
+the review's 200 ms cancellation envelope. Pipe readiness wakes immediately.
+The process-group leader stays waitable until cleanup, and the inherited
+SIGCHLD disposition is normalized before spawn. The environment vector is
+read under the OS spawn lock.
+
+Removed the font module's process and pipe grants, its wait loop, the cmap
+glyph enumeration, the unreachable cmap default and retry-count check, and
+the redundant validation result check. Marker construction has one mutable
+R8 view, and the identity header uses its v2 name. The guarded CFF
+interpreter remains because stb's per-glyph cap cannot debit a face or
+composition grant, and it lacks this path's coordinate and CID checks.
+
+The font module went from 2,579 to 2,532 code lines. Its 14,616 data lines
+are unchanged. The OS header and POSIX implementation add 123 code lines
+under the same comment- and blank-stripped inventory method. Font-specific
+grants remaining are `__longjmp_chk`, `__memmove_chk`, `_setjmp`, `sqrt`
+and `strncasecmp`.
+
+With `CONTRACT_CHECK_DISPLAYS=:150-:155` and at most four build jobs,
+`make check`, `make check-tsan`, and `make fuzz-smoke` all exited 0.
+The merged tree passed 42 sanitizer binaries, 22 TSan suites, 21
+fuzzer corpora, and 64 harness records.

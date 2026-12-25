@@ -22,7 +22,7 @@ static void exercise(font_bytes bytes, uint32_t index, base_arena *scratch)
         font_draw_budget budget = {1, 512, 8192}; /* Donor point and subdivision grants. */
         uint32_t gid = font_face_glyph(&face, sample[i]);
         rc = font_face_draw(&face, gid, &c, tile, width, width, scratch, &budget, NULL);
-        assert(rc == FONT_OK || rc == FONT_MISSING || rc == FONT_INVALID ||
+        assert(rc == FONT_OK || rc == FONT_EMPTY || rc == FONT_MISSING || rc == FONT_INVALID ||
                rc == FONT_LIMIT || rc == FONT_CAPACITY);
         assert(base_arena_mark(scratch) == mark);
     }

@@ -126,50 +126,46 @@ static bool sfnt_offset(font_bytes b, uint32_t index, uint64_t *start)
     return true;
 }
 
-static bool cmap_format4(font_bytes m, uint32_t glyphs)
+static bool cmap_format4(font_bytes m)
 {
     const uint8_t *p = m.data;
     if (m.len < 16 || (rd16(p, 6) & 1u)) return false;
     uint32_t count = rd16(p, 6) / 2u, prev = 0;
-    uint32_t first = 16 + 2 * count, delta = first + 2 * count, range = delta + 2 * count;
+    uint32_t first = 16 + 2 * count, range = first + 4 * count;
     if (!count || !in_buf(m.len, range, 2 * count)) return false;
     for (uint32_t i = 0; i < count; ++i) {
         uint32_t begin = rd16(p, first + 2 * i), end = rd16(p, 14 + 2 * i);
-        uint32_t at = range + 2 * i, off = rd16(p, at), d = rd16(p, delta + 2 * i);
+        uint32_t at = range + 2 * i, off = rd16(p, at);
         if (begin > end || (i && begin <= prev)) return false;
+        /* OpenType's U+FFFF sentinel need not describe a valid glyph. */
+        if (i + 1 == count && begin == 0xffffu) return true;
         if (off && ((off & 1u) || at + off < range + 2 * count ||
                     !in_buf(m.len, at + off, 2 * (end - begin + 1)))) return false;
-        for (uint32_t cp = begin; cp <= end; ++cp) {
-            uint32_t gid = off ? rd16(p, at + off + 2 * (cp - begin)) : cp;
-            if ((!off || gid) && ((gid + d) & 0xffffu) >= glyphs) return false;
-        }
         prev = end;
     }
     return prev == 0xffffu;
 }
 
-static bool cmap_groups(font_bytes m, uint32_t fmt, uint32_t glyphs)
+static bool cmap_groups(font_bytes m)
 {
     if (m.len < 16) return false;
     uint32_t count = rd32(m.data, 12), prev = 0;
     if (!in_buf(m.len, 16, 12 * (uint64_t)count)) return false;
     for (uint32_t i = 0; i < count; ++i) {
         const uint8_t *r = m.data + 16u + 12u * i;
-        uint32_t begin = rd32(r, 0), end = rd32(r, 4), gid = rd32(r, 8);
-        if (begin > end || (i && begin <= prev) || end > 0x10ffffu || gid >= glyphs ||
-            (fmt == 12 && end - begin >= glyphs - gid)) return false;
+        uint32_t begin = rd32(r, 0), end = rd32(r, 4);
+        if (begin > end || (i && begin <= prev) || end > 0x10ffffu) return false;
         prev = end;
     }
     return true;
 }
 
-static bool cmap_validate(font_bytes table, uint32_t glyphs, font_bytes *chosen)
+static bool cmap_validate(font_bytes table, font_bytes *chosen)
 {
     const uint8_t *p = table.data;
     if (table.len < 4 || rd16(p, 0) != 0) return false;
     uint32_t n = rd16(p, 2);
     if (!in_buf(table.len, 4, 8u * n)) return false;
-    uint32_t fmt = 0;
     for (uint32_t i = 0; i < n; ++i) {
         const uint8_t *r = p + 4 + 8u * i;
         uint32_t platform = rd16(r, 0), enc = rd16(r, 2), at = rd32(r, 4);
@@ -183,39 +179,29 @@ static bool cmap_validate(font_bytes table, uint32_t glyphs, font_bytes *chosen)
         uint32_t len = short_len ? rd16(s, 2) : rd32(s, 4);
         if (len < (short_len ? 4u : 8u) || !in_buf(table.len, at, len)) return false;
         *chosen = (font_bytes){s, len};
-        fmt = format;
     }
     /* Only the selected map can be queried. Walking its entries once avoids
      * charging repeated validation to arbitrarily aliased encoding records. */
     const uint8_t *s = chosen->data;
     size_t len = chosen->len;
     if (!s) return false;
-    if (fmt == 4) return cmap_format4(*chosen, glyphs);
-    if (fmt == 12 || fmt == 13) return cmap_groups(*chosen, fmt, glyphs);
-    if (fmt == 0) {
-        if (len < 6u + 256u) return false; /* Single-byte encoding. */
-        for (size_t j = 0; j < 256; ++j)
-            if (s[6 + j] >= glyphs) return false;
-    } else {
-        if (len < 10 || !in_buf(len, 10, 2u * rd16(s, 8))) return false;
-        for (uint32_t j = 0; j < rd16(s, 8); ++j)
-            if (rd16(s, 10u + 2u * j) >= glyphs) return false;
-    }
-    return true;
+    uint32_t fmt = rd16(s, 0);
+    if (fmt == 4) return cmap_format4(*chosen);
+    if (fmt == 12 || fmt == 13) return cmap_groups(*chosen);
+    if (fmt == 0) return len >= 6u + 256u; /* Single-byte encoding. */
+    return len >= 10 && in_buf(len, 10, 2u * rd16(s, 8));
 }
 
-uint32_t font_face_glyph(const font_face *f, uint32_t cp)
+static uint64_t cmap_glyph(const uint8_t *d, uint32_t cp)
 {
-    const uint8_t *d = f->cmap.data;
-    switch (rd16(d, 0)) {
-    case 0:
-        return cp < 256u ? d[6 + cp] : 0;
-    case 6: {
+    uint32_t fmt = rd16(d, 0);
+    if (fmt == 0) return cp < 256u ? d[6 + cp] : 0;
+    if (fmt == 6) {
         uint32_t begin = rd16(d, 6), count = rd16(d, 8);
         return cp >= begin && cp - begin < count ? rd16(d, 10u + 2u * (cp - begin)) : 0;
     }
-    case 4: {
-        if (cp > 0xffffu) return 0;
+    if (fmt == 4) {
+        if (cp >= 0xffffu) return 0;
         uint32_t count = rd16(d, 6) / 2u, lo = 0, hi = count;
         while (lo < hi) {
             uint32_t i = lo + (hi - lo) / 2u;
@@ -227,21 +213,21 @@ uint32_t font_face_glyph(const font_face *f, uint32_t cp)
         uint32_t gid = off ? rd16(d, at + off + 2 * (cp - begin)) : cp;
         return !off || gid ? (gid + rd16(d, 16u + 2u * (2u * count + lo))) & 0xffffu : 0;
     }
-    case 12:
-    case 13: {
-        uint32_t count = rd32(d, 12), lo = 0, hi = count;
-        while (lo < hi) {
-            uint32_t i = lo + (hi - lo) / 2u;
-            if (rd32(d, 20u + 12u * i) < cp) lo = i + 1; else hi = i;
-        }
-        if (lo == count) return 0;
-        const uint8_t *r = d + 16u + 12u * lo;
-        uint32_t begin = rd32(r, 0);
-        return cp < begin ? 0 : rd32(r, 8) + (rd16(d, 0) == 12 ? cp - begin : 0);
+    uint32_t count = rd32(d, 12), lo = 0, hi = count;
+    while (lo < hi) {
+        uint32_t i = lo + (hi - lo) / 2u;
+        if (rd32(d, 20u + 12u * i) < cp) lo = i + 1; else hi = i;
     }
-    default:
-        return 0;
-    }
+    if (lo == count) return 0;
+    const uint8_t *r = d + 16u + 12u * lo;
+    uint32_t begin = rd32(r, 0);
+    return cp < begin ? 0 : (uint64_t)rd32(r, 8) + (fmt == 12 ? cp - begin : 0);
+}
+
+uint32_t font_face_glyph(const font_face *f, uint32_t cp)
+{
+    uint64_t gid = cmap_glyph(f->cmap.data, cp);
+    return gid < (uint32_t)f->info.numGlyphs ? (uint32_t)gid : 0;
 }
 
 static uint32_t loca_offset(const stbtt_fontinfo *info, uint32_t g)
@@ -330,7 +316,8 @@ static bool tt_tree(const stbtt_fontinfo *info, uint32_t gid, size_t depth, size
     return true;
 }
 
-static font_rc cff_program(const stbtt_fontinfo *info, uint32_t gid)
+static font_rc cff_program(const stbtt_fontinfo *info, uint32_t gid, size_t *visits,
+                           stbtt__csctx *bounds)
 {
     font_stb_ctx ctx = {0};
     int jumped = setjmp(ctx.fail);
@@ -339,11 +326,41 @@ static font_rc cff_program(const stbtt_fontinfo *info, uint32_t gid)
         return (font_rc)jumped;
     }
     font_stb_current = &ctx;
-    size_t visits = FONT_CFF_LOAD_VISITS;
-    stbtt__csctx bounds = STBTT__CSCTX_INIT(1);
-    int ok = font_cff_run(info, (int)gid, &bounds, &visits, INT_MAX);
+    int ok = font_cff_run(info, (int)gid, bounds, visits, INT_MAX);
     font_stb_current = NULL;
     return ok ? FONT_OK : FONT_INVALID;
+}
+
+/* Colour faces may keep a cmap entry but supply only layered/bitmap art.
+ * Prove there is a drawable outline before they can claim text coverage. */
+static font_rc tt_ink(const stbtt_fontinfo *info, uint32_t gid, size_t *visits)
+{
+    if (!font_spend(visits, 1)) return FONT_LIMIT;
+    font_bytes b = tt_glyph(info, gid);
+    if (!b.len || rds16(b.data, 2) == rds16(b.data, 6) ||
+        rds16(b.data, 4) == rds16(b.data, 8)) return FONT_MISSING;
+    int32_t contours = rds16(b.data, 0);
+    if (contours >= 0) return contours ? FONT_OK : FONT_MISSING;
+    uint32_t flags, at = 10;
+    do {
+        flags = rd16(b.data, at);
+        font_rc rc = tt_ink(info, rd16(b.data, at + 2), visits);
+        if (rc != FONT_MISSING) return rc;
+        at += tt_component_size(flags);
+    } while (flags & 32u);
+    return FONT_MISSING;
+}
+
+font_rc font_face_text_glyph(const font_face *face, uint32_t cp, size_t *visits, uint32_t *gid)
+{
+    *gid = font_face_glyph(face, cp);
+    if (!*gid) return FONT_MISSING;
+    if (!face->color) return FONT_OK;
+    if (!face->info.cff.size) return tt_ink(&face->info, *gid, visits);
+    stbtt__csctx bounds = STBTT__CSCTX_INIT(1);
+    font_rc rc = cff_program(&face->info, *gid, visits, &bounds);
+    if (rc != FONT_OK) return rc;
+    return bounds.min_x < bounds.max_x && bounds.min_y < bounds.max_y ? FONT_OK : FONT_MISSING;
 }
 
 font_rc font_face_validate(font_face *out, font_bytes b, uint32_t index, work_ctx *worker)
@@ -363,7 +380,7 @@ font_rc font_face_validate(font_face *out, font_bytes b, uint32_t index, work_ct
         (glyf.data != NULL) != (loca.data != NULL)) return FONT_INVALID;
     font_face candidate = {.bytes = b, .index = index};
     stbtt_fontinfo *info = &candidate.info;
-    if (!cmap_validate(cmap, ng, &candidate.cmap)) return FONT_INVALID;
+    if (!cmap_validate(cmap, &candidate.cmap)) return FONT_INVALID;
     /* Set only the donor fields used by the admitted primitives. In
      * particular, CFF ranges carry their actual lengths. */
     info->data = (uint8_t *)b.data;
@@ -394,10 +411,17 @@ font_rc font_face_validate(font_face *out, font_bytes b, uint32_t index, work_ct
     } else {
         if (!cff_validate(info, cff.data, cff.len, ng, worker))
             return worker && work_should_stop(worker) ? FONT_CANCELLED : FONT_INVALID;
+        /* Review census over 554 CFF faces: at most 3.09 interpreter
+         * visits per byte. Allow eight per byte plus one donor glyph grant. */
+        uint64_t remaining = 8 * (uint64_t)cff.len + FONT_CFF_LOAD_VISITS;
         for (uint32_t g = 0; g < ng; ++g) {
             if (worker && work_should_stop(worker)) return FONT_CANCELLED;
-            font_rc rc = cff_program(info, g);
+            size_t grant = remaining < FONT_CFF_LOAD_VISITS ? (size_t)remaining : FONT_CFF_LOAD_VISITS;
+            size_t left = grant;
+            stbtt__csctx bounds = STBTT__CSCTX_INIT(1);
+            font_rc rc = cff_program(info, g, &left, &bounds);
             if (rc != FONT_OK) return rc;
+            remaining -= grant - left;
         }
     }
     (void)font_gsub_parse(&candidate.gsub, sfnt_table(b, start, "GSUB"), worker);
@@ -546,7 +570,7 @@ static int clip(int v, int bound)
     return v < 0 ? 0 : v > bound ? bound : v;
 }
 
-static void font_draw(const font_face *f, uint32_t gid, const font_cell *cell,
+static bool font_draw(const font_face *f, uint32_t gid, const font_cell *cell,
                       uint8_t *tile, int width, size_t stride, font_stb_ctx *ctx,
                       font_metric *metric)
 {
@@ -585,12 +609,12 @@ static void font_draw(const font_face *f, uint32_t gid, const font_cell *cell,
     int ascent = (int)cell->ascent, height = (int)cell->height;
     int x = clip(left, width), y = clip(top + ascent, height);
     int w = clip(right, width) - x, h = clip(bottom + ascent, height) - y;
-    if (!count || w <= 0 || h <= 0) return;
+    if (!count || w <= 0 || h <= 0) return false;
 
     int contours = 0;
     for (int i = 0; i < count; ++i)
         if (vertices[i].type == STBTT_vmove) ++contours;
-    if (!contours) return;
+    if (!contours) return false;
     int *lengths = font_stb_alloc((size_t)contours * sizeof *lengths, ctx);
     ctx->point_capacity = (ctx->arena->size - ctx->arena->used) / sizeof(stbtt__point);
     float flatness = 0.35f / f->scale; /* Signed bakes use the donor's 0.35 px. */
@@ -602,12 +626,16 @@ static void font_draw(const font_face *f, uint32_t gid, const font_cell *cell,
     stbtt__bitmap bitmap = {w, h, w, pixels};
     stbtt__rasterize(&bitmap, flat, lengths, contours, f->scale, f->scale,
                     0, 0, x, y - ascent, 1, ctx);
+    bool ink = false;
     for (int row = 0; row < h; ++row) {
         uint8_t *dst = tile + (size_t)(y + row) * stride + (size_t)x;
         const uint8_t *src = pixels + (size_t)row * (size_t)w;
-        for (int i = 0; i < w; ++i)
+        for (int i = 0; i < w; ++i) {
             if (src[i] > dst[i]) dst[i] = src[i];
+            ink |= src[i] != 0;
+        }
     }
+    return ink;
 }
 
 font_rc font_face_draw(const font_face *f, uint32_t gid, const font_cell *cell,
@@ -621,7 +649,8 @@ font_rc font_face_draw(const font_face *f, uint32_t gid, const font_cell *cell,
     int jumped = setjmp(ctx.fail);
     if (!jumped) {
         font_stb_current = &ctx;
-        font_draw(f, gid, cell, tile, (int)width, stride, &ctx, metric);
+        bool ink = font_draw(f, gid, cell, tile, (int)width, stride, &ctx, metric);
+        if (!ink && f->color) jumped = FONT_EMPTY;
     }
     font_stb_current = NULL;
     base_arena_reset_to_mark(scratch, mark);

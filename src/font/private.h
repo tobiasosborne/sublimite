@@ -37,6 +37,7 @@ struct font_family {
 
 font_rc font_face_validate(font_face *, font_bytes, uint32_t index, work_ctx *);
 uint32_t font_face_glyph(const font_face *, uint32_t cp);
+font_rc font_face_text_glyph(const font_face *, uint32_t cp, size_t *visits, uint32_t *gid);
 
 font_rc font_face_size(font_face *, uint32_t px, font_sizing);
 font_rc font_face_cell(const font_face *, font_cell *);
@@ -55,7 +56,7 @@ bool font_index(font_bytes decimal, uint32_t *);
 
 typedef struct font_art {
     const font_face *face;
-    uint32_t gid;
+    uint32_t gid, cp;
 } font_art;
 
 typedef struct font_plan {

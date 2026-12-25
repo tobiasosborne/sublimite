@@ -83,6 +83,47 @@ static uint32_t table(const uint8_t *ttf, const char tag[4])
     return 0;
 }
 
+static void cmap_sentinel(base_arena *bank)
+{
+    font_bytes pinned = font_embedded_data();
+    uint8_t *copy = malloc(pinned.len);
+    assert(copy);
+    memcpy(copy, pinned.data, pinned.len);
+    uint8_t *cmap = copy + table(copy, "cmap");
+    uint8_t *sentinel = NULL;
+    for (size_t i = 0; i < u16(cmap + 2); ++i) {
+        uint8_t *entry = cmap + 4 + 8 * i;
+        uint8_t *map = cmap + u32(entry + 4);
+        if (u16(map) == 4) sentinel = map;
+        /* Select the pinned BMP map, which normally has a format 12 peer. */
+        if (u16(map) == 12) entry[1] = 1;
+    }
+    assert(sentinel);
+    uint32_t segments = u16(sentinel + 6) / 2;
+    uint8_t *delta = sentinel + 16 + 6 * segments - 2;
+    uint8_t *offset = delta + 2 * segments;
+    delta[0] = 0x80;
+    delta[1] = 1;
+    char path[128]; /* Fixed prefix plus decimal pid. */
+    int count = snprintf(path, sizeof path, "build/font-cmap-sentinel-%ld.ttf", (long)getpid());
+    assert(count > 0 && (size_t)count < sizeof path);
+    font_request req = {.file = {(const uint8_t *)path, (size_t)count}, .px = 16};
+    size_t mark = base_arena_mark(bank);
+    for (size_t variant = 0; variant < 2; ++variant) {
+        if (variant) offset[0] = offset[1] = 0xff;
+        FILE *f = fopen(path, "wb");
+        assert(f && fwrite(copy, 1, pinned.len, f) == pinned.len && fclose(f) == 0);
+        font_family *out;
+        font_notice notice;
+        font_rc rc = font_prepare(bank, &req, &room, NULL, &out, &notice);
+        assert(unlink(path) == 0);
+        assert(rc == FONT_OK && notice.primary == FONT_OK);
+        base_arena_reset_to_mark(bank, mark);
+    }
+    free(copy);
+    puts("font_selection: both OpenType U+FFFF sentinel spellings admit the primary");
+}
+
 static void blank_question(base_arena *bank)
 {
     font_bytes pinned = font_embedded_data();
@@ -157,6 +198,7 @@ int main(void)
     /* The face grant, two sheet buffers and the outline scratch fit in 1 MiB. */
     assert(base_arena_init(&bank, 1u << 20) == 0);
     test_prepare(&bank);
+    cmap_sentinel(&bank);
     blank_question(&bank);
     base_arena_free(&bank);
 }

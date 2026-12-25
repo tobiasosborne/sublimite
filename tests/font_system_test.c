@@ -2,6 +2,7 @@
 #include <assert.h>
 #include <errno.h>
 #include <spawn.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -180,6 +181,93 @@ static void write32(uint8_t *p, uint32_t n)
     for (size_t i = 0; i < 4; ++i) p[i] = (uint8_t)(n >> (24u - 8u * i));
 }
 
+static void color_fallback(base_arena *bank, base_arena *scratch, const char *root)
+{
+    enum { NOTO_BYTES = 1982596 };
+    FILE *fixture = fopen(NOTO, "rb");
+    uint8_t *data = malloc(NOTO_BYTES);
+    assert(data && fixture && fread(data, 1, NOTO_BYTES, fixture) == NOTO_BYTES);
+    assert(fclose(fixture) == 0);
+    font_face face;
+    assert(font_face_validate(&face, (font_bytes){data, NOTO_BYTES}, 0, NULL) == FONT_OK);
+    uint32_t glyph = font_face_glyph(&face, 0x1f600);
+    assert(glyph);
+    const uint8_t *loca = data + face.info.loca;
+    size_t at = (size_t)face.info.glyf + (face.info.indexToLocFormat ?
+        read32(loca + 4 * glyph) :
+        2u * ((uint32_t)loca[2 * glyph] * 256u + loca[2 * glyph + 1]));
+    data[at] = data[at + 1] = 0; /* Keep the cmap hit but remove its outline. */
+    uint32_t layer = font_face_glyph(&face, 0x1f601);
+    assert(layer);
+    /* Reuse space from name and post to give the now-inkless glyph a
+     * monochrome layer with one CPAL color. OpenType COLR v0: one base
+     * record at byte 14, one layer at byte 20. CPAL v0: one BGRA entry. */
+    const uint8_t colr[] = {
+        0, 0, 0, 1, 0, 0, 0, 14, 0, 0, 0, 20, 0, 1,
+        (uint8_t)(glyph >> 8), (uint8_t)glyph, 0, 0, 0, 1,
+        (uint8_t)(layer >> 8), (uint8_t)layer, 0, 0,
+    };
+    const uint8_t cpal[] = {
+        0, 0, 0, 1, 0, 1, 0, 1, 0, 0, 0, 14, 0, 0, 0x00, 0x9f, 0xff, 0xff,
+    };
+    unsigned tables = (unsigned)data[4] * 256u + data[5];
+    bool palette = false, layers = false;
+    for (size_t i = 0; i < tables; ++i) {
+        uint8_t *entry = data + 12 + 16 * i;
+        if (!memcmp(entry, "name", 4)) {
+            assert(read32(entry + 12) >= sizeof colr);
+            memcpy(data + read32(entry + 8), colr, sizeof colr);
+            memcpy(entry, "COLR", 4);
+            write32(entry + 12, sizeof colr);
+            layers = true;
+        } else if (!memcmp(entry, "post", 4)) {
+            assert(read32(entry + 12) >= sizeof cpal);
+            memcpy(data + read32(entry + 8), cpal, sizeof cpal);
+            memcpy(entry, "CPAL", 4);
+            write32(entry + 12, sizeof cpal);
+            palette = true;
+        }
+    }
+    assert(layers && palette);
+    char path[OS_NAME_MAX], chain[OS_PATH_MAX];
+    int n = snprintf(path, sizeof path, "%s/color.ttf", root);
+    assert(n > 0 && (size_t)n < sizeof path);
+    FILE *color = fopen(path, "wb");
+    assert(color && fwrite(data, 1, NOTO_BYTES, color) == NOTO_BYTES && fclose(color) == 0);
+    free(data);
+    n = snprintf(chain, sizeof chain, "file:%s\nfile:" NOTO, path);
+    assert(n > 0 && (size_t)n < sizeof chain);
+    font_request req = {.px = 15, .fallback_chain = {(const uint8_t *)chain, (size_t)n}};
+    font_limits limits = {3, 2 * NOTO_BYTES, 1u << 16, 8, 512, 32768, 16, 30};
+    font_notice notice;
+    font_family *family;
+    base_arena_reset_to_mark(bank, 0);
+    font_rc rc = font_prepare(bank, &req, &limits, NULL, &family, &notice);
+    assert(unlink(path) == 0);
+    assert(rc == FONT_OK && !notice.skipped_fallbacks && family->count == 3 && family->faces[1].color);
+    const font_key text = {BYTES("😀︎"), 2, FONT_TEXT};
+    uint8_t tile[2 * 16 * 30]; /* Both spans of the larger signed bake. */
+    size_t stride = 2 * font_ascii(family)->cell.width;
+    assert(font_compose(scratch, family, text, tile, stride, sizeof tile) == FONT_OK);
+    font_plan plan;
+    size_t visits = limits.max_shape_visits;
+    const font_key with_outline = {BYTES("😁︎"), 2, FONT_TEXT};
+    assert(font_plan_key(family, with_outline, &visits, &plan) == FONT_OK);
+    assert(plan.glyphs[0].face == family->faces + 1);
+    puts("font_system: color-only glyph yields to the next text outline");
+}
+
+static void inherited_sigchld(void)
+{
+    /* The isolated Fontconfig config in the test owns this one known family. */
+    struct sigaction action = {.sa_handler = SIG_IGN};
+    assert(sigemptyset(&action.sa_mask) == 0);
+    assert(sigaction(SIGCHLD, &action, NULL) == 0);
+    font_match match;
+    assert(font_match_family((font_bytes)BYTES("Noto Emoji"), NULL, &match) == FONT_OK);
+    assert(strstr(match.path, NOTO));
+}
+
 static void ordered_indices(base_arena *bank, const char *root)
 {
     /* A TTC 1.0 header with two indices into the same validated Noto bytes.
@@ -229,15 +317,22 @@ static void ordered_indices(base_arena *bank, const char *root)
     puts("font_system: TTC indices share bytes and retain declaration order");
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
     char root[] = "build/font-system-XXXXXX", config[OS_PATH_MAX];
     setup_config(root, config, sizeof config);
+    if (argc == 2 && !strcmp(argv[1], "sigchld")) {
+        inherited_sigchld();
+        return 0;
+    }
+    assert(argc == 1);
     base_arena bank, scratch;
     assert(base_arena_init(&bank, 4u << 20) == 0); /* One Noto face plus metadata and scratch. */
     assert(base_arena_init(&scratch, 1u << 16) == 0);
     status_test(&bank, &scratch);
     ordered_indices(&bank, root);
+    color_fallback(&bank, &scratch, root);
+    inherited_sigchld();
     base_arena_free(&scratch);
     base_arena_free(&bank);
 }

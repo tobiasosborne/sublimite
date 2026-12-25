@@ -121,13 +121,13 @@ static bool font_cell_fits(const font_cell *c, const font_limits *limits)
         c->height <= SIZE_MAX / FONT_ASCII_COUNT / c->width;
 }
 
-static void markers(font_sheet *s, uint8_t *r8, font_metric *metrics, uint8_t *mark)
+static void markers(font_cell c, uint8_t *r8, size_t stride,
+                    font_metric *metrics, uint8_t *mark, font_bytes out[2])
 {
-    font_cell c = s->cell;
     size_t width = c.width, len = width * c.height;
     bool ink = false;
     for (size_t y = 0; y < c.height; ++y) {
-        const uint8_t *row = s->r8.data + y * s->stride + ('?' - FONT_ASCII_FIRST) * width;
+        const uint8_t *row = r8 + y * stride + ('?' - FONT_ASCII_FIRST) * width;
         memcpy(mark + y * width, row, width);
         for (size_t x = 0; x < width; ++x) ink |= row[x] != 0;
     }
@@ -144,7 +144,7 @@ static void markers(font_sheet *s, uint8_t *r8, font_metric *metrics, uint8_t *m
         if (!ink) mark[(c.height / 2) * width + width / 2] = UINT8_MAX;
         uint32_t left = c.width, right = 0, top = c.height, bottom = 0;
         for (uint32_t y = 0; y < c.height; ++y) {
-            uint8_t *row = r8 + (size_t)y * s->stride + ('?' - FONT_ASCII_FIRST) * width;
+            uint8_t *row = r8 + (size_t)y * stride + ('?' - FONT_ASCII_FIRST) * width;
             memcpy(row, mark + y * width, width);
             for (uint32_t x = 0; x < c.width; ++x) {
                 if (!row[x]) continue;
@@ -162,8 +162,8 @@ static void markers(font_sheet *s, uint8_t *r8, font_metric *metrics, uint8_t *m
     memset(mark + len, 0, 2 * len);
     for (size_t y = 0; y < c.height; ++y)
         memcpy(mark + len + y * 2 * width, mark + y * width, width);
-    s->marker_r8[0] = (font_bytes){mark, len};
-    s->marker_r8[1] = (font_bytes){mark + len, 2 * len};
+    out[0] = (font_bytes){mark, len};
+    out[1] = (font_bytes){mark + len, 2 * len};
 }
 
 static font_rc font_sheet_make(base_arena *bank, font_family *family,
@@ -194,11 +194,11 @@ static font_rc font_sheet_make(base_arena *bank, font_family *family,
         font_draw_budget budget = {lim->max_outlines, lim->max_edges, lim->max_shape_visits};
         font_rc rc = font_face_draw(primary, font_face_glyph(primary, FONT_ASCII_FIRST + i),
             &c, r8 + (size_t)i * c.width, c.width, stride, &scratch, &budget, metrics + i);
-        if (rc != FONT_OK) return rc;
+        if (rc != FONT_OK && rc != FONT_EMPTY) return rc;
     }
     family->sheet = (font_sheet){.r8 = {r8, len}, .stride = stride,
                                  .px = px, .cell = c, .ascii_metrics = metrics};
-    markers(&family->sheet, r8, metrics, mark);
+    markers(c, r8, stride, metrics, mark, family->sheet.marker_r8);
     return FONT_OK;
 }
 
@@ -207,11 +207,10 @@ static font_rc font_add(base_arena *bank, font_family *family, const font_match 
 {
     size_t entry = base_arena_mark(bank);
     font_bytes bytes = font_embedded_data();
-    font_rc rc = FONT_OK;
     bool resident = false;
     uint32_t index = match ? match->index : 0;
     if (match) {
-        rc = font_load_file(bank, family, match, worker, &bytes, &resident);
+        font_rc rc = font_load_file(bank, family, match, worker, &bytes, &resident);
         if (rc != FONT_OK) return rc;
         if (resident) {
             for (size_t i = 0; i < family->count; ++i)
@@ -221,7 +220,7 @@ static font_rc font_add(base_arena *bank, font_family *family, const font_match 
         }
     }
     font_face face;
-    if (rc == FONT_OK) rc = font_face_validate(&face, bytes, index, worker);
+    font_rc rc = font_face_validate(&face, bytes, index, worker);
     if (rc == FONT_OK) rc = font_face_size(&face, px, family->sizing);
     if (rc == FONT_OK && primary) {
         font_cell cell;
@@ -357,7 +356,7 @@ font_rc font_resolve(base_arena *bank, const font_family *loaded, font_key key,
          * These records are private until the successful snapshot commit. */
         size_t i = 0;
         while (i < attempts && tried[i] != plan.query) ++i;
-        if (i < attempts || attempts == FONT_KEY_MAX_BYTES) {
+        if (i < attempts) {
             rc = FONT_MISSING;
             break;
         }

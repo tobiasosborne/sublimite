@@ -53,18 +53,23 @@ static size_t shape(const font_face *face, font_key key, size_t *visits,
         }
         bool omit = gid == vs15 || gid == vs16;
         for (size_t j = 0; j < sizeof tones / sizeof *tones; ++j) omit |= gid == tones[j];
-        if (!omit) out[n++] = (font_art){face, gid};
+        if (!omit) out[n++] = (font_art){.face = face, .gid = gid};
     }
     return n;
 }
 
-static font_art text_art(const font_family *family, uint32_t cp)
+static font_rc text_art(const font_family *family, uint32_t cp, size_t start,
+                        size_t *visits, font_art *out)
 {
-    for (size_t i = 0; i < family->count; ++i) {
-        uint32_t gid = font_face_glyph(family->faces + i, cp);
-        if (gid) return (font_art){family->faces + i, gid};
+    for (size_t i = start; i < family->count; ++i) {
+        const font_face *face = family->faces + i;
+        uint32_t gid;
+        font_rc rc = font_face_text_glyph(face, cp, visits, &gid);
+        if (rc == FONT_MISSING) continue;
+        if (rc == FONT_OK) *out = (font_art){face, gid, cp};
+        return rc;
     }
-    return (font_art){0};
+    return FONT_MISSING;
 }
 
 font_rc font_plan_key(const font_family *family, font_key key, size_t *visits, font_plan *plan)
@@ -90,12 +95,13 @@ font_rc font_plan_key(const font_family *family, font_key key, size_t *visits, f
     if (!count) return FONT_EMPTY;
     if (key.presentation == FONT_TEXT) {
         for (size_t i = 0; i < count; ++i) {
-            font_art glyph = text_art(family, cp[i]);
-            if (!glyph.gid) {
+            font_rc rc = text_art(family, cp[i], 0, visits, plan->glyphs + plan->count);
+            if (rc == FONT_MISSING) {
                 plan->query = cp[i];
                 return FONT_NEED_FACE;
             }
-            plan->glyphs[plan->count++] = glyph;
+            if (rc != FONT_OK) return rc;
+            ++plan->count;
         }
         return FONT_OK;
     }
@@ -116,7 +122,7 @@ font_rc font_plan_key(const font_family *family, font_key key, size_t *visits, f
         for (; j < count; ++j) {
             uint32_t glyph = font_face_glyph(face, cp[j]);
             if (!glyph) break;
-            plan->glyphs[j] = (font_art){face, glyph};
+            plan->glyphs[j] = (font_art){.face = face, .gid = glyph};
         }
         if (j == count) {
             plan->count = count;
@@ -161,8 +167,17 @@ font_rc font_compose(base_arena *scratch, const font_family *family, font_key ke
     for (size_t y = 0; y < c.height; ++y) memset(tile + y * stride, 0, width);
     for (size_t i = 0; i < plan.count; ++i) {
         font_art glyph = plan.glyphs[i];
-        rc = font_face_draw(glyph.face, glyph.gid, &c, tile, width, stride, &draw, &budget, NULL);
-        if (rc != FONT_OK) return rc;
+        for (;;) {
+            rc = font_face_draw(glyph.face, glyph.gid, &c, tile, width, stride, &draw, &budget, NULL);
+            if (rc == FONT_OK) break;
+            if (rc != FONT_EMPTY) return rc;
+            /* A colour face can have a base outline yet rasterize to no
+             * coverage. Continue after it, with the original work budget. */
+            size_t start = (size_t)(glyph.face - family->faces) + 1;
+            rc = text_art(family, glyph.cp, start, &budget.visits, &glyph);
+            if (rc == FONT_MISSING) break;
+            if (rc != FONT_OK) return rc;
+        }
     }
     for (size_t y = 0; y < c.height; ++y)
         for (size_t x = 0; x < width; ++x)

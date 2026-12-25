@@ -94,10 +94,85 @@ static void cff(void)
     puts("font_bounds: plain and CID CFF table and INDEX bounds");
 }
 
+static void cff_face_visits(void)
+{
+    /* Largest CFF INDEX count. Every glyph invokes one short, identical
+     * master. The two samples straddle the proportional budget by a single
+     * extra zero-distance move in the master. */
+    const uint32_t glyphs = UINT16_MAX;
+    uint8_t seed[4096];
+    cffseed_layout layout;
+    size_t len = cffseed_build(seed, sizeof seed, 0, &layout);
+    assert(len && layout.cff_off + layout.cff_len == len);
+    size_t cap = len + (size_t)glyphs * 6 + 512;
+    uint8_t *bytes = calloc(cap, 1);
+    assert(bytes);
+    for (unsigned moves = 15; moves <= 16; ++moves) {
+        memcpy(bytes, seed, layout.cs_idx);
+        cffseed_w w = {bytes, layout.cs_idx, cap, 0};
+        size_t source = layout.cs_idx;
+        cs_w16(&w, glyphs);
+        cs_w8(&w, 3); /* The last offset is 1 + 3 × glyphs. */
+        for (uint32_t g = 0; g <= glyphs; ++g) {
+            uint32_t offset = 1u + 3u * g;
+            cs_w8(&w, offset >> 16);
+            cs_w16(&w, offset & 0xffffu);
+        }
+        for (uint32_t g = 0; g < glyphs; ++g) {
+            cs_w8(&w, 32);   /* Type 2 local subroutine 0 with bias 107. */
+            cs_w8(&w, 0x0a); /* callsubr */
+            cs_w8(&w, 0x0e); /* endchar */
+        }
+        /* The seed's last top-DICT operator sets the Private offset. */
+        big32_put(bytes + layout.cs_off_pos + 11, (uint32_t)(w.n - layout.cff_off));
+        cs_wb(&w, seed + layout.priv_pos, layout.subr_idx - layout.priv_pos);
+        cs_w16(&w, 1);
+        cs_w8(&w, 1);
+        cs_w8(&w, 1);
+        cs_w8(&w, 2u + 3u * moves);
+        for (unsigned i = 0; i < moves; ++i) {
+            cs_w8(&w, 139);
+            cs_w8(&w, 139);
+            cs_w8(&w, 0x15); /* rmoveto (zero, zero) */
+        }
+        cs_w8(&w, 0x0b); /* return */
+        assert(!w.bad && source == big32(bytes + layout.cs_off_pos) + layout.cff_off);
+        uint32_t cff_len = (uint32_t)(w.n - layout.cff_off);
+        big32_put(bytes + layout.rec_cff + 12, cff_len);
+        size_t maxp = big32(bytes + record((font_bytes){bytes, w.n}, "maxp") + 8);
+        bytes[maxp + 4] = bytes[maxp + 5] = 0xff;
+
+        /* One long hmetric and glyphs-1 bearings fit in a separate extent
+         * after CFF. The load test never sizes or draws this face. */
+        size_t hr = record((font_bytes){bytes, w.n}, "hmtx");
+        size_t hhea = big32(bytes + record((font_bytes){bytes, w.n}, "hhea") + 8);
+        bytes[hhea + 35] = 1;
+        size_t hmtx = 4u + 2u * (glyphs - 1u);
+        uint8_t *full = realloc(bytes, w.n + hmtx);
+        assert(full);
+        bytes = full;
+        memset(bytes + w.n, 0, hmtx);
+        big32_put(bytes + hr + 8, (uint32_t)w.n);
+        big32_put(bytes + hr + 12, (uint32_t)hmtx);
+
+        uint64_t visits = (uint64_t)glyphs * (4u + 3u * moves);
+        uint64_t ceiling = 8u * (uint64_t)cff_len + 100000u;
+        assert((moves == 15) == (visits <= ceiling));
+        font_face face;
+        font_rc rc = font_face_validate(&face, (font_bytes){bytes, w.n + hmtx}, 0, NULL);
+        printf("font_bounds: CFF face visits needed %llu, ceiling %llu, rc %d\n",
+               (unsigned long long)visits, (unsigned long long)ceiling, (int)rc);
+        fflush(stdout);
+        assert(rc == (visits <= ceiling ? FONT_OK : FONT_LIMIT));
+    }
+    free(bytes);
+}
+
 int main(void)
 {
     font_bytes raw = font_embedded_data();
     bounds(raw);
     collection(raw);
     cff();
+    cff_face_visits();
 }
