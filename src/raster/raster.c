@@ -15,10 +15,11 @@ typedef enum raster_control {
     RASTER_RUNNING, RASTER_STOPPING, RASTER_STOPPED, RASTER_EXIT
 } raster_control;
 
-/* One flight has three notices. An idle disconnect can add one LOST while
- * those are still queued. Render cannot admit another frame before it
- * consumes the preceding terminal notice. */
-enum { RASTER_FEEDBACK_CAP = 4, RASTER_WAKE = 0, RASTER_SOCKET = 1 };
+/* Five notices can wait: LOST of an idle epoch, the three of the next epoch's
+ * first frame, and its LOST. Render cannot admit another frame before it
+ * consumes the preceding terminal notice. The capacity divides 2^32, because
+ * the positions wrap. */
+enum { RASTER_FEEDBACK_CAP = 8, RASTER_WAKE = 0, RASTER_SOCKET = 1 };
 typedef struct raster_flight {
     render_frame_id id;
     uint64_t issue_ns, fence_ns;

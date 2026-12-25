@@ -29,10 +29,8 @@ wait for rendering. There are no UI X calls, worker pool, palette cache or strea
 
 ## Gates and open questions
 
-- `make check` returns 2 in `check-symbols`. The required public spelling and source module are explicit in the signed
-  render spec. `tools/check_symbols.py` currently classifies `render_driver_xshm` as a render-owned definition and rejects
-  the raster archive member. The exhibit is `build/raster-make-check.log`. The window factory encountered the equivalent
-  conflict for `plat_open` and has a narrow exception. The scope of this bead does not include editing that checker.
+- `render_driver_xshm` is the signed name of a function that raster defines. The symbol checker allows that one name
+  (4f681d20, with fixture cases).
 - A cold `xcb_connect` can block before libxcb exposes its descriptor. If the server is stopped after the window lease is
   bound and before raster connects, opening returns WAIT and a subsequent close still returns WAIT at the one-second
   handoff. Resuming Xvfb makes close complete. `build/raster-repro/opening_stop.c` reproduces this with a real SIGSTOP,
