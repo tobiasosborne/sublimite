@@ -1,0 +1,163 @@
+"""The landing run's own rules, without an editor: what is red, what is accepted, and what it stops.
+
+    env -u DISPLAY -u WAYLAND_DISPLAY python3 -B tests/drive/test_lane.py
+"""
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+import lane
+
+EXPECTED = {"arrow": ("v2-abc", "a picture a key")}
+FAULT = ("fault", "300 pictures: a picture a key")
+GOOD = {"arrow": FAULT, "save": ("ok", ""), 7: ("ok", "")}
+
+
+def judge(**changes):
+    results = {**GOOD, **{int(k[1:]) if k[1:].isdigit() else k: v for k, v in changes.items()}}
+    return lane.verdict({k: v for k, v in results.items() if v}, ["arrow", "save"], [7], EXPECTED)
+
+
+class Verdict(unittest.TestCase):
+    def red(self, wrong, *words):
+        self.assertEqual(len(wrong), 1, wrong)
+        for word in words:
+            self.assertIn(word, wrong[0])
+
+    def test_known_fault_is_accepted_and_named(self):
+        self.assertEqual(judge(), ([], ["arrow (v2-abc)"]))
+
+    def test_known_fault_that_passes_names_its_bead(self):
+        self.red(judge(arrow=("ok", ""))[0], "arrow", "PASSES", "v2-abc")
+
+    def test_known_fault_that_fails_otherwise(self):
+        self.red(judge(arrow=("fault", "the text is lost"))[0], "not as v2-abc says", "the text is lost")
+        self.red(judge(arrow=("error", "it crashed: a picture a key"))[0], "not as v2-abc says")
+
+    def test_other_failures(self):
+        self.red(judge(save=("fault", "wrong text"))[0], "save: fault: wrong text")
+        self.red(judge(s7=("harness", "Traceback"))[0], "seed 7: harness")
+
+    def test_missing(self):
+        for name in ("arrow", "save", "s7"):
+            self.red(judge(**{name: None})[0], "missing from the run")
+
+    def test_unknown_names(self):
+        self.red(judge(other=("ok", ""))[0], "other", "nobody asked")
+        self.red(lane.verdict({}, [], [], EXPECTED)[0], "no such scenario", "v2-abc")
+
+    def test_scenario_that_no_list_names(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "s.py"
+            path.write_text("def played(editor):\n    return None, []\n\ndef gone(editor):\n    return None, []\n\n"
+                            "def helper(editor):\n    editor.key('a')\n")
+            self.assertEqual(lane.unlisted(path, ["played"]), ["gone"])
+
+    def test_pictures_have_to_be_read(self):
+        self.assertEqual(lane.legible([{"looks": 10, "read": 4}]), [])
+        self.red(lane.legible([{"looks": 10, "read": 0}, {"looks": 10, "read": 1}]), "1 of 20")
+        self.red(lane.legible([]), "0 of 0")
+
+
+class Collect(unittest.TestCase):
+    def wrong(self, rows, status, wants=("a",)):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "r.json"
+            if rows is not None:
+                path.write_text(json.dumps(rows))
+            return lane.collect(lane.Job("job", list(wants), []), status, path)[2]
+
+    def test_results_and_status_agree(self):
+        self.assertEqual(self.wrong([["a", "ok", ""]], 0), [])
+        self.assertEqual(self.wrong([["a", "fault", "x"]], 1), [])
+        self.assertEqual(self.wrong([[3, None, "", {}]], 0, [3]), [])
+
+    def test_no_results(self):
+        self.assertIn("no results", self.wrong(None, 0)[0])
+
+    def test_contradictions(self):
+        self.assertIn("contradicts", self.wrong([["a", "ok", ""]], 1)[0])
+        self.assertIn("contradicts", self.wrong([["a", "fault", "x"]], 0)[0])
+        self.assertIn("contradicts", self.wrong([["a", "fault", "x"]], -9)[0])
+
+    def test_some_or_other_results(self):
+        self.assertIn("instead of", self.wrong([["a", "ok", ""]], 0, ["a", "b"])[0])
+        self.assertIn("instead of", self.wrong([["a", "ok", ""], ["a", "ok", ""]], 0)[0])
+
+
+class Run(unittest.TestCase):
+    def play(self, *codes, **limits):
+        """Runs shell lines as jobs: (runner, exit statuses, seconds)."""
+        runner, statuses = lane.Runner(parallel=2, **limits), {}
+        begun = time.monotonic()
+        runner.run([lane.Job(f"job{i}", [], ["sh", "-c", code]) for i, code in enumerate(codes)],
+                   lambda job, status: statuses.update({job.name: status}))
+        return runner, statuses, time.monotonic() - begun
+
+    def test_all_jobs_run_and_nothing_is_wrong(self):
+        runner, statuses, _ = self.play("exit 0", "exit 1", "exit 0")
+        self.assertEqual((runner.problems, statuses), ([], {"job0": 0, "job1": 1, "job2": 0}))
+
+    def test_bytes_are_counted_while_and_after_they_are_written(self):
+        for hold in ("", "; sleep 1"):
+            runner, _, _ = self.play(f"head -c 5000000 /dev/zero | cat > /dev/null{hold}")
+            self.assertEqual(runner.problems, [])
+            self.assertTrue(10_000_000 <= runner.bytes < 10_100_000, runner.bytes)   # head and cat, once each
+
+    def test_the_cap_stops_everything(self):
+        endless = "head -c 1G /dev/zero > /dev/null; sleep 60"
+        runner, statuses, took = self.play(endless, "sleep 60", "exit 0", cap=1 << 26)
+        self.assertIn("the cap is 64 MiB", runner.problems[0])
+        self.assertEqual(statuses, {})
+        self.assertLess(took, 15)
+        self.assertEqual(lane.descendants(os.getpid()), [])
+
+    def test_what_an_xvfb_noted_does_not_count(self):
+        with tempfile.TemporaryDirectory() as d:
+            served = Path(d) / "served"
+            runner, _, _ = self.play(f"head -c 5000000 /dev/zero > /dev/null; echo 5000000 > {served}", served=served)
+            self.assertLess(runner.bytes, 100_000)
+
+    def test_a_job_that_hangs(self):
+        runner, statuses, took = self.play("trap '' TERM; exec sleep 60", limit=1, patience=2)
+        self.assertEqual((runner.problems, statuses), (["job0: stopped after 1 s"], {}))
+        self.assertGreater(took, 1 + 2)             # SIGTERM first, so that a job can clean up
+        self.assertEqual(lane.descendants(os.getpid()), [])
+
+    def test_a_process_left_behind(self):
+        runner, statuses, _ = self.play("sleep 60 & exit 0")
+        self.assertEqual((runner.problems, statuses), (["job0 left behind: sleep"], {"job0": 0}))
+        self.assertEqual(lane.descendants(os.getpid()), [])
+
+
+class Environment(unittest.TestCase):
+    def begin(self, *more, **env):
+        with tempfile.TemporaryDirectory() as out:
+            ran = subprocess.run([sys.executable, "-B", lane.__file__, "--exe", "/bin/false", "--out", out, *more],
+                                 env={**os.environ, **env}, capture_output=True, text=True)
+        return ran.returncode, ran.stdout + ran.stderr
+
+    def test_a_missing_module_fails_with_its_name(self):
+        for module, package in lane.NEEDS.items():
+            with tempfile.TemporaryDirectory() as d:
+                (Path(d) / f"{module}.py").write_text(f'raise ImportError("no {module}")\n')
+                status, said = self.begin(PYTHONPATH=d)
+            self.assertEqual(status, 2, said)
+            self.assertIn(f"cannot run without {package}", said)
+
+    def test_the_persons_display_is_refused(self):
+        for env in ({"DISPLAY": ":0"}, {"WAYLAND_DISPLAY": "wayland-0"}):
+            status, said = self.begin(**env)
+            self.assertEqual(status, 2)
+            self.assertIn("refused", said)
+        self.assertEqual(self.begin("--displays", ":0-:9")[0], 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

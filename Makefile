@@ -5,7 +5,7 @@
 # vendor/ is imported). Register tests and fuzzers in tests/lanes.mk.
 #
 # Targets: all  check  check-lints  check-layers  check-san  check-law2
-#          check-contract  check-tsan  fuzz  fuzz-smoke  clean
+#          check-contract  check-run  check-drive  check-tsan  fuzz  fuzz-smoke  clean
 #          contract-gate  contract-reds (oracle-driven; not part of check)
 #
 # Independent objects use the available CPUs; an explicit make -j still wins.
@@ -318,6 +318,16 @@ check-run: $(EDIT_BIN) $(B)/preview_run $(B)/preview_run_fault.so $(B)/preview_r
 	for part in 0 1 2; do $$run $$part/3 & pids="$$pids $$!"; done; \
 	for p in $$pids; do wait $$p || bad=1; done; \
 	$$run alone || bad=1; exit $$bad
+# The same binary under a keyboard, a mouse and another program that changes its
+# files: every scenario of tests/drive and the fixed random sessions (v2-p00).
+# Needs python3-xlib, numpy and PIL; fails without them.
+DRIVE_DISPLAYS ?= :360-:379
+DRIVE_JOBS ?= 4
+DRIVE_RUN = env -u DISPLAY -u WAYLAND_DISPLAY python3 -B
+.PHONY: check-drive
+check-drive: $(EDIT_BIN)
+	$(DRIVE_RUN) tests/drive/test_lane.py
+	$(DRIVE_RUN) tests/drive/lane.py --exe $(EDIT_BIN) --displays $(DRIVE_DISPLAYS) --jobs $(DRIVE_JOBS) --out $(B)/drive/lane
 $(B)/preview_run: tests/preview_run.c $(call libs_of,rel,L0) | $(B)
 	$(CC_RELEASE) $(WARN) $(REL_F) -Isrc $< $(call libs_of,rel,L0) -pthread -lxcb -ldl -lm -o $@
 $(B)/preview_run_fault.so: tests/preview_run_fault.c | $(B)
@@ -401,6 +411,7 @@ check:
 	@$(MAKE) --no-print-directory check-law2
 	@$(MAKE) --no-print-directory check-contract
 	@$(MAKE) --no-print-directory check-run
+	@$(MAKE) --no-print-directory check-drive
 	@echo "check: ok"
 
 # Contract self-tests that need no oracle (docs/decisions/v2-he7.16.md): the runner's own
