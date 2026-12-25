@@ -351,6 +351,7 @@ check-contract-navigation: $(B)/xdriver
 check-lints: check-layout check-includes
 	python3 tools/check_isolation.py
 	python3 -B tests/isolation/run.py --build-dir "$(B)"
+	python3 -B tests/beads/run.py
 	TMPDIR="$(abspath $(B))" python3 tests/lint/run.py
 	python3 tests/lanes/run.py --build-dir "$(B)"
 
