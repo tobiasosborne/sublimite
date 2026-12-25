@@ -1,0 +1,1332 @@
+/* L2 journal writer (A28, A35; docs/decisions/v2-0fv.28.md). The UI thread
+ * owns everything here except a job lent to a worker, from its submission to
+ * the delivery that names it. Every record of the named image goes through
+ * issue() and its bytes through write_frame(): one record, one attempt. */
+#include "journal/writer.h"
+#include "trace/trace.h"
+
+#include <string.h>
+
+/* ---- sizes ---- */
+
+/* (P) The most entries a TABS record can name (journal.h section 6): no
+ * session image can carry more buffers. Sources, live commands and cutoffs
+ * share the bound: each belongs to a buffer. Storage is reserved address
+ * space, backed on first touch. */
+#define OWNERS_MAX (((size_t)JOURNAL_MAX_RECORD_BYTES - 40u) / JOURNAL_TABS_ENTRY_BYTES)
+/* (P) Per buffer a command, a checkpoint, a control record and a barrier. */
+#define REQUESTS_MAX (4u * OWNERS_MAX)
+/* (P) A payload window holds what one wire page leaves beside the header. */
+#define WINDOW_BYTES (JOURNAL_PAGE_BYTES - JOURNAL_HEADER_BYTES)
+/* (G) One worker job reads one piece chunk of text: a page-sized literal per
+ * wire page of it (P: 65,536 / 4,096 = 16). Bounds the memory a checkpoint
+ * lends and the work a superseded one still finishes. */
+#define BATCH (PIECE_CHUNK / JOURNAL_PAGE_BYTES)
+/* (P) d + P with d just under the header (section 4). */
+#define PAD_MAX (JOURNAL_PAGE_BYTES + JOURNAL_HEADER_BYTES - 1u)
+#define TARGET_MAX (60u + JOURNAL_PATH_MAX_BYTES)       /* (P) section 6 */
+#define GENERATION_MAX (72u + JOURNAL_PATH_MAX_BYTES)   /* (P) section 6 */
+#define JOURNAL_MAIL UINT32_C(0x4a524e4c)               /* "JRNL" */
+
+/* ---- the ledger ----
+ * Capacity promised and not yet spent. Free capacity is what the limits leave
+ * after the image and every promise, so a promise can always be kept. */
+typedef struct claim {
+    uint64_t bytes, sequences;
+    size_t requests;
+} claim;
+
+struct journal_request {
+    journal *j;
+    uint32_t refs;          /* the caller's and the pending effect's */
+    journal_result result;
+    /* a barrier waiting in journal.syncs */
+    uint64_t required_end;
+    claim seal;
+    journal_request *next;
+};
+
+/* Ordered by id: ids are allocated upward and never retired. */
+typedef struct owner {
+    uint64_t id;
+    journal_position boundary;      /* last complete text boundary */
+    uint64_t by_reference;          /* last boundary that needs a source */
+    uint64_t binding, saved;        /* last independent decisions */
+    uint64_t origin_key;
+    struct journal_command *command;
+    struct checkpoint *checkpoint;  /* the producer with write authority */
+} owner;
+
+typedef enum source_state {
+    SOURCE_CLAIMED,     /* a capture's fresh key, no declaration yet */
+    SOURCE_DECLARING,   /* declaration issued, not visible */
+    SOURCE_STAGED,      /* installed declaration awaiting FINISHED */
+    SOURCE_ACTIVE,
+    SOURCE_ABANDONED
+} source_state;
+typedef struct source {
+    journal_generation decl;        /* flags are the live restore policy */
+    source_state state;
+} source;
+
+struct journal_command {
+    journal *j;
+    owner *who;
+    claim claim;
+    uint64_t members, member_bytes; /* unconsumed */
+    size_t largest;                 /* payload of the largest funded frame */
+    journal_record_type final_type;
+    size_t final_len;
+    /* Every generation referred to lies in this range; empty when low > high. */
+    uint64_t low, high;
+    journal_request *request;
+    journal_command *prev, *next;
+    uint8_t window[WINDOW_BYTES];
+};
+
+/* The producer's one axis: whose move it is and what it writes next. */
+typedef enum checkpoint_state {
+    CHECKPOINT_DESCRIPTOR,  /* ready */
+    CHECKPOINT_UNSUBMITTED, /* the pool refused the next batch */
+    CHECKPOINT_READING,     /* a worker holds the batch */
+    CHECKPOINT_SLICES,      /* ready */
+    CHECKPOINT_TARGET,      /* ready */
+    CHECKPOINT_COMMIT,      /* ready */
+    CHECKPOINT_REVOKED      /* authority gone, a worker still holds the batch */
+} checkpoint_state;
+/* Worker-private between submission and delivery: a delivery refused by a
+ * full mailbox is repeated, not the work. */
+typedef enum job_phase { JOB_RUN, JOB_DELIVER } job_phase;
+
+typedef struct checkpoint {
+    journal *j;
+    owner *who;
+    checkpoint_state state;
+    journal_err ending;             /* REVOKED: the status to report */
+    journal_request *request;
+    claim claim;
+    struct checkpoint *prev, *next; /* service order, authorized only */
+    uint64_t begin;
+    journal_checkpoint descriptor;
+    size_t target_len;              /* 0: none, or omitted as obsolete */
+    size_t next_slice;
+    /* the job */
+    piece_snapshot *text;
+    piece_validate_fn validate;
+    void *ctx;
+    job_phase phase;
+    uint64_t offset;                /* of the batch in the text */
+    size_t slices;
+    bool trusted;                   /* worker's verdict on the source */
+    uint8_t target[TARGET_MAX];
+    uint8_t batch[BATCH][WINDOW_BYTES];
+} checkpoint;
+
+typedef enum cutoff_phase {
+    CUTOFF_CAPTURED, CUTOFF_PREPARED, CUTOFF_DECLARED, CUTOFF_TERMINAL
+} cutoff_phase;
+struct journal_cutoff {
+    journal *j;
+    owner *who;
+    cutoff_phase phase;
+    uint64_t key;                   /* also the token */
+    uint64_t sequence;              /* s */
+    claim claim;
+    uint32_t seals;                 /* barriers still funded in claim */
+    journal_cutoff *prev, *next;
+};
+
+/* A sealed end is final: records that follow a torn PAD or a full pool wait
+ * for the next barrier, so one PAD per request is all a seal can cost. */
+typedef enum barrier_state {
+    BARRIER_IDLE,
+    BARRIER_SEALED,     /* submitted.file_end is chosen, no job yet */
+    BARRIER_REFUSED,    /* the same, and the pool was full */
+    BARRIER_RUNNING
+} barrier_state;
+typedef struct barrier {
+    journal *j;
+    os_file file;
+    job_phase phase;
+    journal_position submitted;
+    /* the worker's receipt */
+    os_err err;
+    os_identity inode;
+} barrier;
+
+/* The frame in journal.frame and what its complete write means. */
+typedef struct effect {
+    journal_record_type type;
+    owner *who;
+    size_t length;
+    journal_position at;
+    bool by_reference;
+    journal_request *request;
+} effect;
+/* Two failures that can coexist and are repaired separately. */
+typedef enum append_state { APPEND_CLEAR, APPEND_HELD } append_state;
+typedef enum writeback_state { WRITEBACK_INTACT, WRITEBACK_LOST } writeback_state;
+
+struct journal {
+    base_arena memory;              /* this struct, frame and scratch */
+    base_arena owner_table, source_table, locations;
+    size_t owners, sources;
+    base_pool requests, commands, checkpoints, cutoffs;
+    work_pool *pool;
+    os_file image;
+    os_identity inode;
+    uint64_t byte_limit;
+    uint64_t generation_high_water, buffer_high_water;
+    journal_position end;           /* where the next record goes */
+    journal_position durable;
+    claim reserved;
+    uint8_t *frame, *scratch;
+    effect effect;
+    append_state append;
+    writeback_state writeback;
+    barrier_state barrier_state;
+    barrier barrier;
+    journal_request *syncs;         /* admitted barriers, oldest first */
+    journal_command *live_commands;
+    journal_cutoff *live_cutoffs;
+    checkpoint *ready_first, *ready_last;
+    journal_append_cost cost;
+};
+
+#define LIST_PUSH(head, n) do { \
+        (n)->prev = NULL; \
+        (n)->next = (head); \
+        if (head) { (head)->prev = (n); } \
+        (head) = (n); \
+    } while (0)
+#define LIST_REMOVE(head, n) do { \
+        if ((n)->prev) { (n)->prev->next = (n)->next; } else { (head) = (n)->next; } \
+        if ((n)->next) { (n)->next->prev = (n)->prev; } \
+    } while (0)
+
+static void put64(uint8_t *p, uint64_t v)
+{
+    for (unsigned i = 0; i < 8; i++) p[i] = (uint8_t)(v >> (8 * i));
+}
+
+static bool claim_take(journal *j, claim *out, claim want)
+{
+    if (want.bytes > j->byte_limit - j->end.file_end - j->reserved.bytes ||
+        want.sequences > UINT64_MAX - j->end.sequence - j->reserved.sequences ||
+        want.requests > j->requests.capacity - j->requests.live - j->reserved.requests) return false;
+    j->reserved.bytes += want.bytes;
+    j->reserved.sequences += want.sequences;
+    j->reserved.requests += want.requests;
+    *out = want;
+    return true;
+}
+
+static void claim_spend(journal *j, claim *from, claim use)
+{
+    ASSERT(from->bytes >= use.bytes && from->sequences >= use.sequences &&
+           from->requests >= use.requests);
+    from->bytes -= use.bytes;
+    from->sequences -= use.sequences;
+    from->requests -= use.requests;
+    j->reserved.bytes -= use.bytes;
+    j->reserved.sequences -= use.sequences;
+    j->reserved.requests -= use.requests;
+}
+
+static void claim_return(journal *j, claim *c) { claim_spend(j, c, *c); }
+
+/* ---- requests ---- */
+
+static journal_request *request_new(journal *j, claim *from)
+{
+    claim_spend(j, from, (claim){.requests = 1});
+    journal_request *q = base_pool_get(&j->requests);
+    ASSERT(q != NULL); /* the ledger counted it */
+    *q = (journal_request){.j = j, .refs = 2, .result = {.status = JOURNAL_WAIT}};
+    return q;
+}
+
+static void request_drop(journal_request *q)
+{
+    if (--q->refs == 0) base_pool_put(&q->j->requests, q);
+}
+
+static void request_finish(journal_request *q, journal_err status, journal_publication publication,
+                           journal_position at)
+{
+    q->result.status = status;
+    q->result.publication = publication;
+    q->result.position = at;
+    request_drop(q);
+}
+
+journal_result journal_request_result(const journal_request *q)
+{
+    ASSERT(q != NULL);
+    journal_result r = q->result;
+    if (r.publication == JOURNAL_VISIBLE && r.position.file_end <= q->j->durable.file_end)
+        r.publication = JOURNAL_DURABLE;
+    return r;
+}
+
+void journal_request_release(journal_request *q)
+{
+    ASSERT(q != NULL && q->refs > 0);
+    request_drop(q);
+}
+
+/* ---- owners and sources ---- */
+
+static owner *owner_find(const journal *j, uint64_t id)
+{
+    owner *all = (owner *)(void *)j->owner_table.base;
+    size_t low = 0, high = j->owners;
+    while (low < high) {
+        size_t mid = low + (high - low) / 2;
+        if (all[mid].id < id) low = mid + 1;
+        else high = mid;
+    }
+    return low < j->owners && all[low].id == id ? &all[low] : NULL;
+}
+
+static source *source_at(const journal *j, size_t i)
+{
+    return (source *)(void *)j->source_table.base + i;
+}
+
+static source *source_find(const journal *j, uint64_t key)
+{
+    size_t low = 0, high = j->sources;
+    while (low < high) {
+        size_t mid = low + (high - low) / 2;
+        if (source_at(j, mid)->decl.key < key) low = mid + 1;
+        else high = mid;
+    }
+    return low < j->sources && source_at(j, low)->decl.key == key ? source_at(j, low) : NULL;
+}
+
+/* NULL when no key or no entry is left. */
+static source *source_new(journal *j, source_state state)
+{
+    if (j->generation_high_water == UINT64_MAX) return NULL;
+    source *s = base_arena_alloc(&j->source_table, sizeof *s, _Alignof(source));
+    if (!s) return NULL;
+    j->sources++;
+    *s = (source){.decl = {.key = ++j->generation_high_water}, .state = state};
+    return s;
+}
+
+/* Keeps a private copy of the location. The reservation holds the longest
+ * path for every entry, so this cannot run out. */
+static void source_describe(journal *j, source *s, const journal_generation *g)
+{
+    uint8_t *path = base_arena_alloc(&j->locations, g->location_len, 1);
+    ASSERT(path != NULL);
+    memcpy(path, g->location, g->location_len);
+    uint64_t key = s->decl.key;
+    s->decl = *g;
+    s->decl.key = key;
+    s->decl.location = path;
+}
+
+static bool source_same(const journal_generation *a, const journal_generation *b)
+{
+    return a->identity.volume == b->identity.volume && a->identity.index_low == b->identity.index_low &&
+           a->identity.index_high == b->identity.index_high && a->identity.size == b->identity.size &&
+           a->identity.mtime_ns == b->identity.mtime_ns && a->identity.ctime_ns == b->identity.ctime_ns &&
+           a->prefix_len == b->prefix_len && a->prefix_crc32c == b->prefix_crc32c &&
+           a->location_len == b->location_len && memcmp(a->location, b->location, a->location_len) == 0;
+}
+
+bool journal_range_allowed(const journal *j, uint64_t generation)
+{
+    ASSERT(j != NULL);
+    const source *s = source_find(j, generation);
+    return s && s->state == SOURCE_ACTIVE && !(s->decl.flags & JOURNAL_GENERATION_VALUE_ONLY);
+}
+
+/* The reader judges a reference again at its command's final record, so an
+ * embargo must not pass a live command that already refers to key. */
+static bool provisional_reference(const journal *j, uint64_t key)
+{
+    for (const journal_command *c = j->live_commands; c; c = c->next)
+        if (c->low <= key && key <= c->high) return true;
+    return false;
+}
+
+/* ---- the append ---- */
+
+/* The one place the UI thread writes the named image. */
+static bool write_frame(journal *j)
+{
+    const effect *e = &j->effect;
+    size_t done = 0;
+    uint64_t start = os_now_ns();
+    trace_record_at(start, TRACE_JOURNAL_APPEND_BEGIN, (uint32_t)e->at.sequence);
+    os_err err = os_file_pwrite_once(&j->image, j->frame, e->length, e->at.file_end - e->length, &done);
+    uint64_t end = os_now_ns();
+    trace_record_at(end, TRACE_JOURNAL_APPEND_END, (uint32_t)e->at.sequence);
+    if (end - start > JOURNAL_SLOW_APPEND_NS) j->cost.slow++;
+    if (end - start > j->cost.longest_ns) j->cost.longest_ns = end - start;
+    if (err == OS_OK && done == e->length) return true;
+    if (e->request) {
+        e->request->result.publication = JOURNAL_POSSIBLE;
+        e->request->result.native_error = (int)err;
+    }
+    return false;
+}
+
+static journal_frame effect_frame(const journal *j)
+{
+    return (journal_frame){.type = j->effect.type, .sequence = j->effect.at.sequence,
+                           .buffer_id = j->effect.who ? j->effect.who->id : 0,
+                           .payload = j->frame + JOURNAL_HEADER_BYTES,
+                           .payload_len = j->effect.length - JOURNAL_HEADER_BYTES,
+                           .total_len = j->effect.length};
+}
+
+static void publish_source(journal *j)
+{
+    journal_frame f = effect_frame(j);
+    journal_generation g;
+    journal_codec_err err = journal_generation_decode(&f, &g);
+    ASSERT(err == JOURNAL_CODEC_OK);
+    source *s = source_find(j, g.key);
+    switch (s->state) {
+    case SOURCE_CLAIMED: s->state = SOURCE_STAGED; break;
+    case SOURCE_DECLARING: s->state = SOURCE_ACTIVE; break;
+    case SOURCE_STAGED:
+    case SOURCE_ACTIVE:
+    case SOURCE_ABANDONED: break;
+    }
+}
+
+static void publish_save(journal *j)
+{
+    journal_frame f = effect_frame(j);
+    owner *who = j->effect.who;
+    journal_save save;
+    journal_codec_err err = journal_save_decode(&f, &save);
+    ASSERT(err == JOURNAL_CODEC_OK);
+    switch (save.phase) {
+    case JOURNAL_SAVE_PREPARED: return;
+    case JOURNAL_SAVE_FINISHED:
+        source_find(j, save.finished.installed_key)->state = SOURCE_ACTIVE;
+        who->origin_key = save.finished.installed_key;
+        break;
+    case JOURNAL_SAVE_CANCELLED: break;
+    }
+    who->binding = who->saved = f.sequence;
+}
+
+/* The record is whole in the image: apply its effect, once. */
+static void publish(journal *j)
+{
+    effect *e = &j->effect;
+    switch (e->type) {
+    case JOURNAL_REC_GENERATION: publish_source(j); break;
+    case JOURNAL_REC_SAVE: publish_save(j); break;
+    case JOURNAL_REC_TARGET: e->who->binding = e->at.sequence; break;
+    case JOURNAL_REC_BASE: {
+        journal_frame f = effect_frame(j);
+        journal_base b;
+        journal_codec_err err = journal_base_decode(&f, &b);
+        ASSERT(err == JOURNAL_CODEC_OK);
+        e->who->origin_key = b.generation_key;
+        e->who->boundary = e->at;
+        e->who->by_reference = e->at.sequence;
+        break;
+    }
+    case JOURNAL_REC_INSERT:
+    case JOURNAL_REC_DELETE:
+    case JOURNAL_REC_RESTORE_BASE_RANGE:
+    case JOURNAL_REC_COMMAND_COMMIT:
+        e->who->boundary = e->at;
+        if (e->by_reference) e->who->by_reference = e->at.sequence;
+        break;
+    case JOURNAL_REC_PAD:
+    case JOURNAL_REC_VIEW:
+    case JOURNAL_REC_TABS:
+    case JOURNAL_REC_COMMAND_BEGIN:
+    case JOURNAL_REC_COMMAND_INSERT:
+    case JOURNAL_REC_COMMAND_DELETE:
+    case JOURNAL_REC_COMMAND_RESTORE_BASE_RANGE:
+    case JOURNAL_REC_CHECKPOINT_BEGIN:
+    case JOURNAL_REC_CHECKPOINT_BY_VALUE:
+    case JOURNAL_REC_CHECKPOINT_INSERT:
+    case JOURNAL_REC_CHECKPOINT_TARGET:
+    case JOURNAL_REC_CHECKPOINT_COMMIT: break;
+    }
+    if (e->request) request_finish(e->request, JOURNAL_OK, JOURNAL_VISIBLE, e->at);
+}
+
+/* Frames the payload at the end of the image and writes it once, spending
+ * from. Only here is the global sequence known, so the header and the whole
+ * CRC are finalized here (A28 rule 1, write model 2.6). A failed write leaves
+ * the frame held; nothing else is issued until journal_reconcile lands it.
+ * what carries owner, request and by_reference. */
+static void issue(journal *j, claim *from, journal_record_type type, const uint8_t *payload, size_t n,
+                  effect what)
+{
+    ASSERT(j->append == APPEND_CLEAR);
+    bool pad = type == JOURNAL_REC_PAD;
+    uint64_t sequence = j->end.sequence + !pad;
+    size_t length = 0;
+    journal_codec_err err = journal_record_encode(
+        j->frame, JOURNAL_MAX_RECORD_BYTES, &length, type, pad ? 0 : sequence,
+        what.who ? what.who->id : 0, payload, n, j->end.file_end - JOURNAL_PREAMBLE_BYTES);
+    ASSERT(err == JOURNAL_CODEC_OK); /* payloads come from validating encoders */
+    claim_spend(j, from, (claim){.bytes = length, .sequences = !pad});
+    j->end.sequence = sequence;
+    j->end.file_end += length;
+    what.type = type;
+    what.length = length;
+    what.at = j->end;
+    j->effect = what;
+    if (write_frame(j)) publish(j);
+    else j->append = APPEND_HELD;
+}
+
+/* May a new record be admitted now? */
+static journal_err admission(const journal *j)
+{
+    switch (j->writeback) {
+    case WRITEBACK_LOST: return JOURNAL_IO;
+    case WRITEBACK_INTACT: break;
+    }
+    switch (j->append) {
+    case APPEND_HELD: return JOURNAL_WAIT;
+    case APPEND_CLEAR: break;
+    }
+    return JOURNAL_OK;
+}
+
+journal_condition journal_state(const journal *j)
+{
+    ASSERT(j != NULL);
+    switch (admission(j)) {
+    case JOURNAL_OK: return JOURNAL_HEALTHY;
+    case JOURNAL_WAIT: return JOURNAL_GAP;
+    case JOURNAL_IO:
+    case JOURNAL_SUPERSEDED:
+    case JOURNAL_LIMIT:
+    case JOURNAL_NOMEM:
+    case JOURNAL_SOURCE:
+    case JOURNAL_DAMAGED: break;
+    }
+    return JOURNAL_WRITEBACK_LOST;
+}
+
+journal_err journal_reconcile(journal *j)
+{
+    ASSERT(j != NULL);
+    if (j->append == APPEND_HELD) {
+        if (!write_frame(j)) return JOURNAL_WAIT;
+        j->append = APPEND_CLEAR;
+        publish(j);
+    }
+    return admission(j);
+}
+
+journal_append_cost journal_writer_append_cost(const journal *j) { return j->cost; }
+
+/* ---- lineage and controls ---- */
+
+journal_err journal_new_owner(journal *j, uint64_t *id)
+{
+    ASSERT(j != NULL && id != NULL);
+    if (j->buffer_high_water == UINT64_MAX) return JOURNAL_LIMIT;
+    owner *who = base_arena_alloc(&j->owner_table, sizeof *who, _Alignof(owner));
+    if (!who) return JOURNAL_LIMIT;
+    j->owners++;
+    *who = (owner){.id = ++j->buffer_high_water, .boundary.image_epoch = j->end.image_epoch};
+    *id = who->id;
+    return JOURNAL_OK;
+}
+
+static void issue_source(journal *j, claim *from, const source *s, journal_request *request)
+{
+    size_t n = 0;
+    journal_codec_err err = journal_generation_encode(j->scratch, GENERATION_MAX, &n, &s->decl);
+    ASSERT(err == JOURNAL_CODEC_OK); /* a validated acquisition */
+    issue(j, from, JOURNAL_REC_GENERATION, j->scratch, n, (effect){.request = request});
+}
+
+journal_err journal_source_key(journal *j, const journal_generation *g, uint64_t *key,
+                               journal_request **declaration)
+{
+    ASSERT(j != NULL && g != NULL && key != NULL && declaration != NULL);
+    for (size_t i = 0; i < j->sources; i++) {
+        const source *s = source_at(j, i);
+        bool visible = s->state == SOURCE_ACTIVE;
+        if ((!visible && s->state != SOURCE_DECLARING) || !source_same(&s->decl, g)) continue;
+        if (!visible) return JOURNAL_WAIT;
+        *key = s->decl.key;
+        *declaration = NULL;
+        return JOURNAL_OK;
+    }
+    journal_err e = admission(j);
+    if (e != JOURNAL_OK) return e;
+    claim c;
+    if (!claim_take(j, &c, (claim){JOURNAL_HEADER_BYTES + 72u + g->location_len, 1, 1}))
+        return JOURNAL_LIMIT;
+    source *s = source_new(j, SOURCE_DECLARING);
+    if (!s) {
+        claim_return(j, &c);
+        return JOURNAL_LIMIT;
+    }
+    source_describe(j, s, g);
+    s->decl.flags = 0;
+    *key = s->decl.key;
+    *declaration = request_new(j, &c);
+    issue_source(j, &c, s, *declaration);
+    return JOURNAL_OK;
+}
+
+static journal_cutoff *cutoff_find(const journal *j, uint64_t key)
+{
+    journal_cutoff *c = j->live_cutoffs;
+    while (c && c->key != key) c = c->next;
+    return c;
+}
+
+/* Which reservation a transaction record spends, and the step it takes. The
+ * order is the wire's (section 7); a caller that breaks it has a bug. */
+static cutoff_phase save_step(const journal_cutoff *c, const owner *who, const journal_save *save)
+{
+    ASSERT(c != NULL && c->who == who);
+    switch (save->phase) {
+    case JOURNAL_SAVE_PREPARED:
+        ASSERT(c->phase == CUTOFF_CAPTURED && save->prepared.new_key == c->key &&
+               save->prepared.snapshot_sequence == c->sequence);
+        return CUTOFF_PREPARED;
+    case JOURNAL_SAVE_FINISHED:
+        ASSERT(c->phase == CUTOFF_DECLARED && save->finished.installed_key == c->key);
+        return CUTOFF_TERMINAL;
+    case JOURNAL_SAVE_CANCELLED: break;
+    }
+    ASSERT(c->phase == CUTOFF_PREPARED || c->phase == CUTOFF_DECLARED);
+    return CUTOFF_TERMINAL;
+}
+
+journal_err journal_append(journal *j, const journal_record *r, journal_request **out)
+{
+    ASSERT(j != NULL && r != NULL && out != NULL);
+    journal_err e = admission(j);
+    if (e != JOURNAL_OK) return e;
+    owner *who = r->owner ? owner_find(j, r->owner) : NULL;
+    ASSERT((who == NULL) == (r->owner == 0)); /* new_owner issued it */
+    journal_frame f = {.type = r->type, .buffer_id = r->owner, .payload = r->payload,
+                       .payload_len = r->payload_len};
+    claim own = {0};
+    journal_cutoff *cut = NULL;
+    cutoff_phase step = CUTOFF_CAPTURED;
+    source *redeclared = NULL;
+    journal_generation g = {0};
+    journal_save save;
+    journal_base base;
+    journal_codec_err err = JOURNAL_CODEC_OK;
+    switch (r->type) {
+    case JOURNAL_REC_GENERATION: {
+        err = journal_generation_decode(&f, &g);
+        ASSERT(err == JOURNAL_CODEC_OK);
+        source *s = source_find(j, g.key);
+        ASSERT(s != NULL && (s->state == SOURCE_CLAIMED || s->state == SOURCE_ACTIVE));
+        if (s->state == SOURCE_CLAIMED) {
+            cut = cutoff_find(j, g.key);
+            ASSERT(cut != NULL && cut->phase == CUTOFF_PREPARED);
+            step = CUTOFF_DECLARED;
+            source_describe(j, s, &g);
+            break;
+        }
+        /* Strict identity, monotone flags (section 5). */
+        ASSERT(source_same(&s->decl, &g) && (s->decl.flags & ~g.flags) == 0);
+        if (s->decl.flags != g.flags && provisional_reference(j, g.key)) return JOURNAL_WAIT;
+        redeclared = s;
+        break;
+    }
+    case JOURNAL_REC_SAVE:
+        err = journal_save_decode(&f, &save);
+        ASSERT(err == JOURNAL_CODEC_OK);
+        cut = cutoff_find(j, save.token);
+        step = save_step(cut, who, &save);
+        break;
+    case JOURNAL_REC_BASE:
+        err = journal_base_decode(&f, &base);
+        ASSERT(err == JOURNAL_CODEC_OK);
+        ASSERT(base.generation_key == JOURNAL_GENERATION_ABSENT ||
+               (source_find(j, base.generation_key) &&
+                source_find(j, base.generation_key)->state == SOURCE_ACTIVE));
+        break;
+    case JOURNAL_REC_TARGET:
+    case JOURNAL_REC_VIEW:
+    case JOURNAL_REC_TABS: break;
+    case JOURNAL_REC_PAD:
+    case JOURNAL_REC_INSERT:
+    case JOURNAL_REC_DELETE:
+    case JOURNAL_REC_RESTORE_BASE_RANGE:
+    case JOURNAL_REC_COMMAND_BEGIN:
+    case JOURNAL_REC_COMMAND_COMMIT:
+    case JOURNAL_REC_COMMAND_INSERT:
+    case JOURNAL_REC_COMMAND_DELETE:
+    case JOURNAL_REC_COMMAND_RESTORE_BASE_RANGE:
+    case JOURNAL_REC_CHECKPOINT_BEGIN:
+    case JOURNAL_REC_CHECKPOINT_BY_VALUE:
+    case JOURNAL_REC_CHECKPOINT_INSERT:
+    case JOURNAL_REC_CHECKPOINT_TARGET:
+    case JOURNAL_REC_CHECKPOINT_COMMIT:
+        ASSERT(false); /* the writer's own and the command slot's records */
+    }
+    claim *from = &own;
+    /* PREPARED precedes any commitment, so it may still be refused. What
+     * follows it closes the transaction from the capture's credits. */
+    if (cut && step != CUTOFF_PREPARED) from = &cut->claim;
+    else if (!claim_take(j, &own, (claim){JOURNAL_HEADER_BYTES + r->payload_len, 1, 1}))
+        return JOURNAL_LIMIT;
+    if (cut) cut->phase = step;
+    if (redeclared) redeclared->decl.flags = g.flags;
+    *out = request_new(j, from);
+    issue(j, from, r->type, r->payload, r->payload_len, (effect){.who = who, .request = *out});
+    return JOURNAL_OK;
+}
+
+/* ---- commands ---- */
+
+static bool standalone_text(journal_record_type type)
+{
+    return type == JOURNAL_REC_INSERT || type == JOURNAL_REC_DELETE ||
+           type == JOURNAL_REC_RESTORE_BASE_RANGE;
+}
+
+journal_err journal_command_begin(journal *j, uint64_t id, journal_member_claim m,
+                                  journal_record_type final_type, size_t final_len,
+                                  journal_command **out)
+{
+    ASSERT(j != NULL && out != NULL);
+    owner *who = owner_find(j, id);
+    ASSERT(who != NULL && who->command == NULL); /* one command slot per buffer */
+    bool group = final_type == JOURNAL_REC_COMMAND_COMMIT;
+    ASSERT(group ? m.count > 0 && final_len == 0 && m.largest_frame > JOURNAL_HEADER_BYTES &&
+                       m.largest_frame <= JOURNAL_PAGE_BYTES
+                 : m.count == 0 && standalone_text(final_type) && final_len <= WINDOW_BYTES);
+    journal_err e = admission(j);
+    if (e != JOURNAL_OK) return e;
+    claim want = {JOURNAL_HEADER_BYTES + final_len, 1, 1};
+    if (group) {
+        if (m.framed_bytes > UINT64_MAX - 2 * JOURNAL_MARKER_BYTES || m.count > UINT64_MAX - 2)
+            return JOURNAL_LIMIT;
+        want = (claim){m.framed_bytes + 2 * JOURNAL_MARKER_BYTES, m.count + 2, 1};
+    }
+    claim got;
+    if (!claim_take(j, &got, want)) return JOURNAL_LIMIT;
+    journal_command *c = base_pool_get(&j->commands);
+    ASSERT(c != NULL); /* one per owner */
+    c->j = j;
+    c->who = who;
+    c->claim = got;
+    c->members = m.count;
+    c->member_bytes = m.framed_bytes;
+    c->largest = group ? m.largest_frame - JOURNAL_HEADER_BYTES : final_len;
+    c->final_type = final_type;
+    c->final_len = final_len;
+    /* A by-reference singleton may name any key from its begin on. */
+    bool ranged = final_type == JOURNAL_REC_RESTORE_BASE_RANGE;
+    c->low = ranged ? 0 : UINT64_MAX;
+    c->high = ranged ? UINT64_MAX : 0;
+    c->request = request_new(j, &c->claim);
+    LIST_PUSH(j->live_commands, c);
+    who->command = c;
+    *out = c;
+    if (group) issue(j, &c->claim, JOURNAL_REC_COMMAND_BEGIN, NULL, 0, (effect){.who = who});
+    return JOURNAL_OK;
+}
+
+uint8_t *journal_command_payload(journal_command *c)
+{
+    ASSERT(c != NULL);
+    if (admission(c->j) != JOURNAL_OK) return NULL;
+    if (c->final_type == JOURNAL_REC_COMMAND_COMMIT && c->members == 0) return NULL;
+    return c->window;
+}
+
+static uint64_t restore_key(journal_record_type type, const uint8_t *payload, size_t n)
+{
+    journal_frame f = {.type = type, .payload = payload, .payload_len = n};
+    journal_restore r;
+    journal_codec_err err = journal_restore_decode(&f, &r);
+    ASSERT(err == JOURNAL_CODEC_OK); /* the caller's encoder made it */
+    return r.generation_key;
+}
+
+journal_err journal_command_member(journal_command *c, journal_record_type type, size_t n)
+{
+    ASSERT(c != NULL && c->final_type == JOURNAL_REC_COMMAND_COMMIT);
+    ASSERT(type == JOURNAL_REC_COMMAND_INSERT || type == JOURNAL_REC_COMMAND_DELETE ||
+           type == JOURNAL_REC_COMMAND_RESTORE_BASE_RANGE);
+    ASSERT(c->members > 0 && n <= c->largest && c->member_bytes >= JOURNAL_HEADER_BYTES + n);
+    journal *j = c->j;
+    journal_err e = admission(j);
+    if (e != JOURNAL_OK) return e;
+    if (type == JOURNAL_REC_COMMAND_RESTORE_BASE_RANGE) {
+        uint64_t k = restore_key(type, c->window, n);
+        if (!journal_range_allowed(j, k)) return JOURNAL_SOURCE;
+        if (k < c->low) c->low = k;
+        if (k > c->high) c->high = k;
+    }
+    c->members--;
+    c->member_bytes -= JOURNAL_HEADER_BYTES + n;
+    issue(j, &c->claim, type, c->window, n, (effect){.who = c->who});
+    return JOURNAL_OK;
+}
+
+static void command_end(journal_command *c)
+{
+    journal *j = c->j;
+    claim_return(j, &c->claim);
+    c->who->command = NULL;
+    LIST_REMOVE(j->live_commands, c);
+    base_pool_put(&j->commands, c);
+}
+
+void journal_command_abort(journal_command *c)
+{
+    ASSERT(c != NULL);
+    base_pool_put(&c->j->requests, c->request); /* never shown to the caller */
+    command_end(c);
+}
+
+journal_request *journal_command_final(journal_command *c)
+{
+    ASSERT(c != NULL && c->members == 0 && c->member_bytes == 0);
+    journal *j = c->j;
+    ASSERT(admission(j) == JOURNAL_OK); /* checked by the caller before its RAM commit */
+    if (c->final_type == JOURNAL_REC_RESTORE_BASE_RANGE)
+        ASSERT(journal_range_allowed(j, restore_key(c->final_type, c->window, c->final_len)));
+    journal_request *q = c->request;
+    issue(j, &c->claim, c->final_type, c->window, c->final_len,
+          (effect){.who = c->who, .request = q, .by_reference = c->low <= c->high});
+    command_end(c);
+    return q;
+}
+
+/* ---- capture ---- */
+
+journal_err journal_capture(journal *j, uint64_t id, uint64_t displaced_key, size_t destination_bytes,
+                            journal_capture_info *info, journal_cutoff **out)
+{
+    ASSERT(j != NULL && info != NULL && out != NULL);
+    ASSERT(destination_bytes > 0 && destination_bytes <= JOURNAL_PATH_MAX_BYTES);
+    owner *who = owner_find(j, id);
+    source *displaced = displaced_key ? source_find(j, displaced_key) : NULL;
+    ASSERT(who != NULL && (!displaced_key || (displaced && displaced->state == SOURCE_ACTIVE)));
+    journal_err e = admission(j);
+    if (e != JOURNAL_OK) return e;
+    bool embargo = displaced && !(displaced->decl.flags & JOURNAL_GENERATION_VALUE_ONLY);
+    if (embargo && provisional_reference(j, displaced_key)) return JOURNAL_WAIT;
+    /* (P) Section 6: the installed GENERATION, then FINISHED, which is longer
+     * than CANCELLED for any path; a barrier before the terminal and one after. */
+    claim want = {(JOURNAL_HEADER_BYTES + 72u + destination_bytes) +
+                      (JOURNAL_HEADER_BYTES + 40u + destination_bytes) + 2u * PAD_MAX, 2, 4};
+    if (embargo) {
+        want.bytes += JOURNAL_HEADER_BYTES + 72u + displaced->decl.location_len;
+        want.sequences++;
+    }
+    claim got;
+    if (!claim_take(j, &got, want)) return JOURNAL_LIMIT;
+    journal_cutoff *c = base_pool_get(&j->cutoffs);
+    source *fresh = c ? source_new(j, SOURCE_CLAIMED) : NULL;
+    if (!fresh) {
+        if (c) base_pool_put(&j->cutoffs, c);
+        claim_return(j, &got);
+        return JOURNAL_LIMIT;
+    }
+    /* The fresh key is unique in the lineage, so it serves as the token. */
+    *c = (journal_cutoff){.j = j, .who = who, .key = fresh->decl.key, .claim = got, .seals = 2,
+                          .sequence = who->boundary.sequence};
+    LIST_PUSH(j->live_cutoffs, c);
+    *info = (journal_capture_info){.position = who->boundary, .prior_key = who->origin_key,
+                                   .token = c->key, .new_key = c->key};
+    *out = c;
+    if (embargo) {
+        displaced->decl.flags |= JOURNAL_GENERATION_VALUE_ONLY;
+        issue_source(j, &c->claim, displaced, NULL);
+    }
+    return JOURNAL_OK;
+}
+
+void journal_cutoff_release(journal_cutoff *c)
+{
+    ASSERT(c != NULL);
+    journal *j = c->j;
+    source *s = source_find(j, c->key);
+    if (s->state != SOURCE_ACTIVE) s->state = SOURCE_ABANDONED;
+    claim_return(j, &c->claim);
+    LIST_REMOVE(j->live_cutoffs, c);
+    base_pool_put(&j->cutoffs, c);
+}
+
+/* ---- checkpoints: the worker's half ---- */
+
+/* The last touch of the job on success; a refused delivery comes back here. */
+static void deliver(work_ctx *w, job_phase *phase, journal *j, checkpoint *p)
+{
+    work_msg m = {.kind = JOURNAL_MAIL, .generation = w->generation};
+    _Static_assert(sizeof j + sizeof p <= WORK_MSG_DATA, "the delivery fits its message");
+    memcpy(m.data, &j, sizeof j);
+    memcpy(m.data + sizeof j, &p, sizeof p);
+    *phase = JOB_DELIVER;
+    if (!work_publish(w, &m)) (void)work_continue(w);
+}
+
+static size_t slice_bytes(const checkpoint *p, size_t i)
+{
+    uint64_t left = p->descriptor.text_len - p->offset - (uint64_t)i * JOURNAL_LITERAL_LIMIT;
+    return left < JOURNAL_LITERAL_LIMIT ? (size_t)left : JOURNAL_LITERAL_LIMIT;
+}
+
+/* Encodes one batch of CHECKPOINT_INSERT payloads, then closes the source
+ * check over every byte it read. */
+static void read_batch(work_ctx *w)
+{
+    checkpoint *p = w->arg;
+    if (p->phase == JOB_RUN) {
+        const piece_view *v = piece_snapshot_view(p->text);
+        piece_iter it;
+        const uint8_t *run = NULL;
+        size_t have = 0;
+        piece_iter_init(&it, v, p->offset);
+        for (size_t i = 0; i < p->slices; i++) {
+            size_t n = slice_bytes(p, i);
+            put64(p->batch[i], p->offset + (uint64_t)i * JOURNAL_LITERAL_LIMIT);
+            for (size_t at = 0; at < n;) {
+                if (!have) have = piece_iter_next(&it, &run);
+                size_t k = have < n - at ? have : n - at;
+                memcpy(p->batch[i] + 8 + at, run, k);
+                run += k;
+                have -= k;
+                at += k;
+            }
+        }
+        const piece_backing *b = piece_view_backing(v);
+        uint64_t epoch = 1;
+        p->trusted = !b || (p->validate(p->ctx, b) && os_fault_poll(b->fault, &epoch) == OS_OK &&
+                            epoch == 0);
+    }
+    deliver(w, &p->phase, p->j, p);
+}
+
+/* ---- checkpoints: the UI's half ---- */
+
+static void ready_remove(checkpoint *p)
+{
+    journal *j = p->j;
+    if (p->next) p->next->prev = p->prev;
+    else j->ready_last = p->prev;
+    LIST_REMOVE(j->ready_first, p);
+}
+
+static void ready_append(checkpoint *p)
+{
+    journal *j = p->j;
+    p->next = NULL;
+    p->prev = j->ready_last;
+    if (p->prev) p->prev->next = p;
+    else j->ready_first = p;
+    j->ready_last = p;
+}
+
+/* No worker holds the producer: give back everything it pinned. */
+static void checkpoint_retire(checkpoint *p)
+{
+    journal *j = p->j;
+    if (p->request) request_finish(p->request, p->ending, JOURNAL_ABSENT_EFFECT, (journal_position){0});
+    piece_snapshot_release(p->text);
+    claim_return(j, &p->claim);
+    base_pool_put(&j->checkpoints, p);
+}
+
+/* Takes write authority away now. The request becomes terminal once no worker
+ * can touch the text any more. */
+static void checkpoint_revoke(checkpoint *p, journal_err ending)
+{
+    p->who->checkpoint = NULL;
+    p->ending = ending;
+    ready_remove(p);
+    if (p->state == CHECKPOINT_READING) p->state = CHECKPOINT_REVOKED;
+    else checkpoint_retire(p);
+}
+
+static void submit_batch(checkpoint *p)
+{
+    uint64_t left = p->descriptor.text_len - p->offset;
+    p->slices = left >= (uint64_t)BATCH * JOURNAL_LITERAL_LIMIT
+                    ? BATCH : (size_t)((left + JOURNAL_LITERAL_LIMIT - 1) / JOURNAL_LITERAL_LIMIT);
+    p->next_slice = 0;
+    p->phase = JOB_RUN;
+    work_handle h = work_submit(p->j->pool, (work_job){.fn = read_batch, .arg = p,
+                                                       .generation = JOURNAL_MAIL, .cls = WORK_BULK});
+    p->state = h.epoch ? CHECKPOINT_READING : CHECKPOINT_UNSUBMITTED;
+}
+
+/* A batch is consumed (or the descriptor written): what comes next? */
+static void checkpoint_advance(checkpoint *p)
+{
+    if (p->offset < p->descriptor.text_len) submit_batch(p);
+    else p->state = p->target_len ? CHECKPOINT_TARGET : CHECKPOINT_COMMIT;
+}
+
+/* Has a decision newer than BEGIN overtaken what the instance restates? */
+static bool restatement_stale(const checkpoint *p)
+{
+    return p->who->saved > p->begin ||
+           (p->target_len && p->state == CHECKPOINT_COMMIT && p->who->binding > p->begin);
+}
+
+/* One service opportunity. True when it issued a record. */
+static bool checkpoint_step(checkpoint *p)
+{
+    journal *j = p->j;
+    effect of = {.who = p->who};
+    switch (p->state) {
+    case CHECKPOINT_UNSUBMITTED: submit_batch(p); return false;
+    case CHECKPOINT_READING:
+    case CHECKPOINT_REVOKED: return false;
+    case CHECKPOINT_DESCRIPTOR:
+    case CHECKPOINT_SLICES:
+    case CHECKPOINT_TARGET:
+    case CHECKPOINT_COMMIT: break;
+    }
+    if (restatement_stale(p)) {
+        checkpoint_revoke(p, JOURNAL_SUPERSEDED);
+        return false;
+    }
+    if (p->state == CHECKPOINT_DESCRIPTOR) {
+        size_t n = 0;
+        journal_codec_err err = journal_checkpoint_encode(j->scratch, GENERATION_MAX, &n, &p->descriptor);
+        ASSERT(err == JOURNAL_CODEC_OK);
+        issue(j, &p->claim, JOURNAL_REC_CHECKPOINT_BY_VALUE, j->scratch, n, of);
+        checkpoint_advance(p);
+        return true;
+    }
+    if (p->state == CHECKPOINT_SLICES) {
+        size_t n = slice_bytes(p, p->next_slice);
+        issue(j, &p->claim, JOURNAL_REC_CHECKPOINT_INSERT, p->batch[p->next_slice], 8 + n, of);
+        if (++p->next_slice == p->slices) {
+            uint64_t left = p->descriptor.text_len - p->offset, batch = (uint64_t)BATCH * JOURNAL_LITERAL_LIMIT;
+            p->offset += left < batch ? left : batch;
+            checkpoint_advance(p);
+        }
+        return true;
+    }
+    if (p->state == CHECKPOINT_TARGET) {
+        p->state = CHECKPOINT_COMMIT;
+        if (p->who->binding <= p->begin) {
+            issue(j, &p->claim, JOURNAL_REC_CHECKPOINT_TARGET, p->target, p->target_len, of);
+            return true;
+        }
+        p->target_len = 0; /* obsolete and still unwritten: omit it */
+    }
+    of.request = p->request;
+    p->request = NULL;
+    issue(j, &p->claim, JOURNAL_REC_CHECKPOINT_COMMIT, NULL, 0, of);
+    p->who->checkpoint = NULL;
+    ready_remove(p);
+    checkpoint_retire(p);
+    return true;
+}
+
+journal_err journal_checkpoint_request(journal *j, uint64_t id, piece_snapshot *text,
+                                       journal_checkpoint_goal goal, const journal_target *target,
+                                       piece_validate_fn validate, void *ctx, journal_request **out)
+{
+    ASSERT(j != NULL && text != NULL && out != NULL);
+    owner *who = owner_find(j, id);
+    const piece_view *v = piece_snapshot_view(text);
+    ASSERT(who != NULL && (validate != NULL || !piece_view_backing(v)));
+    ASSERT(goal.minimum.sequence == 0 || (goal.minimum.image_epoch == j->end.image_epoch &&
+                                          goal.minimum.sequence <= who->boundary.sequence));
+    size_t target_len = 0;
+    if (target) {
+        journal_codec_err err = journal_target_encode(j->scratch, TARGET_MAX, &target_len, target);
+        ASSERT(err == JOURNAL_CODEC_OK);
+    }
+    checkpoint *old = who->checkpoint;
+    if (old) {
+        bool same_target = !target_len || (target_len == old->target_len && who->binding <= old->begin &&
+                                           memcmp(j->scratch, old->target, target_len) == 0);
+        if (restatement_stale(old) || old->descriptor.saved_content_id != goal.saved_id || !same_target) {
+            /* A changed decision ends the old instance even if its
+             * replacement is refused below. */
+            checkpoint_revoke(old, JOURNAL_SUPERSEDED);
+            old = NULL;
+        } else if (goal.minimum.sequence <= old->descriptor.covered_sequence &&
+                   who->by_reference <= old->descriptor.covered_sequence) {
+            old->request->refs++;
+            *out = old->request;
+            return JOURNAL_OK;
+        }
+    }
+    journal_err e = admission(j);
+    if (e != JOURNAL_OK) return e;
+    uint64_t length = piece_length(v);
+    uint64_t slices = length / JOURNAL_LITERAL_LIMIT + (length % JOURNAL_LITERAL_LIMIT != 0);
+    /* (P) Section 6; length is at most 2^60 (piece.h), so nothing wraps. */
+    claim want = {length + slices * (JOURNAL_HEADER_BYTES + 8u) + 2u * JOURNAL_MARKER_BYTES + 68u +
+                      (target_len ? JOURNAL_HEADER_BYTES + target_len : 0),
+                  slices + 3u + (target_len != 0), 1};
+    claim got;
+    if (!claim_take(j, &got, want)) return JOURNAL_LIMIT;
+    checkpoint *p = base_pool_get(&j->checkpoints);
+    if (!p) { /* as many producers as the pool has job slots: one must retire */
+        claim_return(j, &got);
+        return JOURNAL_WAIT;
+    }
+    if (old) checkpoint_revoke(old, JOURNAL_SUPERSEDED);
+    p->j = j;
+    p->who = who;
+    p->state = CHECKPOINT_DESCRIPTOR;
+    p->claim = got;
+    p->descriptor = (journal_checkpoint){
+        .covered_sequence = who->boundary.sequence, .content_id = goal.current_id,
+        .saved_content_id = goal.saved_id, .text_len = length,
+        .flags = goal.saved_id ? JOURNAL_CHECKPOINT_HAS_SAVED : 0};
+    p->target_len = target_len;
+    memcpy(p->target, j->scratch, target_len);
+    p->text = piece_snapshot_retain(text);
+    p->validate = validate;
+    p->ctx = ctx;
+    p->offset = 0;
+    p->request = request_new(j, &p->claim);
+    who->checkpoint = p;
+    ready_append(p);
+    *out = p->request;
+    issue(j, &p->claim, JOURNAL_REC_CHECKPOINT_BEGIN, NULL, 0, (effect){.who = who});
+    p->begin = j->end.sequence;
+    return JOURNAL_OK;
+}
+
+/* ---- barriers ---- */
+
+journal_err journal_sync(journal *j, journal_position through, journal_request **out)
+{
+    ASSERT(j != NULL && out != NULL);
+    ASSERT(through.image_epoch == j->end.image_epoch && through.file_end <= j->end.file_end);
+    if (j->writeback == WRITEBACK_LOST) return JOURNAL_IO;
+    claim seal;
+    if (!claim_take(j, &seal, (claim){PAD_MAX, 0, 1})) {
+        /* An open save closes even in a full image: spend a barrier it reserved. */
+        journal_cutoff *c = j->live_cutoffs;
+        while (c && (c->phase == CUTOFF_CAPTURED || !c->seals)) c = c->next;
+        if (!c) return JOURNAL_LIMIT;
+        c->seals--;
+        seal = (claim){PAD_MAX, 0, 1};
+        claim_spend(j, &c->claim, seal);
+        bool moved = claim_take(j, &seal, seal);
+        ASSERT(moved);
+    }
+    journal_request *q = request_new(j, &seal);
+    q->seal = seal;
+    q->required_end = through.file_end;
+    *out = q;
+    if (q->required_end <= j->durable.file_end) {
+        claim_return(j, &q->seal);
+        request_finish(q, JOURNAL_OK, JOURNAL_DURABLE, j->durable);
+        return JOURNAL_OK;
+    }
+    journal_request **tail = &j->syncs;
+    while (*tail) tail = &(*tail)->next;
+    *tail = q;
+    return JOURNAL_OK;
+}
+
+static void run_barrier(work_ctx *w)
+{
+    barrier *b = w->arg;
+    if (b->phase == JOB_RUN) {
+        os_stat st = {0};
+        b->err = os_file_sync_data(&b->file);
+        if (b->err == OS_OK) b->err = os_file_stat(&b->file, &st);
+        b->inode = st.id;
+    }
+    deliver(w, &b->phase, b->j, NULL);
+}
+
+/* Seals the image as it stands for the oldest request and sends it to the
+ * disk; every request inside the seal is served by it. */
+static void barrier_step(journal *j)
+{
+    static const uint8_t zeros[PAD_MAX - JOURNAL_HEADER_BYTES];
+    barrier *b = &j->barrier;
+    if (j->barrier_state == BARRIER_RUNNING) return;
+    if (j->barrier_state == BARRIER_IDLE) {
+        if (!j->syncs) return;
+        size_t pad = journal_pad_length(j->end.file_end - JOURNAL_PREAMBLE_BYTES);
+        if (pad)
+            issue(j, &j->syncs->seal, JOURNAL_REC_PAD, zeros, pad - JOURNAL_HEADER_BYTES, (effect){0});
+        j->barrier_state = BARRIER_SEALED;
+        b->submitted = j->end;
+        if (j->append == APPEND_HELD) return;
+    }
+    b->j = j;
+    b->file = j->image;
+    b->phase = JOB_RUN;
+    work_handle h = work_submit(j->pool, (work_job){.fn = run_barrier, .arg = b,
+                                                    .generation = JOURNAL_MAIL, .cls = WORK_BULK});
+    j->barrier_state = h.epoch ? BARRIER_RUNNING : BARRIER_REFUSED;
+}
+
+static void barrier_received(journal *j)
+{
+    const barrier *b = &j->barrier;
+    ASSERT(j->barrier_state == BARRIER_RUNNING);
+    j->barrier_state = BARRIER_IDLE;
+    if (b->err == OS_OK && os_identity_equal(&b->inode, &j->inode) &&
+        b->submitted.image_epoch == j->end.image_epoch) {
+        j->durable = b->submitted;
+    } else {
+        /* The kernel may have dropped the dirty pages: no later barrier on this
+         * image can vouch for them. */
+        j->writeback = WRITEBACK_LOST;
+        while (j->ready_first) checkpoint_revoke(j->ready_first, JOURNAL_IO);
+    }
+    for (journal_request **at = &j->syncs; *at;) {
+        journal_request *q = *at;
+        bool covered = q->required_end <= j->durable.file_end;
+        if (!covered && j->writeback == WRITEBACK_INTACT) {
+            at = &q->next;
+            continue;
+        }
+        *at = q->next;
+        claim_return(j, &q->seal);
+        q->result.native_error = covered ? 0 : (int)b->err;
+        if (covered) request_finish(q, JOURNAL_OK, JOURNAL_DURABLE, j->durable);
+        else request_finish(q, JOURNAL_IO, JOURNAL_POSSIBLE, (journal_position){0});
+    }
+}
+
+/* ---- the turn ---- */
+
+bool journal_receive(journal *j, const work_msg *m)
+{
+    ASSERT(j != NULL && m != NULL);
+    journal *to;
+    checkpoint *p;
+    if (m->kind != JOURNAL_MAIL) return false;
+    memcpy(&to, m->data, sizeof to);
+    memcpy(&p, m->data + sizeof to, sizeof p);
+    if (to != j) return false;
+    if (!p) {
+        barrier_received(j);
+        return true;
+    }
+    /* The producer outlives its delivery, so its own state says whether this
+     * delivery still has authority. */
+    if (p->state == CHECKPOINT_REVOKED) {
+        checkpoint_retire(p);
+        return true;
+    }
+    ASSERT(p->state == CHECKPOINT_READING && p->who->checkpoint == p);
+    p->state = CHECKPOINT_SLICES;
+    if (!p->trusted) checkpoint_revoke(p, JOURNAL_SOURCE);
+    return true;
+}
+
+void journal_service(journal *j)
+{
+    ASSERT(j != NULL);
+    if (admission(j) != JOURNAL_OK) return;
+    /* One record of the checkpoint class. Every producer visited moves behind
+     * the others, so ready instances take turns. */
+    checkpoint *last = j->ready_last;
+    for (checkpoint *p = j->ready_first; p; p = j->ready_first) {
+        bool full_round = p == last;
+        ready_remove(p);
+        ready_append(p);
+        if (checkpoint_step(p) || full_round) break;
+    }
+    if (j->append == APPEND_CLEAR) barrier_step(j);
+}
+
+bool journal_runnable(const journal *j)
+{
+    ASSERT(j != NULL);
+    if (admission(j) != JOURNAL_OK) return false;
+    if (j->barrier_state == BARRIER_SEALED || (j->barrier_state == BARRIER_IDLE && j->syncs)) return true;
+    for (const checkpoint *p = j->ready_first; p; p = p->next) {
+        switch (p->state) {
+        case CHECKPOINT_DESCRIPTOR:
+        case CHECKPOINT_SLICES:
+        case CHECKPOINT_TARGET:
+        case CHECKPOINT_COMMIT: return true;
+        case CHECKPOINT_UNSUBMITTED:
+        case CHECKPOINT_READING:
+        case CHECKPOINT_REVOKED: break;
+        }
+    }
+    return false;
+}
+
+/* ---- lifetime ---- */
+
+static void release_storage(journal *j)
+{
+    base_pool_free(&j->cutoffs);
+    base_pool_free(&j->checkpoints);
+    base_pool_free(&j->commands);
+    base_pool_free(&j->requests);
+    base_arena_free(&j->locations);
+    base_arena_free(&j->source_table);
+    base_arena_free(&j->owner_table);
+    base_arena memory = j->memory; /* holds j itself */
+    base_arena_free(&memory);
+}
+
+journal_err journal_writer_open(journal **out, os_file *image, const journal_writer_start *start,
+                                work_pool *pool)
+{
+    ASSERT(out != NULL && image != NULL && start != NULL && pool != NULL);
+    ASSERT(start->file_end >= JOURNAL_PREAMBLE_BYTES && start->file_end <= start->byte_limit &&
+           start->byte_limit <= (uint64_t)INT64_MAX);
+    os_stat st;
+    if (os_file_stat(image, &st) != OS_OK) return JOURNAL_IO;
+    base_arena memory = {0};
+    /* (P) Three allocations, each padded by less than its alignment. */
+    size_t align = _Alignof(max_align_t);
+    if (base_arena_init(&memory, sizeof(journal) + JOURNAL_MAX_RECORD_BYTES + GENERATION_MAX + 3 * align))
+        return JOURNAL_NOMEM;
+    journal *j = base_arena_alloc(&memory, sizeof *j, align);
+    *j = (journal){.pool = pool, .image = *image, .inode = st.id, .byte_limit = start->byte_limit,
+                   .generation_high_water = start->generation_high_water,
+                   .buffer_high_water = start->buffer_high_water,
+                   .end = {.image_epoch = 1, .sequence = start->sequence, .file_end = start->file_end},
+                   .durable = {.image_epoch = 1}};
+    j->frame = base_arena_alloc(&memory, JOURNAL_MAX_RECORD_BYTES, align);
+    j->scratch = base_arena_alloc(&memory, GENERATION_MAX, align);
+    j->memory = memory;
+    if (base_arena_init(&j->owner_table, OWNERS_MAX * sizeof(owner)) ||
+        base_arena_init(&j->source_table, OWNERS_MAX * sizeof(source)) ||
+        base_arena_init(&j->locations, OWNERS_MAX * JOURNAL_PATH_MAX_BYTES) ||
+        base_pool_init(&j->requests, sizeof(journal_request), _Alignof(journal_request), REQUESTS_MAX) ||
+        base_pool_init(&j->commands, sizeof(journal_command), _Alignof(journal_command), OWNERS_MAX) ||
+        base_pool_init(&j->checkpoints, sizeof(checkpoint), _Alignof(checkpoint), WORK_MAX_JOBS) ||
+        base_pool_init(&j->cutoffs, sizeof(journal_cutoff), _Alignof(journal_cutoff), OWNERS_MAX)) {
+        release_storage(j);
+        return JOURNAL_NOMEM;
+    }
+    *image = (os_file)OS_FILE_INIT;
+    *out = j;
+    return JOURNAL_OK;
+}
+
+journal_err journal_close(journal *j)
+{
+    ASSERT(j != NULL);
+    /* A held frame whose caller has let go of its request pins nothing. */
+    const journal_request *held = j->append == APPEND_HELD ? j->effect.request : NULL;
+    size_t requests = j->requests.live - (held && held->refs == 1);
+    if (requests || j->commands.live || j->checkpoints.live || j->cutoffs.live ||
+        j->barrier_state == BARRIER_RUNNING) return JOURNAL_WAIT;
+    os_file_close(&j->image);
+    release_storage(j);
+    return JOURNAL_OK;
+}
