@@ -792,7 +792,9 @@ os_err os_shared_map_create(os_shared_map *out, size_t len, int *fd)
     if (!len || len > (uint64_t)INT64_MAX) return fail_with(OS_E_INVAL);
     os_file f = {memfd_create(EDIT_APP_ID "-shared", MFD_CLOEXEC | MFD_ALLOW_SEALING)};
     if (f.fd < 0) return fail();
-    os_err rc = os_file_set_size(&f, len);
+    int allocated;
+    RETRY(allocated, fallocate(f.fd, 0, 0, (off_t)len));
+    os_err rc = allocated < 0 ? fail() : OS_OK;
     if (rc == OS_OK && fcntl(f.fd, F_ADD_SEALS, F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL) < 0)
         rc = fail();
     if (rc == OS_OK) {

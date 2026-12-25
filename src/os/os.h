@@ -270,7 +270,7 @@ typedef struct os_map {
 os_err os_map_file(os_map *out, const os_file *f, uint64_t offset, size_t len);
 void os_unmap(os_map *m);
 
-/* Creates a zero-filled anonymous shared writable mapping of len bytes and
+/* Creates a zero-filled, backed, anonymous shared writable mapping of len bytes and
  * a close-on-exec descriptor for passing to a peer. The file cannot grow,
  * shrink or acquire more seals. The caller owns the descriptor separately
  * and can transfer or close it without invalidating the mapping. Failure
