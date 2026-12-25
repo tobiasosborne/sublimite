@@ -75,7 +75,8 @@ int main(void)
     render_frame_id id;
     ASSERT(rf_submit(&rendered, &id, NULL) == RENDER_OK);
     ASSERT(layout_present(l, &view));
-    size_t count = base_malloc_guard_end();
+    size_t other;
+    size_t count = base_malloc_guard_end(&other);
     ASSERT(base_malloc_guard_active() && count == 0);
     ASSERT(rf_finish_public(&rendered));
 
@@ -88,6 +89,6 @@ int main(void)
     ASSERT(render_close(rendered.r) == RENDER_OK);
     os_wake_close(&rendered.wake);
     base_arena_free(&rendered.arena);
-    puts("layout Law 2: live guard, zero allocations from Return through render submit");
+    printf("layout Law 2: live guard, count=%zu other=%zu from Return through render submit\n", count, other);
     return 0;
 }

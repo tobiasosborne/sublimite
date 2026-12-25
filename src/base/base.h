@@ -59,11 +59,13 @@ bool base_cpu_has_avx2(void);
 bool base_cpu_has_sse42(void);
 
 /* Release builds interpose malloc, calloc and realloc. The guard is inert
- * in sanitizer builds, whose runtime owns those entry points. One owner
- * opens and closes non-overlapping, process-wide counting windows. */
+ * in sanitizer builds, whose runtime owns those entry points. The thread
+ * that opens a window must close it before any thread opens another. */
 bool   base_malloc_guard_active(void);
 void   base_malloc_guard_begin(void);
-/* Returns the count of allocation calls in the window (saturating). */
-size_t base_malloc_guard_end(void);
+/* Returns the opening thread's count and writes the combined count for all
+ * other threads if other_count is non-NULL. Both counts saturate at
+ * SIZE_MAX - 1 and are zero when the guard is inert. */
+size_t base_malloc_guard_end(size_t *other_count);
 
 #endif

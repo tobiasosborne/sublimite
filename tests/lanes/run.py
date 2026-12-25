@@ -102,7 +102,10 @@ def stub_law2_guard(root, active):
     guard = f"""#include "base/base.h"
 bool base_malloc_guard_active(void) {{ return {active}; }}
 void base_malloc_guard_begin(void) {{}}
-size_t base_malloc_guard_end(void) {{ return 0; }}
+size_t base_malloc_guard_end(size_t *other_count) {{
+    if (other_count) *other_count = 0;
+    return 0;
+}}
 """
     write(root, 'src/base/malloc_guard.c', guard)
 
@@ -113,7 +116,7 @@ def law2_guard_rejected(active):
         lines = result.stdout.splitlines()
         ran = [line for line in lines if line.startswith('== ')]
         return (result.returncode != 0 and ran[-1:] == ['== build/case/rel/tests/law2_base_test']
-                and f'guard positive control: active={active} count=0' in lines)
+                and f'guard positive control: active={active} count=0 other=0' in lines)
     return lambda repo: check
 
 
