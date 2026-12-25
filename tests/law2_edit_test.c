@@ -107,7 +107,7 @@ static void row_append(void) /* torn members and finals, repaired */
     ef_submit(f.edit);
 }
 
-static void row_embargo(void) /* A37: a group begun by reference is sent again by value */
+static void row_embargo(void) /* A38: a group begun by reference is sent again by value */
 {
     const edit_splice cut[] = {{40000, 100, NULL, 0}, {20000, 100, NULL, 0}};
     done(f.edit, edit_apply_plan(f.edit, cut, 2, (edit_selection){0}));

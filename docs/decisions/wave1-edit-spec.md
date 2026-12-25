@@ -97,9 +97,9 @@ struct journal;
  * do not establish saved identity. For a saved or in-flight cutoff keep
  * its ID even after eviction. Its position, while reachable, is the count
  * of evicted groups plus the count of applied groups at capture. Discard
- * positions in discarded redo, at an endpoint replaced by joining, and
- * outside surviving history. Determine actual joining from undo's group
- * serial. Restore identity by matching reachable positions on replay.
+ * positions in discarded redo and outside surviving history. A capture
+ * seals the burst, so joining never replaces a bookmark's endpoint (A38).
+ * Restore identity by matching reachable positions on replay.
  *
  * All offsets and lengths are bytes. Required object/output pointers,
  * live owners, valid enum values, nonaliasing valid input storage, UI

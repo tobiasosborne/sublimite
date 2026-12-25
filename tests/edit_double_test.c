@@ -368,9 +368,9 @@ static void t_each_torn(void)
     close_both();
 }
 
-/* A37 through the writer: the capture waits for a reference, a reference
- * after the capture is refused, an exact literal takes its place, any other
- * begins again. */
+/* A37 and A38 through the writer: the capture waits for a reference, a
+ * reference after the capture is refused, and the group begins again, also
+ * when its literals would have filled the claim exactly (24 bytes). */
 static void t_embargo(void)
 {
     for (size_t len = 24; len <= 25; len++)
@@ -390,8 +390,8 @@ static void t_embargo(void)
         ef_submit(f.edit);
         ef_text(f.edit, original, sizeof original);
         bool late = before == 1;
-        ECHECK(answers[JOURNAL_SOURCE] - refused == (late ? (len == 24 ? 2u : 1u) : 0));
-        ECHECK(ej_info(flat).aborts - aborts == (late && len != 24));
+        ECHECK(answers[JOURNAL_SOURCE] - refused == (late ? 1u : 0u));
+        ECHECK(ej_info(flat).aborts - aborts == late);
         ECHECK(ej_info(flat).ranges == (before > 1 ? 2 : 0));
         close_both();
     }
@@ -508,7 +508,7 @@ static void t_recorded(void)
     }
     printf("edit_double_test: %d runs, %zu references, %zu begun again, %zu refused references, "
            "%zu null windows\n", runs, ranges, aborts, answers[JOURNAL_SOURCE], null_windows);
-    ECHECK(ranges && aborts && null_windows && answers[JOURNAL_SOURCE] > aborts);
+    ECHECK(ranges && aborts && null_windows);
 }
 
 int main(void)

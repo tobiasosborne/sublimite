@@ -1135,8 +1135,8 @@ void journal_command_abort(journal_command *command);
  * under its original request. Command publication invokes no caller hook.
  *
  * member returns SOURCE for a reference whose generation is embargoed, and
- * consumes nothing. Encode that member by value if the literal fits the
- * claim. Otherwise abort, before the RAM commit, and begin again.
+ * consumes nothing. Abort, before the RAM commit, and begin again by value
+ * (A38). If that is refused, abort whole and report it.
  */
 journal_request *journal_command_final(journal_command *command);
 

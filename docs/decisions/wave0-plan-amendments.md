@@ -639,3 +639,25 @@ Amends the signed runtime section of journal.h. The header must say all of this.
   token and a conflict checkpoint refused with LIMIT end in a durable CANCELLED through that path, with a kill at each
   step.
 - 2b-3 lands before daily use, because after one failed sync the writer refuses all records until rotation exists.
+
+## A38. Seven corrections to the save and edit rules (advisor, 2026-12-25; reviews of v2-0fv.32 and v2-4ht)
+
+savectl:
+- **(a) Save As onto a name that appears before the rename** ends in IDLE_CLEAN if the buffer's own file is untouched.
+  IDLE_CLEAN means "no conflict", not "saved": saved ID and unsaved state stay, the settlement is SAVE_FAILED, the user is
+  told that the name exists, the other program's file is untouched.
+- **(b) The buffer's file is deleted:** the saved ID becomes unknown, so the buffer counts as unsaved. If the file
+  reappears the ordinary check decides; the old saved ID is never restored because the name is back.
+- **(c) Close with an open token and a stale mapped source:** a protection refused with SOURCE counts as secured and
+  CANCELLED is written, only if the user chose to discard and this save's rename is known not to have happened. An unknown
+  rename outcome is resolved first. CANCELLED does not claim the refused checkpoint, and recovery does not treat the
+  discarded text as protected.
+- **(d) Save As:** the source look just before the rename goes. The validation after the temp is written stays; a temp that
+  failed it is never published. The recheck of the destination stays, and after the rename a changed source is reported.
+- **(e) A failed look at the buffer's own path** no longer bars Save As elsewhere. The source is still validated through the
+  held descriptor before and after the write; if that fails, Save As refuses (v2-b4y is Tobias's decision).
+
+edit (replaces the by-value sentence of A37):
+- **(f) An embargoed member** always makes the command abort before the RAM commit and begin again. By value fitted a 24-byte
+  literal only. LIMIT then leaves text and undo history as they were and is reported.
+- **(g) The bookmark rule for a joined endpoint** is struck: every capture seals the burst, so nothing reaches it.
