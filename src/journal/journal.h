@@ -1099,6 +1099,16 @@ typedef struct journal_recovery_item {
 } journal_recovery_item;
 journal_err journal_recover(journal **out, const char *path, work_pool *pool,
                             piece_reserve *reserve, journal_request **recovery);
+/* The same start for an image that journal_recover could not use (IO): it only
+ * reads what is on the disk, and the writer serves from memory from the first
+ * record on (journal_to_memory). What the image holds is delivered as always,
+ * open saves included. An image that is damaged, or not readable to its end,
+ * gives what is whole in front, and one DAMAGED evidence with the journal's
+ * own path: it stays there as it is. Size 0 if nothing of it can be read; the
+ * session then begins empty. Copies set aside earlier are left to the next
+ * start on the disk. NOMEM is the refusal that remains. */
+journal_err journal_recover_to_memory(journal **out, const char *path, work_pool *pool,
+                                      piece_reserve *reserve, journal_request **recovery);
 bool journal_recovery_checking(const journal_request *recovery, journal_checking *out);
 bool journal_recovery_next(journal_request *recovery, journal_recovery_item *out);
 /* Close returns WAIT and preserves the writer while any request lives,

@@ -18,6 +18,7 @@ static int fail_memory = -1;        /* the n-th write to memory fails */
 static bool refuse_memory;          /* no memory file */
 static int fail_reserve = -1, refuse_jobs;
 static uint64_t flip_at = UINT64_MAX; /* a read shows another byte here */
+static uint64_t broken_from = UINT64_MAX; /* the disk does not read from here on */
 static bool rename_unseen, dir_fails;
 static _Atomic bool barrier_waits, barrier_fails;
 static int memory_fd = -1;          /* the newest memory file, for reading */
@@ -75,6 +76,8 @@ os_err __real_os_file_pread(const os_file *f, void *b, size_t n, uint64_t at, si
 os_err __wrap_os_file_pread(const os_file *f, void *b, size_t n, uint64_t at, size_t *did);
 os_err __wrap_os_file_pread(const os_file *f, void *b, size_t n, uint64_t at, size_t *did)
 {
+    if (at >= broken_from && on_disk(f)) return OS_E_IO;
+    if (broken_from - at < n && on_disk(f)) n = (size_t)(broken_from - at);
     os_err e = __real_os_file_pread(f, b, n, at, did);
     if (e == OS_OK && flip_at >= at && flip_at < at + *did) ((uint8_t *)b)[flip_at - at] ^= 1;
     return e;
@@ -594,6 +597,214 @@ static void t_checkpoint(void)
     }
 }
 
+/* ---- a start on an image that cannot be used ---- */
+
+static void start_in_memory(session *s, const place *p)
+{
+    *s = (session){.r = {.pool = pool, .fd = -1}, .reserve = reserve};
+    disk_steps = 0;
+    REQUIRE(journal_recover_to_memory(&s->r.j, p->path, pool, reserve, &s->recovery) == JOURNAL_OK);
+    session_take(s, p->path);
+    REQUIRE(disk_steps == 0);
+}
+static void start_refused(const place *p)
+{
+    session s;
+    session_start(&s, pool, reserve, p->path, 0);
+    REQUIRE(s.result.status == JOURNAL_IO && s.buffers == 0);
+    session_close(&s);
+}
+static void look_nothing(session *t) { REQUIRE(t->buffers == 0); }
+
+/* An image with the text "abc", an open save of it, and "d" typed after. */
+static void leave_image(place *p, saving *v)
+{
+    char target[256];
+    session s;
+    *p = place_new();
+    session_start(&s, pool, reserve, p->path, 0);
+    a_id = rig_owner(&s.r);
+    submit_insert(&s.r, a_id, 0, "abc");
+    REQUIRE(snprintf(target, sizeof target, "%s/text", p->dir) < (int)sizeof target);
+    saving_begin(&s.r, v, a_id, 0, target, "abc", 3, 7);
+    (void)saving_prepared(&s.r, v);
+    submit_insert(&s.r, a_id, 3, "d");
+    journal_cutoff_release(v->cutoff);
+    session_close(&s);
+    keep_named(p);
+}
+/* The session goes on with key x: the text is "xabcd", and the save ends. */
+static void go_on(session *s, saving *v)
+{
+    rig *r = &s->r;
+    REQUIRE(journal_in_memory(r->j) && journal_state(r->j) == JOURNAL_HEALTHY);
+    found_buffer *b = session_buffer(s, a_id);
+    REQUIRE(says(s, a_id, "abcd") && b->pending != NULL);
+    REQUIRE(rename(v->temp, v->path) == 0);
+    (void)saving_declared(r, v);
+    journal_result at = saving_finished(r, v);
+    REQUIRE(barrier(s, b->pending, at.position).publication == JOURNAL_DURABLE);
+    REQUIRE(try_key(s, a_id) == JOURNAL_OK);
+}
+static void look_saved(session *t)
+{
+    REQUIRE(says(t, a_id, "xabcd") && session_buffer(t, a_id)->pending == NULL);
+}
+
+/* The image is whole, its last record is torn, or it is write-protected: all
+ * of it goes on. */
+static void t_start(void)
+{
+    for (int tail = 0; tail < 3; tail++) {
+        session s;
+        place p;
+        saving v;
+        leave_image(&p, &v);
+        REQUIRE(geteuid() != 0);
+        if (tail == 2) REQUIRE(chmod(p.path, 0400) == 0); /* whole, and only to be read */
+        if (tail == 1) {
+            left_n -= 3;
+            put_file(p.path, left, left_n);
+        }
+        dir_fails = tail != 2;
+        start_refused(&p);
+        dir_fails = false;
+        disk_full = true;
+        start_in_memory(&s, &p);
+        REQUIRE(s.result.status == JOURNAL_OK && s.damages == 0);
+        if (tail == 1) { /* 'd' was the torn record */
+            REQUIRE(says(&s, a_id, "abc") && session_buffer(&s, a_id)->pending != NULL);
+            submit_insert(&s.r, a_id, 3, "d");
+            judge_memory(&p, look_undone);
+        } else {
+            go_on(&s, &v);
+            judge_memory(&p, look_saved);
+        }
+        disk_full = false;
+        named_untouched(&p);
+        session_close(&s);
+        named_untouched(&p);
+        judge_named(&p, tail == 1 ? look_abc : look_undone); /* the next start may have the disk again */
+        place_remove(&p);
+    }
+}
+
+/* Damaged in the middle, or unreadable from some byte on: what is whole in
+ * front goes on, and the user hears of the image, which stays. */
+static void t_start_damaged(void)
+{
+    enum { FLIPPED, BROKEN_LATE, BROKEN_BETWEEN, BROKEN_AT_ONCE, NOT_OURS, HOWS };
+    for (int how = 0; how < HOWS; how++) {
+        session s;
+        place p;
+        saving v;
+        leave_image(&p, &v);
+        size_t cut = left_n - 60; /* in front of the last record, inside the one before (P: a record is at least 41 bytes) */
+        if (how == BROKEN_BETWEEN) cut = left_n - 41; /* (P) in front of the last key: nothing looks torn */
+        if (how == FLIPPED) {
+            left[cut] ^= 1;
+            put_file(p.path, left, left_n);
+        }
+        char copy[256]; /* one more, set aside by an earlier start: its report must not take the journal's name */
+        REQUIRE(snprintf(copy, sizeof copy, "%s.unreported-1", p.path) < (int)sizeof copy);
+        put_file(copy, "old", 3);
+        if (how == BROKEN_LATE || how == BROKEN_BETWEEN) broken_from = cut;
+        if (how == BROKEN_AT_ONCE) broken_from = 0;
+        REQUIRE(geteuid() != 0); /* or the mode would refuse nothing */
+        if (how == NOT_OURS) REQUIRE(chmod(p.path, 0) == 0);
+        if (how == FLIPPED) disk_full = true;
+        start_refused(&p);
+        start_in_memory(&s, &p);
+        broken_from = UINT64_MAX;
+        REQUIRE(chmod(p.path, 0600) == 0);
+        REQUIRE(s.result.status == JOURNAL_DAMAGED && s.damages == 1 && !strcmp(s.name, p.path));
+        REQUIRE(journal_in_memory(s.r.j) && journal_state(s.r.j) == JOURNAL_HEALTHY);
+        if (how != BROKEN_AT_ONCE && how != NOT_OURS) {
+            REQUIRE(says(&s, a_id, "abc") && s.image_size == (how == FLIPPED ? left_n : cut));
+            REQUIRE(!memcmp(s.image, left, s.image_size));
+            judge_memory(&p, look_abc);
+        } else {
+            REQUIRE(s.buffers == 0 && s.image_size == 0);
+            judge_memory(&p, look_nothing);
+        }
+        uint64_t fresh = rig_owner(&s.r);
+        submit_insert(&s.r, fresh, 0, "new");
+        disk_full = false;
+        session_close(&s); /* releases the report: no name changes */
+        named_untouched(&p);
+        REQUIRE(access(copy, F_OK) == 0);
+        place_remove(&p);
+    }
+}
+
+/* No image yet, and no room or no directory for one. */
+static void t_start_absent(void)
+{
+    for (int no_dir = 0; no_dir < 2; no_dir++) {
+        session s;
+        place p = place_new(), at = p;
+        if (no_dir) REQUIRE(snprintf(at.path, sizeof at.path, "%s/none/journal", p.dir) < (int)sizeof at.path);
+        disk_full = true;
+        start_refused(&at);
+        start_in_memory(&s, &at);
+        REQUIRE(s.result.status == JOURNAL_OK && s.buffers == 0 && s.damages == 0);
+        a_id = rig_owner(&s.r);
+        submit_insert(&s.r, a_id, 0, "abc");
+        judge_memory(&p, look_abc);
+        disk_full = false;
+        session_close(&s);
+        REQUIRE(access(at.path, F_OK) != 0);
+        place_remove(&p);
+    }
+}
+
+/* A copy that a start before set aside is for the next start on the disk. */
+static void t_start_copies(void)
+{
+    session s;
+    place p;
+    saving v;
+    char copy[256], done[256];
+    leave_image(&p, &v);
+    REQUIRE(snprintf(copy, sizeof copy, "%s.unreported-1", p.path) < (int)sizeof copy);
+    REQUIRE(snprintf(done, sizeof done, "%s.damaged-1", p.path) < (int)sizeof done);
+    put_file(copy, "old", 3);
+    start_in_memory(&s, &p);
+    REQUIRE(s.result.status == JOURNAL_OK && s.damages == 0);
+    session_close(&s);
+    REQUIRE(access(copy, F_OK) == 0 && access(done, F_OK) != 0);
+    session_start(&s, pool, reserve, p.path, 0);
+    REQUIRE(s.result.status == JOURNAL_DAMAGED && s.damages == 1 && !strcmp(s.name, done));
+    session_close(&s);
+    place_remove(&p);
+}
+
+/* Without memory there is no session, and nothing has changed. */
+static void t_start_refused(void)
+{
+    session s;
+    place p;
+    saving v;
+    leave_image(&p, &v);
+    refuse_memory = true;
+    start_in_memory(&s, &p);
+    REQUIRE(s.result.status == JOURNAL_NOMEM && s.buffers == 0);
+    session_close(&s);
+    refuse_memory = false;
+    unsigned failed = 0;
+    for (fail_memory = 0;; fail_memory = (int)++failed) {
+        start_in_memory(&s, &p);
+        bool reached = fail_memory < 0;
+        REQUIRE(s.result.status == (reached ? JOURNAL_NOMEM : JOURNAL_OK));
+        session_close(&s);
+        if (!reached) break;
+    }
+    fail_memory = -1;
+    REQUIRE(failed >= 1);
+    named_untouched(&p);
+    place_remove(&p);
+}
+
 /* ---- two processes: the lock beside the image, and a kill ---- */
 
 static void in_child(const place *p, int ready, bool small)
@@ -676,6 +887,8 @@ int main(void)
     static const struct { const char *name; void (*run)(void); } all[] = {
         {"small_memory", t_small_memory}, {"two_processes", t_two_processes}, {"stages", t_stages}, {"refused", t_refused}, {"barrier_running", t_barrier_running}, {"lost", t_lost},
         {"owed_then_paid", t_owed_then_paid}, {"limit", t_limit}, {"checkpoint", t_checkpoint},
+        {"start", t_start}, {"start_damaged", t_start_damaged}, {"start_absent", t_start_absent},
+        {"start_copies", t_start_copies}, {"start_refused", t_start_refused},
     };
     const char *only = getenv("ONLY");
     REQUIRE(piece_reserve_create(&reserve) == PIECE_OK);
@@ -683,7 +896,8 @@ int main(void)
         if (only && strcmp(only, all[i].name)) continue;
         if (!pool && all[i].run != t_small_memory && all[i].run != t_two_processes) pool = fixture_pool();
         all[i].run();
-        REQUIRE(!disk_full && fail_reserve < 0 && fail_memory < 0 && !refuse_jobs && !refuse_memory);
+        REQUIRE(!disk_full && fail_reserve < 0 && fail_memory < 0 && !refuse_jobs && !refuse_memory &&
+                broken_from == UINT64_MAX);
         printf("  %s\n", all[i].name);
         fflush(stdout);
     }

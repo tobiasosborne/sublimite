@@ -7,7 +7,6 @@
 
 #include "journal/writer.h"
 
-typedef enum image_place { IMAGE_ON_DISK, IMAGE_IN_MEMORY } image_place;
 typedef struct candidate {
     base_arena memory;              /* this struct and window */
     journal *j;                     /* whom the message is for */

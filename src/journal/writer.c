@@ -1773,7 +1773,7 @@ journal_err journal_writer_restore(journal *j, const journal_writer_start *start
     return funded ? JOURNAL_OK : JOURNAL_LIMIT;
 }
 
-journal_err journal_writer_adopt(journal *j, os_file *image)
+journal_err journal_writer_adopt(journal *j, os_file *image, image_place place)
 {
     ASSERT(j != NULL && image != NULL && j->image_state == IMAGE_PENDING);
     os_stat st;
@@ -1781,6 +1781,7 @@ journal_err journal_writer_adopt(journal *j, os_file *image)
     j->inode = st.id;
     j->image = *image;
     *image = (os_file)OS_FILE_INIT;
+    j->place = place;
     j->image_state = IMAGE_OPEN;
     return JOURNAL_OK;
 }
@@ -1801,7 +1802,7 @@ journal_err journal_writer_open(journal **out, os_file *image, const journal_wri
     journal_err e = journal_writer_new(&j, pool);
     if (e != JOURNAL_OK) return e;
     e = journal_writer_restore(j, start, &(journal_known){0});
-    if (e == JOURNAL_OK) e = journal_writer_adopt(j, image);
+    if (e == JOURNAL_OK) e = journal_writer_adopt(j, image, IMAGE_ON_DISK);
     if (e == JOURNAL_OK) *out = j;
     else release_storage(j);
     return e;

@@ -298,8 +298,9 @@ static void fund_writer(journal_recovery *r)
 static void adopt(journal_recovery *r)
 {
     r->step = STEP_FINISH;
-    if (r->verdict == IMAGE_TORN) r->native_error = os_file_set_size(&r->file, r->plan.prefix.valid_bytes);
-    r->status = r->native_error == OS_OK ? journal_writer_adopt(r->j, &r->file) : JOURNAL_IO;
+    if (r->verdict == IMAGE_TORN && r->to == IMAGE_ON_DISK) /* in memory there is no tail */
+        r->native_error = os_file_set_size(&r->file, r->plan.prefix.valid_bytes);
+    r->status = r->native_error == OS_OK ? journal_writer_adopt(r->j, &r->file, r->to) : JOURNAL_IO;
     if (r->status == JOURNAL_OK) journal_writer_name(r->j, &r->home, journal_recovery_leaf(r));
 }
 
@@ -463,8 +464,8 @@ void journal_recovery_free(journal_recovery *r)
 
 /* ---- the calls ---- */
 
-journal_err journal_recover_within(journal **out, const char *path, work_pool *pool, piece_reserve *reserve,
-                                   uint64_t byte_limit, journal_request **recovery)
+static journal_err recover_to(image_place to, journal **out, const char *path, work_pool *pool,
+                              piece_reserve *reserve, uint64_t byte_limit, journal_request **recovery)
 {
     ASSERT(out != NULL && path != NULL && pool != NULL && reserve != NULL && recovery != NULL);
     size_t len = strlen(path);
@@ -478,6 +479,7 @@ journal_err journal_recover_within(journal **out, const char *path, work_pool *p
     r->pool = pool;
     r->reserve = reserve;
     r->byte_limit = byte_limit;
+    r->to = to;
     r->dir = r->home = (os_dir)OS_DIR_INIT;
     r->file = (os_file)OS_FILE_INIT;
     memcpy(r->path, path, len + 1);
@@ -496,10 +498,22 @@ journal_err journal_recover_within(journal **out, const char *path, work_pool *p
     return JOURNAL_OK;
 }
 
+journal_err journal_recover_within(journal **out, const char *path, work_pool *pool, piece_reserve *reserve,
+                                   uint64_t byte_limit, journal_request **recovery)
+{
+    return recover_to(IMAGE_ON_DISK, out, path, pool, reserve, byte_limit, recovery);
+}
+
 journal_err journal_recover(journal **out, const char *path, work_pool *pool, piece_reserve *reserve,
                             journal_request **recovery)
 {
-    return journal_recover_within(out, path, pool, reserve, (uint64_t)INT64_MAX, recovery);
+    return recover_to(IMAGE_ON_DISK, out, path, pool, reserve, (uint64_t)INT64_MAX, recovery);
+}
+
+journal_err journal_recover_to_memory(journal **out, const char *path, work_pool *pool, piece_reserve *reserve,
+                                      journal_request **recovery)
+{
+    return recover_to(IMAGE_IN_MEMORY, out, path, pool, reserve, (uint64_t)INT64_MAX, recovery);
 }
 
 bool journal_recovery_checking(const journal_request *recovery, journal_checking *out)

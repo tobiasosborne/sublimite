@@ -107,13 +107,9 @@ static inline journal_result session_finish(session *s, journal_request *q)
     return got;
 }
 
-/* Starts recovery and takes every item. limit 0: none. */
-static inline void session_start(session *s, work_pool *pool, piece_reserve *reserve, const char *path,
-                                 uint64_t limit)
+/* The recovery has begun: takes every item. */
+static inline void session_take(session *s, const char *path)
 {
-    *s = (session){.r = {.pool = pool, .fd = -1}, .reserve = reserve};
-    REQUIRE((limit ? journal_recover_within(&s->r.j, path, pool, reserve, limit, &s->recovery)
-                   : journal_recover(&s->r.j, path, pool, reserve, &s->recovery)) == JOURNAL_OK);
     REQUIRE(journal_request_result(s->recovery).status == JOURNAL_WAIT);
     REQUIRE(journal_state(s->r.j) == JOURNAL_RECOVERING);
     s->result = session_wait(s, s->recovery);
@@ -148,6 +144,16 @@ static inline void session_start(session *s, work_pool *pool, piece_reserve *res
     }
     for (size_t i = 0; i < s->buffers; i++) REQUIRE((s->buffer[i].tree == NULL) == s->buffer[i].explained);
     s->r.fd = open(path, O_RDWR | O_CLOEXEC);
+}
+
+/* Starts recovery and takes every item. limit 0: none. */
+static inline void session_start(session *s, work_pool *pool, piece_reserve *reserve, const char *path,
+                                 uint64_t limit)
+{
+    *s = (session){.r = {.pool = pool, .fd = -1}, .reserve = reserve};
+    REQUIRE((limit ? journal_recover_within(&s->r.j, path, pool, reserve, limit, &s->recovery)
+                   : journal_recover(&s->r.j, path, pool, reserve, &s->recovery)) == JOURNAL_OK);
+    session_take(s, path);
 }
 
 static inline found_buffer *session_buffer(session *s, uint64_t owner)

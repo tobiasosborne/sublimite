@@ -13,6 +13,10 @@ uint32_t journal_crc32c_extend(uint32_t crc, const uint8_t *data, size_t len);
  * full mailbox is repeated, not the work. */
 typedef enum job_phase { JOB_RUN, JOB_DELIVER } job_phase;
 
+/* Where the image that serves is: under its name, or without one in memory
+ * (v2-a9c). */
+typedef enum image_place { IMAGE_ON_DISK, IMAGE_IN_MEMORY } image_place;
+
 /* An image certified through file_end, whose last non-PAD record is sequence
  * (0: none). The high-waters cover every key and buffer id the image
  * mentions. byte_limit is the largest file end the writer may promise to any
@@ -64,7 +68,7 @@ typedef struct journal_known {
  * only. JOURNAL_IO when the descriptor cannot be identified. */
 journal_err journal_writer_new(journal **out, work_pool *pool);
 journal_err journal_writer_restore(journal *j, const journal_writer_start *start, const journal_known *known);
-journal_err journal_writer_adopt(journal *j, os_file *image);
+journal_err journal_writer_adopt(journal *j, os_file *image, image_place place);
 /* Takes over *dir, where the adopted image has the name leaf. Without it the
  * writer cannot put another image in its place: a lost writeback stays. */
 void journal_writer_name(journal *j, os_dir *dir, const char *leaf);

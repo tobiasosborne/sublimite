@@ -19,14 +19,34 @@ sync, and not one byte of the named image changes.
   `journal_rotate` has to answer SUPERSEDED there (v2-0fv.30, ordinary rotation).
 - **DURABLE** then means only that the record is in memory.
 
-## 2. What the application does (v2-0fv.34 or after it; nothing of this is built)
+## 2. The start in memory (`journal_recover_to_memory`)
+
+The same recovery with the same items, for an image that `journal_recover` answered with IO. It only reads the disk, opens
+the image for reading alone, and puts the whole part of it into memory. The writer goes on from there.
+
+- **Whole, torn at the end, or write-protected:** everything is delivered, open saves included. Status OK.
+- **Damaged, or not readable to its end:** what is whole in front is delivered. Status DAMAGED, with one evidence under the
+  journal's own path, because the image stays there. This also holds when the reading stops exactly between two records,
+  where nothing in the bytes shows it.
+- **Not readable at all:** an empty session and the same evidence with size 0. **No image, or no directory:** an empty one
+  without evidence.
+- Copies an earlier start set aside are neither reported nor renamed. Renaming would put the oldest copy over the journal,
+  because the report here carries the journal's own name.
+- NOMEM stays a refusal.
+
+One fault of the start on the disk is repaired with it: a new image that could not be written whole left its part under
+`<journal>.new`, and on a full disk that keeps the last free bytes.
+
+## 3. What the application does (v2-0fv.34 or after it; nothing of this is built)
 
 | When | Call or rule |
 |---|---|
 | `journal_reconcile` left a GAP as it was, or answered IO or NOMEM for the other conditions | Keep the reason (`native_error` of the request that failed). Then `journal_to_memory` every turn until it is not WAIT. RECOVERING, an open command and LIMIT are no reason to move |
-| WAIT | Typing and saves wait, keys stay queued. `app_journal_down` is false, or a save would take the direct path |
-| OK | The row says "Crash recovery is off: <reason>" for as long as `journal_in_memory` is true |
-| NOMEM or IO | Typing is refused with the reason and the direct save is the last resort. Try again by the repair clock |
+| `journal_recover` answered IO | Close that journal, then `journal_recover_to_memory` with the same path and the lock still held. Take its items as always. The row says that crash recovery is off, and why. A DAMAGED evidence with the journal's own path: "The recovery file <path> cannot be used and was left as it is". NOMEM: refuse the start as today |
+| The lock is taken | Refuse as today. A start in memory needs the lock too, or two editors would later claim one name |
+| `journal_to_memory`: WAIT | Typing and saves wait, keys stay queued. `app_journal_down` is false, or a save would take the direct path |
+| `journal_to_memory`: OK | The row says "Crash recovery is off: <reason>" for as long as `journal_in_memory` is true |
+| `journal_to_memory`: NOMEM or IO | Typing is refused with the reason and the direct save is the last resort. Try again by the repair clock |
 | OK, and a save was under way | Call `savectl_resolve` if its controller is not idle. SAVED: say so. CANCELLED: the file was not replaced; begin the save again **once**, from the look at the file, so that a changed or protected file is asked about |
 | A save ends SAVED in memory | "Saved. Crash recovery is off: <reason>" |
 | Admission and fence of a save in memory | Refuse it if another text or a kept draft rests on that file. Name the text and what the user can do |
@@ -34,12 +54,13 @@ sync, and not one byte of the named image changes.
 | A reply that promises durability | Not while `journal_in_memory` is true |
 | Always | The descriptor of the `.lock` file stays open until the process ends. The journal never opens or renames that file |
 
-## 3. Evidence
+## 4. Evidence
 
 `tests/journal_memory_test.c` (release, ASan and TSan): the disk fills at each of 7 points of a session with an open save and
 an open group, with room for 0, 1 and 40 bytes. After every move the named image is unchanged byte for byte and restarts to
 the earlier text; the image in memory restarts to the whole one. Also: every refusal, each place where the disk repair gets
 stuck, a checkpoint in the middle, two processes with the lock and a kill, and a process that can reserve nothing more.
+The start has a case for each line of section 2, and one for memory that fails at each write.
 `savectl_writer_test` moves the journal at five points of a real save.
 
 What a save needs after the move, seen there: with PREPARED torn or its barrier lost it ends CANCELLED and the second request
@@ -54,9 +75,9 @@ saves. With the declaration or FINISHED torn it ends SAVED by itself; with FINIS
 
 The box was busy, so these are upper observations and not limits. An image that must first be read from the disk takes longer.
 
-## 4. What it does not cover
+## 5. What it does not cover
 
 - **Memory that is really exhausted.** Linux rarely refuses memory; it kills. Seen: under a hard limit of 48 MiB, moving a
   64 MiB image ended the process by SIGKILL, without an error. The named image then holds everything but the record that the
   disk had refused. NOMEM comes only from a refused reservation, an exhausted descriptor table or strict overcommit.
-- The start in memory and the way back are commits of their own.
+- The way back to the disk is a commit of its own. Until it lands, recovery stays off until the next start.

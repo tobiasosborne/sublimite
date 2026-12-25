@@ -4,7 +4,8 @@
  *
  * Order of effects: the image is read whole, every text is rebuilt in memory,
  * the writer is funded, and only then is a byte on disk changed. A recovery
- * that fails leaves the image as it was. */
+ * that fails leaves the image as it was, and so does one that goes on in
+ * memory (v2-a9c): that one writes nothing to the disk at all. */
 #ifndef JOURNAL_RECOVER_H
 #define JOURNAL_RECOVER_H
 
@@ -71,7 +72,7 @@ typedef enum image_verdict {
     IMAGE_ABSENT,   /* no file, or an empty one */
     IMAGE_SOUND,
     IMAGE_TORN,     /* the last append stopped part way */
-    IMAGE_DAMAGED   /* anything else: set aside */
+    IMAGE_DAMAGED   /* anything else: set aside, or left where it is by a start in memory */
 } image_verdict;
 
 /* A whole damaged image. On disk it is "<journal>.unreported-i" until a
@@ -116,6 +117,7 @@ struct journal_recovery {
     work_pool *pool;
     piece_reserve *reserve;
     uint64_t byte_limit;
+    image_place to;                 /* where the writer will serve from */
     recovery_step step, after_close;
     recovery_lease lease;
     work_handle job;                /* the last one lent to */
