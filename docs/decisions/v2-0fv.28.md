@@ -39,8 +39,10 @@ writer enters the branch, and there is nothing to delete.
    displaced generation returns `JOURNAL_WAIT`: the embargo would otherwise
    make a funded command unresolved.
 8. **A refused member consumes nothing.** `journal_command_member` returns
-   `JOURNAL_SOURCE` for an embargoed key; the caller encodes the same member by
-   value or aborts.
+   `JOURNAL_SOURCE` for an embargoed key. The command was begun for a reference
+   of 60 bytes, so the same member goes by value only if the literal fits what
+   is left of that claim. Otherwise the caller aborts and begins again with a
+   claim for the literal; both ways are in `t_refused_member_by_value`.
 9. **A seal is written once.** After a full pool or a torn PAD, the barrier is
    resubmitted for the end already sealed. A second PAD would need credit that
    nobody reserved (found in self-review; `t_sealed_once`).
@@ -48,6 +50,47 @@ writer enters the branch, and there is nothing to delete.
     Generation keys are not recycled inside one image, so after that many
     sources and saves an acquisition returns `JOURNAL_LIMIT`; rotation (2b-3)
     starts a new image.
+11. **A capture funds seals and slots apart** (A37). A barrier needs bytes for
+    its PAD and a request slot, and either can be short alone. The cutoff
+    therefore keeps three of each, and rules (a) to (d) hold for each kind by
+    itself. A barrier for a position that is already durable takes a slot and
+    no seal. A seal granted and not used returns whole to the cutoff it came
+    from, or becomes free if that cutoff was released.
+12. **A BASE overtakes every older checkpoint of its buffer**, at capture too:
+    the ended ones report `JOURNAL_SUPERSEDED`, and no request joins across a
+    BASE. A second BASE is a new reload; it is not joined to the first.
+13. **Nothing joins behind a held record of the same buffer** (`record_held`).
+    A held BASE, TARGET, SAVE or by-reference final changes what a join must
+    cover, and the change is applied only when the record is whole. The request
+    returns `JOURNAL_WAIT`. Every other reader of such state stands after
+    `admission()`, which refuses while any record is held.
+14. **A held record has no position to sync.** The runtime gives its position
+    when it is published. `journal_sync` of the empty position a caller got
+    with `JOURNAL_HELD` returns `JOURNAL_WAIT`; a retry can reach it, so it is
+    no caller error. The signed text did not name this case.
+
+## Every ASSERT, asked: can a short or failed write reach it?
+
+Two could, and are changed:
+
+| where | was | now |
+|---|---|---|
+| `journal_capture` | the displaced generation is ACTIVE, asked before admission; a declaration still held leaves it DECLARING | asked after `admission()`; a held record gives `JOURNAL_WAIT` (`t_capture_of_a_torn_declaration`) |
+| `journal_sync` | the position belongs to this image; the result of a held record does not | an empty position gives `JOURNAL_WAIT`; a foreign one is still a caller error |
+
+The others stand. They fall into five kinds:
+
+- arguments: NULL, sizes, enum ranges, handles of another journal;
+- codec results for bytes this module encoded itself, within bounds checked
+  just before;
+- the ledger: a promise is taken whole or not at all, so spending more than
+  one holds is a defect of this file, whatever the disk does;
+- states read after `admission()`, when no record is held;
+- checkpoint, barrier and job states that only this file sets, from deliveries.
+
+`journal_command_final` asserts a healthy journal. That is the header's
+contract: the caller reads `journal_state` before its RAM commit and returns to
+the event loop only after the final, and no write lies between the two.
 
 ## State axes
 
@@ -70,7 +113,20 @@ rotation will call it, and until then the suites do.
 
 ## Tests
 
-`journal_test` (san, tsan), `law2_journal_test` (law2), `journal_writer_fuzz`.
+`journal_test` and `journal_ledger_test` (san, tsan), `law2_journal_test`
+(law2), `journal_writer_fuzz`.
+
+`journal_ledger_test` is the landing reviewer's random driver in house style.
+It knows the header and nothing of the writer: it keeps its own ledger of free
+capacity and of each save's credits, predicts every `JOURNAL_LIMIT`, and at the
+end asks for exactly what is free and then for one byte more. It fails if a
+situation it is there for did not occur in the fixed 600 seeds. It finds each
+of the review's five must-fix defects and the loss of each rule of A37 when that
+rule is put out of force as a whole. The last look found three narrower breaks
+of the credit rules that it and journal_test miss (bead v2-2x9); the writer
+keeps all three. Its images are memfds, at most 1 GiB in all (G); 600 seeds
+write 8.4 MiB (P: 8,599 KiB counted by the run).
+
 The fuzzer replays each image with the landed reader and compares every origin
 with a plain text model; its image is a memfd, so it writes no disk (A36).
 

@@ -50,6 +50,7 @@ tests/indent_test.c := san
 tests/ipc_test.c := san tsan
 tests/isolation_test.c := san
 tests/journal_codec_test.c := san tsan
+tests/journal_ledger_test.c := san tsan
 tests/journal_test.c := san tsan
 tests/law2_base_test.c := law2
 tests/law2_file_test.c := law2

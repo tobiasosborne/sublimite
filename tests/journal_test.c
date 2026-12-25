@@ -75,6 +75,16 @@ work_handle __wrap_work_submit(work_pool *p, work_job job)
     return __real_work_submit(p, job);
 }
 
+/* Entries of the next journal's request table; 0 leaves it alone. */
+static size_t request_slots;
+int __real_base_pool_init(base_pool *p, size_t size, size_t align, size_t capacity);
+int __wrap_base_pool_init(base_pool *p, size_t size, size_t align, size_t capacity)
+{
+    size_t n = request_slots; /* the table is the first pool a journal makes */
+    request_slots = 0;
+    return __real_base_pool_init(p, size, align, n ? n : capacity);
+}
+
 /* Occupies the one bulk worker, so a journal job stays queued. */
 static _Atomic bool blocker_gate;
 static void blocker(work_ctx *c)
@@ -646,6 +656,123 @@ static void t_stale_restatement(void)
     rig_close(&r);
 }
 
+/* A reload under the same buffer: the checkpoint of the text before it never
+ * completes, in no state of its worker, and no request joins it. */
+static void t_reload_ends_checkpoints(void)
+{
+    for (int turns = 0; turns < 4; turns++) {
+        rig r;
+        rig_open(&r, pool, 0);
+        uint64_t a = rig_owner(&r), covered = 0;
+        (void)bind_source(&r, a, "/f", 10);
+        piece_tree *told, *tnew;
+        piece_snapshot *old = snapshot_of(big, sizeof big, &told), *new = snapshot_of("new", 3, &tnew);
+        journal_checkpoint_goal any = {.current_id = 1};
+        journal_request *q = checkpoint(&r, a, old, any, NULL), *joined = NULL;
+        for (int i = 0; i < turns; i++) rig_turn(&r);
+        journal_generation g = source_named("/f", 11);
+        journal_request *d = NULL;
+        uint64_t k = 0;
+        REQUIRE(journal_source_key(r.j, &g, &k, &d) == JOURNAL_OK);
+        journal_request_release(d);
+        uint8_t p[16];
+        size_t n = 0;
+        journal_base b = {.generation_key = k, .content_id = 2};
+        REQUIRE(journal_base_encode(p, sizeof p, &n, &b) == JOURNAL_CODEC_OK);
+        if (turns == 3) next_write = WRITE_SHORT;
+        d = append(&r, JOURNAL_REC_BASE, a, p, n);
+        if (turns == 3) {
+            /* While the BASE is held the old instance is not yet overtaken. */
+            REQUIRE(journal_checkpoint_request(r.j, a, new, any, NULL, NULL, NULL, &joined) ==
+                        JOURNAL_WAIT && joined == NULL);
+            REQUIRE(journal_reconcile(r.j) == JOURNAL_OK);
+        }
+        journal_request_release(d);
+        type_key(&r, a, 0, '!');
+        if (turns % 2) {
+            joined = checkpoint(&r, a, new, any, NULL);
+            REQUIRE(joined != q && rig_finish(&r, joined).status == JOURNAL_OK);
+        }
+        REQUIRE(rig_finish(&r, q).status == JOURNAL_SUPERSEDED);
+        image im;
+        image_read(&im, r.fd);
+        REQUIRE(im.err == JOURNAL_CODEC_OK);
+        REQUIRE(image_count(&im, JOURNAL_REC_CHECKPOINT_COMMIT, a) == (turns % 2 ? 1u : 0u));
+        const journal_origin *newest = image_owner(&im, a)->origins;
+        covered = newest->covered;
+        REQUIRE(newest->test == (turns % 2 ? JOURNAL_INDEPENDENT_TEXT : JOURNAL_VERIFIED_BASE));
+        REQUIRE(covered > 4); /* (P) GENERATION, BASE, BEGIN, GENERATION precede the reload */
+        image_free(&im);
+        piece_snapshot_release(old);
+        piece_snapshot_release(new);
+        piece_close(told);
+        piece_close(tnew);
+        rig_close(&r);
+    }
+}
+
+/* What a held record will change is not known to be true: no request joins an
+ * instance on the strength of the state before it. */
+static void t_no_join_behind_a_held_record(void)
+{
+    for (int held = 0; held < 2; held++) {
+        rig r;
+        rig_open(&r, pool, 0);
+        uint64_t a = rig_owner(&r), g = bind_source(&r, a, "/f", 10);
+        piece_tree *t;
+        piece_snapshot *s = snapshot_of("abcde", 5, &t);
+        journal_checkpoint_goal any = {.current_id = 1};
+        journal_target to = {.binding = JOURNAL_TARGET_BOUND, .path = (const uint8_t *)"/old", .path_len = 4};
+        journal_request *q = checkpoint(&r, a, s, any, held ? &to : NULL), *k, *none = NULL;
+        if (held == 0) { /* an undo by reference */
+            journal_command *c = NULL;
+            REQUIRE(journal_command_begin(r.j, a, (journal_member_claim){0},
+                                          JOURNAL_REC_RESTORE_BASE_RANGE, 32, &c) == JOURNAL_OK);
+            fill_restore(c, g);
+            next_write = WRITE_SHORT;
+            k = journal_command_final(c);
+        } else { /* a new destination */
+            uint8_t p[128];
+            size_t n = target_payload(p, sizeof p, "/new");
+            next_write = WRITE_SHORT;
+            k = append(&r, JOURNAL_REC_TARGET, a, p, n);
+        }
+        REQUIRE(journal_checkpoint_request(r.j, a, s, any, held ? &to : NULL, NULL, NULL, &none) ==
+                    JOURNAL_WAIT && none == NULL);
+        REQUIRE(journal_reconcile(r.j) == JOURNAL_OK);
+        journal_request *fresh = checkpoint(&r, a, s, any, held ? &to : NULL);
+        REQUIRE(fresh != q && rig_finish(&r, q).status == JOURNAL_SUPERSEDED);
+        REQUIRE(rig_finish(&r, fresh).status == JOURNAL_OK);
+        journal_request_release(k);
+        piece_snapshot_release(s);
+        piece_close(t);
+        rig_close(&r);
+    }
+}
+
+/* A caller may read the empty position of a held record and call sync only
+ * after the repair. The answer goes by the argument, not by the writer. */
+static void t_sync_of_a_position_read_too_early(void)
+{
+    rig r;
+    rig_open(&r, pool, 0);
+    uint64_t a = rig_owner(&r);
+    uint8_t p[128];
+    size_t n = target_payload(p, sizeof p, "/new");
+    next_write = WRITE_SHORT;
+    journal_request *k = append(&r, JOURNAL_REC_TARGET, a, p, n), *y = NULL;
+    journal_position early = journal_request_result(k).position;
+    REQUIRE(early.image_epoch == 0);
+    REQUIRE(journal_sync(r.j, NULL, early, &y) == JOURNAL_WAIT && !y);
+    REQUIRE(journal_reconcile(r.j) == JOURNAL_OK);
+    REQUIRE(journal_request_result(k).position.image_epoch != 0);
+    REQUIRE(journal_sync(r.j, NULL, early, &y) == JOURNAL_WAIT && !y);
+    REQUIRE(journal_sync(r.j, NULL, journal_request_result(k).position, &y) == JOURNAL_OK);
+    REQUIRE(rig_finish(&r, y).publication == JOURNAL_DURABLE);
+    journal_request_release(k);
+    rig_close(&r);
+}
+
 static void backing_hold(void *ctx) { (void)ctx; }
 static bool validate(void *ctx, const piece_backing *b)
 {
@@ -963,6 +1090,71 @@ static void t_capture_refused(void)
     rig_close(&r);
 }
 
+/* A torn write is no caller's bug (A15): the calls that follow it wait. */
+static void t_capture_of_a_torn_declaration(void)
+{
+    rig r;
+    rig_open(&r, pool, 0);
+    uint64_t a = rig_owner(&r), k = 0;
+    type_key(&r, a, 0, 'x');
+    journal_generation g = source_named("/f", 10);
+    journal_request *d = NULL, *y = NULL;
+    next_write = WRITE_SHORT;
+    REQUIRE(journal_source_key(r.j, &g, &k, &d) == JOURNAL_OK && k == 1);
+    journal_capture_info info;
+    memset(&info, 0xa5, sizeof info);
+    journal_cutoff *cut = NULL;
+    REQUIRE(journal_capture(r.j, a, k, 2, &info, &cut) == JOURNAL_WAIT && !cut && info_is(&info, 0xa5));
+    REQUIRE(journal_reconcile(r.j) == JOURNAL_OK);
+    REQUIRE(journal_capture(r.j, a, k, 2, &info, &cut) == JOURNAL_OK);
+    journal_cutoff_release(cut);
+    journal_request_release(d);
+    /* The position of a held record is not known yet. */
+    next_write = WRITE_SHORT;
+    d = key(&r, a, 1, 'y');
+    REQUIRE(journal_sync(r.j, NULL, journal_request_result(d).position, &y) == JOURNAL_WAIT && !y);
+    REQUIRE(journal_reconcile(r.j) == JOURNAL_OK);
+    REQUIRE(journal_sync(r.j, NULL, journal_request_result(d).position, &y) == JOURNAL_OK);
+    REQUIRE(rig_finish(&r, y).publication == JOURNAL_DURABLE);
+    journal_request_release(d);
+    rig_close(&r);
+}
+
+/* A member refused for its embargoed reference consumed nothing. By value it
+ * fits the claim only when the literal does; else the group begins again. */
+static void t_refused_member_by_value(void)
+{
+    for (int fits = 0; fits < 2; fits++) {
+        rig r;
+        rig_open(&r, pool, 0);
+        uint64_t a = rig_owner(&r), b = rig_owner(&r), g = bind_source(&r, a, "/f", 10);
+        journal_command *c = NULL;
+        journal_capture_info info;
+        journal_cutoff *cut = NULL;
+        REQUIRE(journal_command_begin(r.j, a, ONE_RESTORE, JOURNAL_REC_COMMAND_COMMIT, 0, &c) == JOURNAL_OK);
+        REQUIRE(journal_capture(r.j, b, g, 2, &info, &cut) == JOURNAL_OK);
+        fill_restore(c, g);
+        write_calls = 0;
+        REQUIRE(journal_command_member(c, JOURNAL_REC_COMMAND_RESTORE_BASE_RANGE, 32) == JOURNAL_SOURCE);
+        REQUIRE(write_calls == 0);
+        size_t n = fits ? 24 : 100; /* (P) the claim holds 64 - 32 - 8 = 24 */
+        if (!fits) {
+            journal_command_abort(c);
+            journal_member_claim m = {.count = 1, .framed_bytes = 40 + n, .largest_frame = 40 + n};
+            REQUIRE(journal_command_begin(r.j, a, m, JOURNAL_REC_COMMAND_COMMIT, 0, &c) == JOURNAL_OK);
+        }
+        fill_insert(c, 0, big, n);
+        REQUIRE(journal_command_member(c, JOURNAL_REC_COMMAND_INSERT, 8 + n) == JOURNAL_OK);
+        journal_request_release(journal_command_final(c));
+        image im;
+        image_read(&im, r.fd);
+        REQUIRE(im.err == JOURNAL_CODEC_OK && image_commands(&im, a) == 1);
+        image_free(&im);
+        journal_cutoff_release(cut);
+        rig_close(&r);
+    }
+}
+
 /* A provisional command that already emitted a reference to the displaced
  * generation cannot become visible after the capture: the capture waits for it. */
 static void t_capture_provisional_reference(void)
@@ -1073,7 +1265,7 @@ static void t_save_closes(void)
         got = journal_request_result(q);
         REQUIRE(got.status == JOURNAL_OK);
         journal_request_release(q);
-        REQUIRE(journal_sync(r.j, NULL, got.position, &y) == JOURNAL_OK);
+        REQUIRE(journal_sync(r.j, cut, got.position, &y) == JOURNAL_OK);
         REQUIRE(rig_finish(&r, y).publication == JOURNAL_DURABLE);
         journal_cutoff_release(cut);
         REQUIRE(journal_range_allowed(r.j, info.new_key) == !cancel);
@@ -1093,6 +1285,259 @@ static void t_save_closes(void)
     }
 }
 
+/* ---- who pays for a barrier (A37) ----------------------------------------- */
+typedef struct saving {
+    uint64_t owner;
+    journal_capture_info info;
+    journal_cutoff *cut;
+} saving;
+
+static saving save_begin(rig *r, uint64_t owner)
+{
+    saving s = {.owner = owner};
+    REQUIRE(journal_capture(r->j, owner, 0, 2, &s.info, &s.cut) == JOURNAL_OK);
+    return s;
+}
+
+static journal_position record_at(rig *r, journal_record_type type, uint64_t owner, const uint8_t *p,
+                                  size_t n)
+{
+    journal_request *q = append(r, type, owner, p, n);
+    journal_result got = journal_request_result(q);
+    REQUIRE(got.status == JOURNAL_OK);
+    journal_request_release(q);
+    return got.position;
+}
+
+static journal_position save_prepared(rig *r, const saving *s)
+{
+    uint8_t p[256];
+    journal_save v = {.phase = JOURNAL_SAVE_PREPARED, .token = s->info.token};
+    v.prepared.new_key = s->info.new_key;
+    v.prepared.snapshot_sequence = s->info.position.sequence;
+    v.prepared.saved_content_id = 1;
+    v.prepared.expected_presence = JOURNAL_ABSENT;
+    v.prepared.witness = (journal_save_witness){.volume = 1, .index_low = 100 + s->owner, .size = 5000};
+    v.prepared.path = (const uint8_t *)"/f";
+    v.prepared.path_len = 2;
+    return record_at(r, JOURNAL_REC_SAVE, s->owner, p, save_payload(p, sizeof p, &v));
+}
+
+static journal_position save_finished(rig *r, const saving *s)
+{
+    uint8_t p[256];
+    size_t n = 0;
+    journal_generation g = source_named("/f", 100 + s->owner);
+    g.key = s->info.new_key;
+    g.flags = 0;
+    REQUIRE(journal_generation_encode(p, sizeof p, &n, &g) == JOURNAL_CODEC_OK);
+    (void)record_at(r, JOURNAL_REC_GENERATION, 0, p, n);
+    journal_save v = {.phase = JOURNAL_SAVE_FINISHED, .token = s->info.token};
+    v.finished.installed_key = s->info.new_key;
+    v.finished.snapshot_sequence = s->info.position.sequence;
+    v.finished.saved_content_id = 1;
+    v.finished.path = (const uint8_t *)"/f";
+    v.finished.path_len = 2;
+    return record_at(r, JOURNAL_REC_SAVE, s->owner, p, save_payload(p, sizeof p, &v));
+}
+
+static journal_position save_cancelled(rig *r, const saving *s)
+{
+    uint8_t p[256];
+    journal_save v = {.phase = JOURNAL_SAVE_CANCELLED, .token = s->info.token};
+    return record_at(r, JOURNAL_REC_SAVE, s->owner, p, save_payload(p, sizeof p, &v));
+}
+
+/* Keys of owner until not one more fits. The last one's position. */
+static journal_position fill(rig *r, uint64_t owner)
+{
+    journal_position last = {0};
+    journal_command *c = NULL;
+    while (journal_command_begin(r->j, owner, (journal_member_claim){0}, JOURNAL_REC_INSERT, 9, &c) ==
+           JOURNAL_OK) {
+        fill_insert(c, 0, "k", 1);
+        journal_request *q = journal_command_final(c);
+        last = journal_request_result(q).position;
+        journal_request_release(q);
+    }
+    return last;
+}
+
+/* A barrier to its end. The status is the admission's. */
+static journal_err synced(rig *r, journal_cutoff *payer, journal_position through)
+{
+    journal_request *q = NULL;
+    journal_err e = journal_sync(r->j, payer, through, &q);
+    REQUIRE((e == JOURNAL_OK) == (q != NULL));
+    if (e == JOURNAL_OK) REQUIRE(rig_finish(r, q).publication == JOURNAL_DURABLE);
+    return e;
+}
+
+/* Two saves, and nobody else asks for a barrier. What the first one returns
+ * is typed away; the second still ends. */
+static void t_two_saves_in_a_full_image(void)
+{
+    rig r;
+    rig_open(&r, pool, 60000);
+    uint64_t a = rig_owner(&r), b = rig_owner(&r), c = rig_owner(&r);
+    type_key(&r, a, 0, 'a');
+    type_key(&r, b, 0, 'b');
+    saving sa = save_begin(&r, a), sb = save_begin(&r, b);
+    journal_position pa = save_prepared(&r, &sa);
+    (void)save_prepared(&r, &sb);
+    (void)fill(&r, c);
+    REQUIRE(synced(&r, sa.cut, pa) == JOURNAL_OK);
+    REQUIRE(synced(&r, sa.cut, save_finished(&r, &sa)) == JOURNAL_OK);
+    journal_cutoff_release(sa.cut);
+    (void)fill(&r, c);
+    REQUIRE(synced(&r, sb.cut, save_finished(&r, &sb)) == JOURNAL_OK);
+    journal_cutoff_release(sb.cut);
+    rig_close(&r);
+}
+
+/* (a) A barrier of no save has free capacity or nothing. With room in the
+ * image a save pays none of its own, however many barriers it asks for. */
+static void t_free_capacity_pays_first(void)
+{
+    rig r;
+    rig_open(&r, pool, 100000);
+    uint64_t a = rig_owner(&r), c = rig_owner(&r);
+    type_key(&r, a, 0, 'a');
+    saving s = save_begin(&r, a);
+    journal_position at = save_prepared(&r, &s);
+    for (int i = 0; i < 5; i++) {
+        REQUIRE(synced(&r, s.cut, at) == JOURNAL_OK);
+        journal_request *k = key(&r, c, 0, 'k');
+        at = journal_request_result(k).position;
+        journal_request_release(k);
+    }
+    /* All three of its credits are still there. */
+    for (int i = 0; i < 2; i++) {
+        at = fill(&r, c);
+        REQUIRE(at.sequence != 0);
+        REQUIRE(synced(&r, NULL, at) == JOURNAL_LIMIT);
+        REQUIRE(synced(&r, s.cut, at) == JOURNAL_OK);
+    }
+    (void)fill(&r, c);
+    REQUIRE(synced(&r, s.cut, save_finished(&r, &s)) == JOURNAL_OK);
+    journal_cutoff_release(s.cut);
+    rig_close(&r);
+}
+
+/* (b) Before PREPARED no credit serves, not its own and not another save's. */
+static void t_no_credit_before_prepared(void)
+{
+    rig r;
+    rig_open(&r, pool, 60000);
+    uint64_t a = rig_owner(&r), b = rig_owner(&r), c = rig_owner(&r);
+    type_key(&r, a, 0, 'a');
+    type_key(&r, b, 0, 'b');
+    saving sa = save_begin(&r, a), sb = save_begin(&r, b);
+    journal_position pa = save_prepared(&r, &sa), at = fill(&r, c);
+    REQUIRE(synced(&r, sb.cut, at) == JOURNAL_LIMIT);
+    journal_cutoff_release(sb.cut);
+    (void)fill(&r, c);
+    REQUIRE(synced(&r, sa.cut, pa) == JOURNAL_OK);
+    (void)fill(&r, c);
+    REQUIRE(synced(&r, sa.cut, save_cancelled(&r, &sa)) == JOURNAL_OK);
+    journal_cutoff_release(sa.cut);
+    rig_close(&r);
+}
+
+/* (c) One save alone in a full image: two barriers before the terminal, a
+ * third is refused, and the terminal's is not. */
+static void t_last_credit_is_the_terminals(void)
+{
+    for (int cancel = 0; cancel < 2; cancel++) {
+        rig r;
+        rig_open(&r, pool, 60000);
+        uint64_t a = rig_owner(&r), c = rig_owner(&r);
+        type_key(&r, a, 0, 'a');
+        saving s = save_begin(&r, a);
+        (void)save_prepared(&r, &s);
+        for (int i = 0; i < 3; i++) {
+            journal_position at = fill(&r, c);
+            REQUIRE(at.sequence != 0);
+            REQUIRE(synced(&r, s.cut, at) == (i < 2 ? JOURNAL_OK : JOURNAL_LIMIT));
+        }
+        REQUIRE(synced(&r, s.cut, cancel ? save_cancelled(&r, &s) : save_finished(&r, &s)) == JOURNAL_OK);
+        journal_cutoff_release(s.cut);
+        rig_close(&r);
+    }
+}
+
+/* (d) A durable position costs no seal, and one seal pays once: what the
+ * other requests under it did not use returns to its own cutoff, or is free
+ * after that cutoff's release. */
+static void t_unspent_credit_returns(void)
+{
+    rig r;
+    rig_open(&r, pool, 60000);
+    uint64_t a = rig_owner(&r), b = rig_owner(&r), c = rig_owner(&r);
+    type_key(&r, a, 0, 'a');
+    type_key(&r, b, 0, 'b');
+    saving sa = save_begin(&r, a), sb = save_begin(&r, b);
+    journal_position pa = save_prepared(&r, &sa), pb = save_prepared(&r, &sb), at = fill(&r, c);
+    /* The seal of sb carries all three requests. */
+    journal_request *q[3] = {0};
+    REQUIRE(journal_sync(r.j, sb.cut, pb, &q[0]) == JOURNAL_OK);
+    REQUIRE(journal_sync(r.j, sa.cut, pa, &q[1]) == JOURNAL_OK);
+    REQUIRE(journal_sync(r.j, sa.cut, at, &q[2]) == JOURNAL_OK);
+    for (int i = 0; i < 3; i++) REQUIRE(rig_finish(&r, q[i]).publication == JOURNAL_DURABLE);
+    for (int i = 0; i < 9; i++) REQUIRE(synced(&r, i % 2 ? sa.cut : NULL, pa) == JOURNAL_OK);
+    /* So sa has three again: two for other records, one for its terminal. */
+    for (int i = 0; i < 2; i++) {
+        at = fill(&r, c);
+        REQUIRE(at.sequence != 0 && synced(&r, sa.cut, at) == JOURNAL_OK);
+    }
+    at = fill(&r, c);
+    REQUIRE(journal_sync(r.j, sb.cut, at, &q[0]) == JOURNAL_OK);
+    REQUIRE(journal_sync(r.j, sa.cut, save_finished(&r, &sa), &q[1]) == JOURNAL_OK);
+    journal_cutoff_release(sa.cut);
+    REQUIRE(rig_finish(&r, q[0]).publication == JOURNAL_DURABLE);
+    REQUIRE(rig_finish(&r, q[1]).publication == JOURNAL_DURABLE);
+    /* The third was not needed, and its cutoff is gone: it is free. */
+    journal_request *k = key(&r, c, 0, 'k');
+    REQUIRE(synced(&r, NULL, journal_request_result(k).position) == JOURNAL_OK);
+    journal_request_release(k);
+    journal_cutoff_release(sb.cut);
+    rig_close(&r);
+}
+
+/* The request table is a capacity like any other: with none of it free a save
+ * still gets its three barriers and its terminal. */
+static void t_save_closes_in_a_full_request_table(void)
+{
+    rig r;
+    journal_request *held[16], *q[3];
+    size_t n = 0;
+    request_slots = 12;
+    rig_open(&r, pool, 0);
+    uint64_t a = rig_owner(&r), c = rig_owner(&r);
+    type_key(&r, a, 0, 'a');
+    saving s = save_begin(&r, a);
+    journal_position at = save_prepared(&r, &s);
+    journal_command *none = NULL;
+    while (journal_command_begin(r.j, c, (journal_member_claim){0}, JOURNAL_REC_INSERT, 9, &none) ==
+           JOURNAL_OK) {
+        fill_insert(none, 0, "k", 1);
+        held[n++] = journal_command_final(none);
+    }
+    REQUIRE(n > 1);
+    REQUIRE(synced(&r, NULL, at) == JOURNAL_LIMIT);
+    REQUIRE(journal_sync(r.j, s.cut, at, &q[0]) == JOURNAL_OK);
+    REQUIRE(journal_sync(r.j, s.cut, journal_request_result(held[n - 1]).position, &q[1]) == JOURNAL_OK);
+    uint8_t p[256];
+    journal_save v = {.phase = JOURNAL_SAVE_CANCELLED, .token = s.info.token};
+    journal_request *end = append(&r, JOURNAL_REC_SAVE, a, p, save_payload(p, sizeof p, &v));
+    REQUIRE(journal_sync(r.j, s.cut, journal_request_result(end).position, &q[2]) == JOURNAL_OK);
+    for (int i = 0; i < 3; i++) REQUIRE(rig_finish(&r, q[i]).publication == JOURNAL_DURABLE);
+    journal_request_release(end);
+    while (n) journal_request_release(held[--n]);
+    journal_cutoff_release(s.cut);
+    rig_close(&r);
+}
+
 /* ---- lifetime and cost --------------------------------------------------- */
 static void t_close_waits(void)
 {
@@ -1110,12 +1555,16 @@ static void t_close_waits(void)
     REQUIRE(journal_capture(r.j, a, 0, 2, &info, &cut) == JOURNAL_OK);
     REQUIRE(journal_close(r.j) == JOURNAL_WAIT);
     journal_cutoff_release(cut);
-    /* A released request of a frame that never lands does not pin the writer. */
+    /* A held key is the only copy of its text: closing would drop it, also
+     * after its caller let go of the request. */
     next_write = WRITE_ERROR;
-    q = key(&r, a, 1, 'y');
+    journal_request_release(key(&r, a, 1, 'y'));
     REQUIRE(journal_close(r.j) == JOURNAL_WAIT);
-    journal_request_release(q);
-    REQUIRE(journal_close(r.j) == JOURNAL_OK);
+    REQUIRE(journal_reconcile(r.j) == JOURNAL_OK && journal_close(r.j) == JOURNAL_OK);
+    image im;
+    image_read(&im, r.fd);
+    REQUIRE(im.err == JOURNAL_CODEC_OK && image_commands(&im, a) == 2);
+    image_free(&im);
     close(r.fd);
     /* Another client's mail is not the journal's. */
     rig_open(&r, pool, 0);
@@ -1159,10 +1608,15 @@ int main(int argc, char **argv)
 #define T(x) {#x, x}
         T(t_key), T(t_group_hook), T(t_group_abort), T(t_final_reserved), T(t_failed_append),
         T(t_failed_checkpoint_records), T(t_fair_service), T(t_one_checkpoint_per_buffer),
-        T(t_refused_replacement), T(t_stale_delivery), T(t_stale_restatement), T(t_source_failure),
+        T(t_refused_replacement), T(t_stale_delivery), T(t_stale_restatement), T(t_reload_ends_checkpoints), T(t_no_join_behind_a_held_record),
+        T(t_sync_of_a_position_read_too_early),
+        T(t_source_failure),
         T(t_submission_refused), T(t_sync_watermark), T(t_sealed_once), T(t_sync_failure), T(t_source_key),
-        T(t_capture_embargo), T(t_capture_refused), T(t_capture_provisional_reference),
-        T(t_save_closes), T(t_close_waits), T(t_append_cost),
+        T(t_capture_embargo), T(t_capture_refused), T(t_capture_provisional_reference), T(t_capture_of_a_torn_declaration),
+        T(t_refused_member_by_value),
+        T(t_save_closes), T(t_two_saves_in_a_full_image),
+        T(t_free_capacity_pays_first), T(t_no_credit_before_prepared), T(t_last_credit_is_the_terminals),
+        T(t_unspent_credit_returns), T(t_save_closes_in_a_full_request_table), T(t_close_waits), T(t_append_cost),
     };
     for (size_t i = 0; i < sizeof big; i++) big[i] = (uint8_t)('a' + i % 23);
     pool = fixture_pool();
