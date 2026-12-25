@@ -442,3 +442,9 @@ clean:
 # paths are relative to their fixture roots, so import only our configurations.
 DEP_DIRS := $(wildcard $(addprefix $(B)/,$(CFGS)))
 -include $(if $(DEP_DIRS),$(shell find $(DEP_DIRS) -name '*.d'))
+
+# Observe the owner's full-FIFO wait without exposing a production hook.
+LDFLAGS_plat_test := -Wl,--wrap=os_waitset_modify
+LDFLAGS_law2_plat_test := $(LDFLAGS_plat_test)
+$(B)/rel/tests/law2_plat_test: private LDLIBS += $(LDFLAGS_law2_plat_test) -lxcb
+$(foreach c,rel san tsan,$(B)/$(c)/tests/plat_test): private LDLIBS += -lxcb
