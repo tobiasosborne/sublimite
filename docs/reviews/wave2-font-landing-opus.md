@@ -131,3 +131,41 @@ own caller sets it to 0.
 fixture does not copy `vendor/`. It hides a vendored file from the rules for `vendor/`, and a checkout without symlink
 support gets a one-line text file. Better: `-isystem vendor` for `font`, as the `atlasbake` rule already does, and let
 the fixture copy that one header.
+
+## Re-check at e707239e
+
+**DO NOT LAND.** M1, M2 and M3 are fixed. The fix for M4 causes one new wrong glyph (M5), which takes about three lines to repair.
+
+**M5. A colour face now loses its blank characters.** `font_face_text_glyph` (`src/font/face.c:354`) asks every glyph of a
+colour face for ink. NBSP, em space and narrow NBSP never have any, so the face that maps them counts as missing.
+- **Input:** the embedded DejaVu Sans Mono with one table tag renamed to `COLR`, as `file`, px 16, `limits.faces = 1`.
+  Key U+00A0, span 1, FONT_TEXT. **Expected** (contract: a valid glyph without coverage settles as EMPTY, and ceb533d
+  returns it): FONT_EMPTY. **Actual:** `font_compose` gives FONT_NEED_FACE, then `font_resolve` gives FONT_CAPACITY,
+  which the service paints as "?". U+2003 and U+202F do the same. With no fonts known to fontconfig the result is INVALID.
+- **Reach:** narrow. It needs a monospaced primary with a colour table (none is installed here) and a full face grant or
+  no usable discovery. Otherwise the key costs one needless discovery and then settles EMPTY.
+- **Proposal:** skip the ink test for the blank characters U+0020, U+00A0, U+1680, U+2000 to U+200A, U+202F, U+205F,
+  U+2800 and U+3000. I built that in a copy: the input gives EMPTY again and `font_system_test` passes, M4's case
+  included. With this fix and its test, I see no need for another review round.
+
+| Check | Result |
+|---|---|
+| M1 inputs | Ignored SIGCHLD and SA_NOCLDWAIT both return the DejaVu path. All 15 earlier cases are bounded. No descriptor or process left. |
+| M1, two threads | 80 mixed calls (reply, stop, killed child, deadline), with SIGCHLD first ignored: 0 wrong, 0 left over. Same under tsan, no report. |
+| `os_run_capture`, read | The leader is watched with WNOWAIT, so its PID and group stay reserved until after the kill, then it is reaped. On ECHILD nothing is signalled. Each end has its own result. The disposition is reset before every spawn, as os.h says. |
+| M2 inputs | The changed embedded face and all three Rotis fonts load. No outline font on this machine is refused now. |
+| M2, lookup paths | All callers go through `font_face_glyph`, which checks the range in 64 bits. GSUB results are checked in `shape`, composite parts at load, and `font_face_draw` checks again. |
+| M3 | My three hostile fonts, the 65,535-glyph one included, end in FONT_LIMIT. All 554 installed CFF faces pass. Composition charges the caller's visit grant, the new ink test included. |
+| M4 input | The text key now draws from the next face that has ink. |
+| Pixels and lookups | 238,050 glyphs and 6,700 ASCII sheets against plain stb: largest difference 1 of 255. 18.4 million lookups: 0 differences. |
+| Structured mutation, sanitizers | 4.78 million inputs on 5 fonts, 1.98 million accepted and drawn. 8 more runs with the colour path forced on. No report in `src/font`. |
+| Fuzz targets, 55 s each | 244,778 and 1,098,236 inputs. No crash, leak or timeout. |
+| Suites | 18 font runs (release, sanitizer, tsan), `os_test` in release and sanitizer, the bake check, check-symbols and check-exports: exit 0. |
+| Rollback | 11,288 forced runs, 0 off the entry mark. |
+
+**Backlog, new:**
+1. After stdout closes, a child that has not quite exited is only seen at the next 50 ms wake: 5 of 40 `fc-match` calls and
+   30 of 40 `/bin/echo` calls took over 50 ms (M) [mains, load about 6]. Waiting on a pidfd would remove this.
+2. `os_environment_mu` has one user. `getenv` in `os_env_get` and `os_app_dir` does not take it. No code in `src/` writes the
+   environment, so nothing can go wrong today; the lock has no effect.
+3. The older os.h comment "Child processes (spawn, kill, wait) were removed" now contradicts the function below it.
