@@ -104,7 +104,7 @@ static const char *edit_phase_name(edit_phase p)
 static const char *save_name(const app *a, const app_buffer *b)
 {
     if (a->saving.b == b) return "WRITING";
-    return b->save == APP_SAVE_CHANGED ? "IDLE_CHANGED" : "IDLE_CLEAN";
+    return b->save == APP_SAVE_HELD && (b->needs & APP_CONSENT_REPLACE) ? "IDLE_CHANGED" : "IDLE_CLEAN";
 }
 
 static const char *outcome_name(app_save_state s)
@@ -113,8 +113,7 @@ static const char *outcome_name(app_save_state s)
     case APP_SAVE_NONE: return "NO_SAVE";
     case APP_SAVE_RUNNING: return "ADMITTED";
     case APP_SAVE_SAVED: return "SAVED";
-    case APP_SAVE_CHANGED:
-    case APP_SAVE_PROTECTED:
+    case APP_SAVE_HELD:
     case APP_SAVE_FAILED: break;
     }
     return "SAVE_FAILED";
@@ -375,7 +374,7 @@ static app_result execute(app *a, app_command *cmd)
         return r;
     }
     if (cmd->verb == APP_SAVE) {
-        r = app_save_request(b, APP_CONSENT_PROTECTED | (b->save == APP_SAVE_CHANGED ? APP_CONSENT_REPLACE : 0u));
+        r = app_save_request(b, APP_CONSENT_PROTECTED | APP_CONSENT_REPLACE);
         if (r.status == APP_OK) {
             b->save_call = cmd->call;
             cmd->call = (app_call){ 0 };

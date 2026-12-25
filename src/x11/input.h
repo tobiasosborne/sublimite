@@ -27,6 +27,7 @@ typedef struct x11_input {
     x11_clock clock;
     uint8_t down[32];               /* keycode bitmap: keys currently held (drops server repeats) */
     uint8_t swallowed[32];          /* keycodes whose press never reached the consumer: their release is consumed too */
+    uint8_t stale[32];              /* keycodes that may have been down before we could know, until their release */
     uint8_t grab_down[32], grab_swallowed[32]; /* the two maps as another client's keyboard grab began */
     uint32_t rep_delay_ms, rep_rate_hz;
     bool     rep_active;
@@ -65,6 +66,11 @@ bool x11_input_button(x11_input *in, const xcb_button_press_event_t *ev, bool pr
 /* Focus events of mode NotifyGrab/Ungrab or pointer-only detail do not change keyboard focus: false for those.
  * mode/detail are the X FocusIn/FocusOut fields. */
 bool x11_focus_relevant(uint8_t mode, uint8_t detail);
+/* The keyboard came: a FocusIn or an EnterNotify of any mode. Every key counts as down already, and its next press
+ * as stale, until the server's list or a release tells otherwise. */
+void x11_input_arrived(x11_input *in);
+/* Any KeymapNotify: the keycodes 8..255 that are down now. A key it leaves out is up, so its next press is new. */
+void x11_input_listed(x11_input *in, const uint8_t keys[31]);
 /* Forget held keys, repeat and compose state (real focus change). */
 void x11_input_focus_reset(x11_input *in);
 /* Another client took the keyboard (FocusOut, mode Grab): the same reset, but the keys held now are remembered. */

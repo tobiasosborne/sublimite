@@ -142,9 +142,9 @@ static void pressure(void)
             e.u.key.text == PLAT_TEXT_NONE && e.u.key.len == 0);
     e = f_next(p);
     REQUIRE(e.seq == ++seq && e.kind == PLAT_EV_SURFACE && e.u.surface.pixel_w == 410);
+    f_closes(2);            /* before the first is read, both are one */
     e = f_next(p);
     REQUIRE(e.kind == PLAT_EV_CLOSE && e.seq == ++seq);
-    f_sync();
     REQUIRE(f_quiet(p));
     f_close_message();      /* the client refused the first: this one is new */
     e = f_next(p);
@@ -434,7 +434,8 @@ static void f_ungrab(void)
 }
 
 /* Everything sent so far gives exactly these focus changes and key
- * transitions: F0 F1, P<code><text>, R<code>. Local repeats are not listed. */
+ * transitions: F0 F1, P<code><text>, p<code><text> for a stale press,
+ * R<code>. Local repeats are not listed. */
 static void f_keys(plat *p, const char *want)
 {
     char got[128] = "";
@@ -447,7 +448,7 @@ static void f_keys(plat *p, const char *want)
         int wrote = 0;
         if (e.kind == PLAT_EV_FOCUS) wrote = snprintf(got + n, sizeof got - n, "F%d ", e.u.focused);
         else if (e.kind == PLAT_EV_KEY && k->action != PLAT_REPEAT)
-            wrote = snprintf(got + n, sizeof got - n, "%c%u%.*s ", k->action == PLAT_PRESS ? 'P' : 'R',
+            wrote = snprintf(got + n, sizeof got - n, "%c%u%.*s ", k->action == PLAT_RELEASE ? 'R' : k->stale ? 'p' : 'P',
                              k->code, k->len, (const char *)k->utf8);
         REQUIRE(wrote >= 0 && (size_t)wrote < sizeof got - n);
         n += (size_t)wrote;
@@ -464,8 +465,9 @@ static void f_repeats(plat *p)
     REQUIRE(e.u.key.action == PLAT_REPEAT);
 }
 
-/* P: evdev codes of A and Shift_L. */
+/* P: evdev codes of A, S and Shift_L. */
 #define F_A 38
+#define F_S 39
 #define F_SHIFT 50
 
 static void grab_release(plat *p, xcb_window_t other)
@@ -559,11 +561,12 @@ static void grab_foreign_key(plat *p, xcb_window_t other)
     f_ungrab();
     f_key(F_A, true, 0);
     f_fake(XCB_KEY_RELEASE, F_A, 0, 0);
-    f_keys(p, "P38a R38 ");
+    f_keys(p, "p38a R38 ");
 }
 
 /* A hotkey client grabs a key synchronously and hands it back. The server
- * ends the grab, with the key already down, before it replays the press. */
+ * ends the grab, with the key already down, before it replays the press:
+ * nothing tells it from the repeat of a key still held. */
 static void grab_replayed(plat *p, xcb_window_t other)
 {
     (void)other;
@@ -572,14 +575,102 @@ static void grab_replayed(plat *p, xcb_window_t other)
     f_fake(XCB_KEY_PRESS, F_A, 0, 0);
     REQUIRE(!xcb_request_check(f_x, xcb_allow_events_checked(f_x, XCB_ALLOW_REPLAY_KEYBOARD, XCB_CURRENT_TIME)));
     f_fake(XCB_KEY_RELEASE, F_A, 0, 0);
-    f_keys(p, "P38a R38 ");
+    f_keys(p, "p38a R38 ");
     REQUIRE(!xcb_request_check(f_x, xcb_ungrab_key_checked(f_x, F_A, f_root, XCB_MOD_MASK_ANY)));
+}
+
+/* Held as the focus came: the next repeat is a press, and a stale one. The
+ * send-event copy stands for that repeat. A key pressed since is a new one,
+ * whatever else is held. */
+static void focus_key_held(plat *p, xcb_window_t other)
+{
+    f_real_focus(other);
+    f_fake(XCB_KEY_PRESS, F_A, 0, 0);
+    f_fake(XCB_KEY_PRESS, F_SHIFT, 0, 0);
+    f_real_focus(f_window);
+    f_key(F_A, true, XCB_MOD_MASK_SHIFT);
+    f_fake(XCB_KEY_PRESS, F_S, 0, 0);
+    f_fake(XCB_KEY_RELEASE, F_S, 0, 0);
+    f_fake(XCB_KEY_RELEASE, F_A, 0, 0);
+    f_fake(XCB_KEY_PRESS, F_A, 0, 0);
+    f_fake(XCB_KEY_RELEASE, F_A, 0, 0);
+    f_fake(XCB_KEY_RELEASE, F_SHIFT, 0, 0);
+    f_keys(p, "F0 F1 p38A P39S R39 R38 P38A R38 R50 ");
+}
+
+static void f_keymap(uint8_t code)
+{
+    xcb_keymap_notify_event_t e = {.response_type = XCB_KEYMAP_NOTIFY};
+    if (code) e.keys[code / 8 - 1] = (uint8_t)(1u << (code % 8));
+    f_send(&e, sizeof e);
+}
+
+/* The server's list of the keys that are down comes directly after the focus.
+ * Until it does, any key may be one of them. */
+static void focus_no_list(plat *p, xcb_window_t other)
+{
+    (void)other;
+    f_focus(true);
+    f_fake(XCB_KEY_PRESS, F_A, 0, 0);
+    f_fake(XCB_KEY_RELEASE, F_A, 0, 0);
+    f_fake(XCB_KEY_PRESS, F_A, 0, 0);
+    f_fake(XCB_KEY_RELEASE, F_A, 0, 0);
+    f_keys(p, "F1 p38a R38 P38a R38 ");
+    f_focus(true);
+    f_fake(XCB_KEY_PRESS, F_A, 0, 0);
+    f_keymap(F_A);
+    f_fake(XCB_KEY_PRESS, F_S, 0, 0);
+    f_fake(XCB_KEY_RELEASE, F_S, 0, 0);
+    f_fake(XCB_KEY_RELEASE, F_A, 0, 0);
+    f_fake(XCB_KEY_PRESS, F_A, 0, 0);
+    f_fake(XCB_KEY_RELEASE, F_A, 0, 0);
+    f_keys(p, "F1 p38a P39s R39 R38 P38a R38 ");
+    /* A later list without the key: it was released since. */
+    f_focus(true);
+    f_keymap(F_A);
+    f_keymap(0);
+    f_fake(XCB_KEY_PRESS, F_A, 0, 0);
+    f_fake(XCB_KEY_RELEASE, F_A, 0, 0);
+    f_keys(p, "F1 P38a R38 ");
+}
+
+/* Without a window manager the keyboard may follow the pointer. */
+static void pointer_key_held(plat *p, xcb_window_t other)
+{
+    (void)other;                            /* P: f_other places it there. */
+    f_fake(XCB_MOTION_NOTIFY, 0, 580, 420);
+    f_real_focus(XCB_INPUT_FOCUS_POINTER_ROOT);
+    f_fake(XCB_KEY_PRESS, F_A, 0, 0);
+    f_fake(XCB_MOTION_NOTIFY, 0, 100, 100);
+    f_key(F_A, true, 0);
+    f_fake(XCB_KEY_RELEASE, F_A, 0, 0);
+    f_fake(XCB_KEY_PRESS, F_A, 0, 0);
+    f_fake(XCB_KEY_RELEASE, F_A, 0, 0);
+    f_keys(p, "F0 p38a R38 P38a R38 ");
+    f_real_focus(f_window);
+    f_keys(p, "F1 ");
+}
+
+/* A new layout forgets the held keys; the next repeat is a press again. */
+static void layout_key_held(plat *p, xcb_window_t other)
+{
+    (void)other;
+    f_fake(XCB_KEY_PRESS, F_A, 0, 0);
+    f_keys(p, "P38a ");
+    f_map_change();
+    (void)f_find(p, PLAT_EV_KEYMAP);
+    f_key(F_A, true, 0);
+    f_fake(XCB_KEY_RELEASE, F_A, 0, 0);
+    f_fake(XCB_KEY_PRESS, F_A, 0, 0);
+    f_fake(XCB_KEY_RELEASE, F_A, 0, 0);
+    f_keys(p, "p38z R38 P38z R38 ");
 }
 
 static void grabs(int only)
 {
     static void (*const rows[])(plat *, xcb_window_t) = {grab_release, grab_focus_leaves, grab_focus_returns,
-        grab_key_kept, grab_modifier_kept, grab_foreign_key, grab_replayed};
+        grab_key_kept, grab_modifier_kept, grab_foreign_key, grab_replayed,
+        focus_key_held, focus_no_list, pointer_key_held, layout_key_held /* last: it changes the map */};
     f_init();
     plat *p = f_open();
     xcb_window_t other = f_other();
