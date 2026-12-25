@@ -100,8 +100,9 @@ layout_result layout_open(base_arena *, layout_limits, work_pool *navigation_rea
  * answer's top, or a follow command brings a scrolled-off caret back. */
 layout_result layout_begin(layout *, const layout_input *);
 
-/* Advance by up to the shared credit and the admitted quantum. Zero
- * credit performs no work. Outputs are written only on READY. MORE means
+/* Advance by up to the shared credit and the admitted quantum. Zero credit
+ * does no text work, but may retire a finished reader. Outputs are written
+ * only on READY. MORE means
  * call again now. WAIT means wait for the navigation reader, a newer rank
  * observation via RELABEL, or a superseding begin. After a wake of a shared
  * reader, step every layout on it. Both retain cursors

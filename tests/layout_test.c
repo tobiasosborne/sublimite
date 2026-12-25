@@ -584,9 +584,13 @@ static void reader_wait_case(layout *l, piece_reserve *reserve, work_pool *reade
            stopped.line_stages == still.line_stages && stopped.rank_queries == still.rank_queries);
 
     if (mode == RESUME_READ) {
-        assert(sem_post(&delayed.resume) == 0);
-        /* The reader's one wake is spent here. A zero credit step must not hide it (E11). */
+        /* Drain the wakes of earlier cases while this read is held. The next
+         * wake is this reader's only one. A zero credit step must not hide it (E11). */
         struct pollfd wake = {.fd = os_wake_fd(work_pool_wake(reader)), .events = POLLIN};
+        work_mailbox_drain(reader, unexpected_mail, NULL);
+        assert(poll(&wake, 1, 0) == 0);
+        assert(layout_step(l, 0, &answer, &view) == LAYOUT_WAIT);
+        assert(sem_post(&delayed.resume) == 0);
         assert(poll(&wake, 1, -1) == 1);
         work_mailbox_drain(reader, unexpected_mail, NULL);
         assert(layout_step(l, 0, &answer, &view) == LAYOUT_MORE);
