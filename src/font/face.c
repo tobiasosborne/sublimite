@@ -23,6 +23,7 @@ static void font_stb_assert_fail(void);
 
 struct font_stb_ctx {
     base_arena *arena;
+    font_draw_budget *budget;
     jmp_buf fail;
 };
 
@@ -79,6 +80,7 @@ static int32_t rds16(const uint8_t *d, uint64_t at)
 
 #include "font/cff_tables.h"
 #include "font/cff_guard.h"
+#include "font/flatten.h"
 
 enum {
     /* Depth and component cap from the v1 TrueType preflight. */
@@ -396,4 +398,219 @@ font_rc font_face_validate(font_face *out, font_bytes b, uint32_t index, work_ct
     }
     *out = candidate;
     return FONT_OK;
+}
+
+static int32_t font_round(float x)
+{
+    return (int32_t)(x >= 0 ? x + 0.5f : x - 0.5f);
+}
+
+font_rc font_face_size(font_face *f, uint32_t px, font_sizing sizing)
+{
+    if (!px || px > 4096u) return FONT_LIMIT; /* Donor maximum physical size. */
+    switch (sizing) {
+    case FONT_PIXEL_HEIGHT:
+        f->scale = stbtt_ScaleForPixelHeight(&f->info, (float)px);
+        return FONT_OK;
+    case FONT_EM_PIXELS:
+        f->scale = stbtt_ScaleForMappingEmToPixels(&f->info, (float)px);
+        return FONT_OK;
+    }
+    return FONT_INVALID;
+}
+
+static int32_t font_advance(const font_face *f, uint32_t g)
+{
+    uint32_t count = rd16(f->info.data, (uint32_t)f->info.hhea + 34u);
+    uint32_t index = g < count ? g : count - 1;
+    return (int32_t)rd16(f->info.data, (uint32_t)f->info.hmtx + 4u * index);
+}
+
+font_rc font_face_cell(const font_face *f, font_cell *out)
+{
+    int a, d;
+    stbtt_GetFontVMetrics(&f->info, &a, &d, NULL);
+    uint32_t ascent = (uint32_t)font_round((float)a * f->scale);
+    uint32_t descent = (uint32_t)font_round(-(float)d * f->scale);
+    int32_t advance = 0;
+    for (uint32_t i = 0; i < FONT_ASCII_COUNT; ++i) {
+        uint32_t g = font_face_glyph(f, FONT_ASCII_FIRST + i);
+        if (!g) return FONT_MISSING;
+        int32_t w = font_advance(f, g);
+        if (w == 0 || (i && w != advance)) return FONT_INVALID;
+        advance = w;
+    }
+    uint32_t width = (uint32_t)font_round((float)advance * f->scale);
+    if (!width || !(ascent + descent)) return FONT_LIMIT;
+    *out = (font_cell){width, ascent + descent, ascent, descent};
+    return FONT_OK;
+}
+
+static int16_t tt_coord(float x)
+{
+    /* The stb composite formula can produce out-of-range values even with
+     * valid 16-bit operands. Guard the conversion before storing vertices. */
+    if (!(x > -32769.0f && x < 32768.0f)) font_stb_assert_fail();
+    return (int16_t)x;
+}
+
+static void tt_transform(stbtt_vertex *v, const float m[6], float sx, float sy)
+{
+    int16_t x = v->x, y = v->y;
+    v->x = tt_coord(sx * (m[0] * x + m[2] * y + m[4]));
+    v->y = tt_coord(sy * (m[1] * x + m[3] * y + m[5]));
+    x = v->cx;
+    y = v->cy;
+    v->cx = tt_coord(sx * (m[0] * x + m[2] * y + m[4]));
+    v->cy = tt_coord(sy * (m[1] * x + m[3] * y + m[5]));
+}
+
+static int tt_vertices(const stbtt_fontinfo *info, uint32_t gid, stbtt_vertex **out,
+                       font_stb_ctx *ctx)
+{
+    font_work(); /* Includes components whose glyphs have no points. */
+    font_bytes b = tt_glyph(info, gid);
+    *out = NULL;
+    if (!b.len) return 0;
+    int32_t contours = rds16(b.data, 0);
+    if (!contours) return 0;
+    if (contours > 0) {
+        size_t points = 1u + rd16(b.data, 8u + 2u * (uint32_t)contours);
+        if (!font_spend(&ctx->budget->visits, points)) font_stb_fail(FONT_LIMIT);
+        return stbtt__GetGlyphShapeTT(info, (int)gid, out);
+    }
+
+    int count = 0;
+    uint32_t flags, at = 10;
+    do {
+        const uint8_t *part = b.data + at;
+        flags = rd16(part, 0);
+        uint32_t child = rd16(part, 2), pos = 4;
+        float m[6] = {1, 0, 0, 1, 0, 0};
+        if (flags & 1u) {
+            m[4] = (float)rds16(part, 4);
+            m[5] = (float)rds16(part, 6);
+            pos += 4;
+        } else {
+            m[4] = (float)(int8_t)part[4];
+            m[5] = (float)(int8_t)part[5];
+            pos += 2;
+        }
+        if (flags & 8u) {
+            m[0] = m[3] = (float)rds16(part, pos) / 16384.0f;
+        } else if (flags & 64u) {
+            m[0] = (float)rds16(part, pos) / 16384.0f;
+            m[3] = (float)rds16(part, pos + 2) / 16384.0f;
+        } else if (flags & 128u) {
+            for (size_t j = 0; j < 4; ++j)
+                m[j] = (float)rds16(part, pos + 2 * j) / 16384.0f;
+        }
+        stbtt_vertex *vertices;
+        int added = tt_vertices(info, child, &vertices, ctx);
+        if (added) {
+            if (added > INT_MAX - count ||
+                !font_spend(&ctx->budget->visits, (size_t)count + (size_t)added * 2u))
+                font_stb_fail(FONT_LIMIT);
+            float sx = (float)STBTT_sqrt(m[0] * m[0] + m[1] * m[1]);
+            float sy = (float)STBTT_sqrt(m[2] * m[2] + m[3] * m[3]);
+            for (int i = 0; i < added; ++i) tt_transform(vertices + i, m, sx, sy);
+            if (count) {
+                stbtt_vertex *merged = font_stb_alloc((size_t)(count + added) * sizeof *merged, ctx);
+                memcpy(merged, *out, (size_t)count * sizeof *merged);
+                memcpy(merged + count, vertices, (size_t)added * sizeof *merged);
+                *out = merged;
+            } else {
+                *out = vertices;
+            }
+            count += added;
+        }
+        at += tt_component_size(flags);
+    } while (flags & 32u);
+    return count;
+}
+
+static int clip(int v, int bound)
+{
+    return v < 0 ? 0 : v > bound ? bound : v;
+}
+
+static void font_draw(const font_face *f, uint32_t gid, const font_cell *cell,
+                      uint8_t *tile, int width, size_t stride, font_stb_ctx *ctx,
+                      font_metric *metric)
+{
+    stbtt_fontinfo info = f->info;
+    info.userdata = ctx;
+    int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+    stbtt_vertex *vertices = NULL;
+    int count;
+    if (!info.cff.size) {
+        stbtt_GetGlyphBox(&info, (int)gid, &x0, &y0, &x1, &y1);
+        count = tt_vertices(&info, gid, &vertices, ctx);
+    } else {
+        stbtt__csctx bounds = STBTT__CSCTX_INIT(1);
+        if (!font_cff_run(&info, (int)gid, &bounds, &ctx->budget->visits, INT_MAX))
+            font_stb_assert_fail();
+        x0 = bounds.min_x;
+        y0 = bounds.min_y;
+        x1 = bounds.max_x;
+        y1 = bounds.max_y;
+        count = bounds.num_vertices;
+        if (count) {
+            vertices = font_stb_alloc((size_t)count * sizeof *vertices, ctx);
+            stbtt__csctx output = STBTT__CSCTX_INIT(0);
+            output.pvertices = vertices;
+            if (!font_cff_run(&info, (int)gid, &output, &ctx->budget->visits, (size_t)count))
+                font_stb_assert_fail();
+        }
+    }
+
+    /* Design coordinates are int16 and scale <= 4096. Both clipped and
+     * unscaled bitmap extrema are representable without a pixel allocation. */
+    int left = (int)floorf((float)x0 * f->scale), right = (int)ceilf((float)x1 * f->scale);
+    int top = (int)floorf(-(float)y1 * f->scale), bottom = (int)ceilf(-(float)y0 * f->scale);
+    if (metric) *metric = (font_metric){font_round((float)font_advance(f, gid) * f->scale),
+        left, top, (uint32_t)(right - left), (uint32_t)(bottom - top)};
+    int ascent = (int)cell->ascent, height = (int)cell->height;
+    int x = clip(left, width), y = clip(top + ascent, height);
+    int w = clip(right, width) - x, h = clip(bottom + ascent, height) - y;
+    if (!count || w <= 0 || h <= 0) return;
+
+    int contours = 0;
+    for (int i = 0; i < count; ++i)
+        if (vertices[i].type == STBTT_vmove) ++contours;
+    if (!contours) return;
+    int *lengths = font_stb_alloc((size_t)contours * sizeof *lengths, ctx);
+    float flatness = 0.35f / f->scale; /* Signed bakes use the donor's 0.35 px. */
+    int points = font_flatten_pass(vertices, count, flatness * flatness, NULL, lengths);
+    stbtt__point *flat = font_stb_alloc((size_t)points * sizeof *flat, ctx);
+    font_flatten_pass(vertices, count, flatness * flatness, flat, lengths);
+    uint8_t *pixels = font_stb_alloc((size_t)w * (size_t)h, ctx);
+    memset(pixels, 0, (size_t)w * (size_t)h);
+    stbtt__bitmap bitmap = {w, h, w, pixels};
+    stbtt__rasterize(&bitmap, flat, lengths, contours, f->scale, f->scale,
+                    0, 0, x, y - ascent, 1, ctx);
+    for (int row = 0; row < h; ++row) {
+        uint8_t *dst = tile + (size_t)(y + row) * stride + (size_t)x;
+        const uint8_t *src = pixels + (size_t)row * (size_t)w;
+        for (int i = 0; i < w; ++i)
+            if (src[i] > dst[i]) dst[i] = src[i];
+    }
+}
+
+font_rc font_face_draw(const font_face *f, uint32_t gid, const font_cell *cell,
+                       uint8_t *tile, size_t width, size_t stride, base_arena *scratch,
+                       font_draw_budget *budget, font_metric *metric)
+{
+    if (!gid || gid >= (uint32_t)f->info.numGlyphs) return FONT_MISSING;
+    if (!font_spend(&budget->outlines, 1)) return FONT_LIMIT;
+    base_arena_mark_t mark = base_arena_mark(scratch);
+    font_stb_ctx ctx = {.arena = scratch, .budget = budget};
+    int jumped = setjmp(ctx.fail);
+    if (!jumped) {
+        font_stb_current = &ctx;
+        font_draw(f, gid, cell, tile, (int)width, stride, &ctx, metric);
+    }
+    font_stb_current = NULL;
+    base_arena_reset_to_mark(scratch, mark);
+    return (font_rc)jumped;
 }

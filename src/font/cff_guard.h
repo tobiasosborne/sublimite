@@ -14,12 +14,14 @@ static void font_cff_move(stbtt__csctx *ctx, float dx, float dy)
 }
 static void font_cff_line(stbtt__csctx *ctx, float dx, float dy)
 {
+    if (!ctx->num_vertices) font_stb_assert_fail();
     font_cff_coord(ctx->x + dx, ctx->y + dy);
     stbtt__csctx_rline_to(ctx, dx, dy);
 }
 static void font_cff_curve(stbtt__csctx *ctx, float dx1, float dy1,
                            float dx2, float dy2, float dx3, float dy3)
 {
+    if (!ctx->num_vertices) font_stb_assert_fail();
     float cx = ctx->x + dx1, cy = ctx->y + dy1;
     font_cff_coord(cx, cy);
     cx += dx2; cy += dy2; font_cff_coord(cx, cy);

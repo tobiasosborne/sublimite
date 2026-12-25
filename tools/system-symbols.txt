@@ -148,6 +148,27 @@ __libc_malloc base # glibc allocation beneath the Law-2 interposer
 __libc_realloc base # glibc allocation beneath the Law-2 interposer
 __cpu_indicator_init base # compiler runtime CPU capability initialization (process-global)
 __cpu_model base # compiler runtime CPU feature bits (process-global)
-# font: bounded unwinding from the vendored outline reader.
+# font: bounded outline unwinding and the isolated WORK_BULK fontconfig child.
+__errno_location font # distinguish transient reads from a failed helper
 __longjmp_chk font # fortified unwind to the current thread's outline boundary
-_setjmp       font # establish the outline boundary
+__read_chk font # fortified nonblocking child stdout read
+_setjmp font # establish the outline boundary
+close font # close both ends of the child pipe on every outcome
+environ font # inherit the user's fontconfig environment for fc-match
+fcntl font # keep pipe descriptors outside stdio and set nonblocking reads
+kill font # terminate only the isolated fc-match process group
+pipe2 font # close-on-exec stdout pipe for fc-match
+poll font # wait on the pipe with a cancellation checkpoint
+posix_spawn font # execute fc-match without running editor code after fork
+posix_spawn_file_actions_addclose font # discard unused child pipe descriptors
+posix_spawn_file_actions_adddup2 font # send the helper reply down the pipe
+posix_spawn_file_actions_addopen font # discard helper stderr
+posix_spawn_file_actions_destroy font # release spawn actions
+posix_spawn_file_actions_init font # build the bounded set of spawn actions
+posix_spawnattr_destroy font # release spawn attributes
+posix_spawnattr_init font # initialize spawn attributes
+posix_spawnattr_setflags font # request isolated process group creation
+posix_spawnattr_setpgroup font # isolate the helper from the editor's process group
+sqrt font # donor outline subdivision and transform
+strncasecmp font # compare requested and returned family names as in v1
+waitpid font # reap the spawned helper before returning on every outcome
