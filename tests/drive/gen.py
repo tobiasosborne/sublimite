@@ -172,7 +172,8 @@ def make(seed, *, bursts=14, files=None, mode=None):
         steps += [*burst(r), ["check"]]
     steps += r.choice([[], [], [["idle"]], [["reopen"], *writing(r), ["check"]], [["close-save"]],
                        [["resize", *r.choice(TINY)], ["close-save"]],
-                       [["resize", *r.choice(TINY)], ["close-dirty"], ["check"]], [["repaint"]], [["close-dirty"], ["check"]]])
+                       [["resize", *r.choice(TINY)], ["close-dirty"], ["check"]], [["repaint"]],
+                       [["close-dirty"], ["check"]]])
     case = {"seed": seed, "mode": mode, "file": name, "size": list(r.choice(SIZES)), "steps": steps}
     if mode == "disk" and r.random() < .4:
         case["start"] = r.choice(["absent", "absent", "taken", "no-directory"])

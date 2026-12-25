@@ -11,6 +11,7 @@ it. Saving throws away the states that disagree with the file; if none is left, 
 """
 
 from dataclasses import dataclass, replace
+from itertools import zip_longest
 from math import gcd
 import re
 import unicodedata
@@ -370,7 +371,12 @@ class Model:
         if not agree:
             return False
         least = min(s.odd for s in agree)
-        self.states = [replace(s, sealed=True) for s in agree if s.odd == least][:self.limit]
+        places = {}     # if some have to go, not all states with the caret at one place
+        for s in agree:
+            if s.odd == least:
+                places.setdefault((s.caret, s.mark), []).append(replace(s, sealed=True))
+        turns = zip_longest(*places.values())
+        self.states = [s for turn in turns for s in turn if s is not None][:self.limit]
         self.seen = {data}
         return True
 

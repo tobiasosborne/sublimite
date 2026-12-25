@@ -180,21 +180,20 @@ class Run:
 
     def do_type(self, text):
         when = time.monotonic()
-        text = text.replace("\r", "")
+        text, sent = text.replace("\r", ""), ""
         for ch in text:
             if ch == "\n":
                 self.model.newline(when)
             elif ch == "\t":
                 if not self._modelled(self.model.tab, when):
-                    text = text.replace("\t", " ")
+                    ch = " "        # the column is not known here
                     self.model.insert(" ", when)
             else:
                 self.model.insert(ch, when)
+            sent += ch
         if self.plant.get("kind") == "drop" and self.plant["at"] == self.step:
-            text = text[:-1]
-            self._sent(text)
-            return
-        self._sent(text)
+            sent = sent[:-1]
+        self._sent(sent)
 
     def _sent(self, text):
         self.stats["events"] += len(text)
@@ -572,7 +571,8 @@ class Run:
             now = self.path.read_bytes() if self.path.exists() else None
             if n == 0 and what != "touch" and (now != theirs or self._identity() != before):
                 raise Failure("overwrote", f"the first save wrote without a question ({what})")
-            if now is not None and accept(now):
+            # The same bytes may have been there before: only a new file shows that it was written.
+            if now is not None and accept(now) and self._identity() != before:
                 return now
         return now or b""
 
