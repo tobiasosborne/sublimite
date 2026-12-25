@@ -47,10 +47,11 @@ int main(void)
     }
     assert(fclose(fixture) == 0);
     base_arena bank, scratch;
-    /* The committed 1,982,596-byte Noto face fits 2 MiB with face metadata.
+    /* The committed 1,982,596-byte Noto face, the bank's 136 KiB character
+     * set (v2-cac) and the face metadata pass 2 MiB, so the bank has 3.
      * Apply grants follow the v1 16 enabled lookup / 23,960 visit caps. */
     font_limits limits = {2, 1982596u, 1u << 16, 8, 512, 32768, 16, 30};
-    assert(base_arena_init(&bank, 2u << 20) == 0);
+    assert(base_arena_init(&bank, 3u << 20) == 0);
     assert(base_arena_init(&scratch, limits.scratch_bytes) == 0);
     font_request req = {.px = 15, .fallback_chain = BYTES("file:" NOTO)};
     font_family *family;
