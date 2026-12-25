@@ -2,7 +2,7 @@
  * owns everything here except a job lent to a worker, from its submission to
  * the delivery that names it. Every record of the named image goes through
  * issue() and its bytes through write_frame(): one record, one attempt. */
-#include "journal/writer.h"
+#include "journal/rotate.h"
 #include "trace/trace.h"
 
 #include <string.h>
@@ -158,6 +158,25 @@ typedef enum image_state { IMAGE_PENDING, IMAGE_OPEN } image_state;
 /* Two failures that can coexist and are repaired separately. */
 typedef enum append_state { APPEND_CLEAR, APPEND_HELD } append_state;
 typedef enum writeback_state { WRITEBACK_INTACT, WRITEBACK_LOST } writeback_state;
+/* The one image switch there is: a worker builds journal.candidate, the UI
+ * renames it over the named image and routes to it, a worker syncs the
+ * directory. From BUILT on this order is fixed; before it all can be dropped. */
+typedef enum switch_state {
+    SWITCH_IDLE,
+    SWITCH_BUILDING,        /* a worker holds the candidate */
+    SWITCH_BUILT,           /* ready to be renamed */
+    SWITCH_FAILED,          /* no candidate came of it; to be reported */
+    SWITCH_NAME_UNKNOWN,    /* the rename failed, and the name cannot be seen */
+    SWITCH_PARENT,          /* the new image serves, its directory is not synced */
+    SWITCH_PARENT_RUNNING,  /* a worker syncs it */
+    SWITCH_PARENT_FAILED    /* the same, and the last attempt failed; to be reported */
+} switch_state;
+/* The job that syncs the directory. */
+typedef struct parent_barrier {
+    journal *j;
+    job_phase phase;
+    os_err err;
+} parent_barrier;
 
 struct journal {
     base_arena memory;              /* this struct, frame and scratch */
@@ -168,6 +187,11 @@ struct journal {
     image_state image_state;
     os_file image;
     os_identity inode;
+    os_dir dir;                     /* closed: the image has no name, so no other can take its place */
+    char leaf[OS_NAME_MAX];
+    switch_state switching;
+    candidate *candidate;           /* BUILDING to NAME_UNKNOWN */
+    parent_barrier parent;
     journal_recovery *recovery;     /* until its request has a result */
     journal_request *recovery_request;
     uint64_t byte_limit;
@@ -268,10 +292,19 @@ static void request_finish(journal_request *q, journal_err status, journal_publi
     request_drop(q);
 }
 
+/* A position in the image that serves now. A fresh image holds the records of
+ * the one before at the same places. */
+static journal_position carried(const journal *j, journal_position at)
+{
+    if (at.image_epoch) at.image_epoch = j->end.image_epoch;
+    return at;
+}
+
 journal_result journal_request_result(const journal_request *q)
 {
     ASSERT(q != NULL);
     journal_result r = q->result;
+    r.position = carried(q->j, r.position);
     if (r.publication == JOURNAL_VISIBLE && r.position.file_end <= q->j->durable.file_end)
         r.publication = JOURNAL_DURABLE;
     return r;
@@ -497,12 +530,24 @@ static void issue(journal *j, claim *from, journal_record_type type, const uint8
     else j->append = APPEND_HELD;
 }
 
-/* May a new record be admitted now? */
+/* May a new record be admitted now? After a switch only once the directory is
+ * synced: until then a lost machine may show either image, so neither may hold
+ * a record that the other lacks. */
 static journal_err admission(const journal *j)
 {
     switch (j->writeback) {
     case WRITEBACK_LOST: return JOURNAL_IO;
     case WRITEBACK_INTACT: break;
+    }
+    switch (j->switching) {
+    case SWITCH_IDLE: break;
+    case SWITCH_BUILDING:
+    case SWITCH_BUILT:
+    case SWITCH_FAILED:
+    case SWITCH_NAME_UNKNOWN:
+    case SWITCH_PARENT:
+    case SWITCH_PARENT_RUNNING:
+    case SWITCH_PARENT_FAILED: return JOURNAL_WAIT;
     }
     switch (j->append) {
     case APPEND_HELD: return JOURNAL_WAIT;
@@ -527,13 +572,193 @@ journal_condition journal_state(const journal *j)
 {
     ASSERT(j != NULL);
     if (j->writeback == WRITEBACK_LOST) return JOURNAL_WRITEBACK_LOST;
+    if (j->switching == SWITCH_NAME_UNKNOWN) return JOURNAL_NAME_UNCERTAIN;
     if (j->append == APPEND_HELD) return JOURNAL_GAP;
-    return j->image_state == IMAGE_PENDING ? JOURNAL_RECOVERING : JOURNAL_HEALTHY;
+    if (j->image_state == IMAGE_PENDING) return JOURNAL_RECOVERING;
+    switch (j->switching) {
+    case SWITCH_IDLE: break;
+    case SWITCH_BUILDING:
+    case SWITCH_BUILT:
+    case SWITCH_FAILED:
+    case SWITCH_NAME_UNKNOWN: return JOURNAL_RECOVERING;
+    case SWITCH_PARENT:
+    case SWITCH_PARENT_RUNNING:
+    case SWITCH_PARENT_FAILED: return JOURNAL_PARENT_PENDING;
+    }
+    return JOURNAL_HEALTHY;
+}
+
+/* ---- jobs ---- */
+
+typedef enum mail_kind { MAIL_BARRIER, MAIL_CHECKPOINT, MAIL_CANDIDATE, MAIL_PARENT } mail_kind;
+typedef struct mail {
+    journal *j;
+    struct checkpoint *p;           /* CHECKPOINT */
+    mail_kind kind;
+} mail;
+_Static_assert(sizeof(mail) <= WORK_MSG_DATA, "a delivery fits its message");
+
+/* The last touch of the job on success; a refused delivery comes back here. */
+static void deliver(work_ctx *w, job_phase *phase, mail what)
+{
+    work_msg m = {.kind = JOURNAL_MAIL, .generation = w->generation};
+    memcpy(m.data, &what, sizeof what);
+    *phase = JOB_DELIVER;
+    if (!work_publish(w, &m)) (void)work_continue(w);
+}
+
+static bool submit(journal *j, void (*fn)(work_ctx *), void *arg)
+{
+    return work_submit(j->pool, (work_job){.fn = fn, .arg = arg, .generation = JOURNAL_MAIL,
+                                           .cls = WORK_BULK}).epoch != 0;
+}
+
+/* ---- the switch of images (docs/decisions/v2-0fv.30.md) ---- */
+
+static void build_candidate(work_ctx *w)
+{
+    candidate *c = w->arg;
+    if (c->phase == JOB_RUN) journal_candidate_copy(c);
+    deliver(w, &c->phase, (mail){.j = c->j, .kind = MAIL_CANDIDATE});
+}
+
+static void sync_parent(work_ctx *w)
+{
+    parent_barrier *b = w->arg;
+    if (b->phase == JOB_RUN) b->err = os_dir_sync(&b->j->dir);
+    deliver(w, &b->phase, (mail){.j = b->j, .kind = MAIL_PARENT});
+}
+
+static void candidate_drop(journal *j)
+{
+    candidate *c = j->candidate;
+    j->candidate = NULL;
+    if (!c) return;
+    os_file_close(&c->file);
+    base_arena memory = c->memory; /* holds c itself */
+    base_arena_free(&memory);
+}
+
+/* Lends the image as it stands, with the frame it may miss, to a worker. */
+static journal_err switch_begin(journal *j)
+{
+    base_arena memory = {0};
+    if (base_arena_init(&memory, sizeof(candidate) + CANDIDATE_WINDOW)) return JOURNAL_NOMEM;
+    candidate *c = base_arena_alloc(&memory, sizeof *c + CANDIDATE_WINDOW, _Alignof(candidate));
+    c->memory = memory;
+    c->j = j;
+    c->phase = JOB_RUN;
+    c->from = j->image;
+    c->dir = &j->dir;
+    c->leaf = j->leaf;
+    c->end = j->end;
+    if (j->append == APPEND_HELD) {
+        c->held = j->frame;
+        c->held_length = j->effect.length;
+    }
+    c->file = (os_file)OS_FILE_INIT;
+    j->candidate = c;
+    j->switching = SWITCH_BUILDING;
+    if (!submit(j, build_candidate, c)) {
+        candidate_drop(j);
+        j->switching = SWITCH_IDLE;
+    }
+    return JOURNAL_WAIT;
+}
+
+static void publish(journal *j);
+
+/* The candidate has the name: everything from here on goes to it. */
+static void switch_route(journal *j)
+{
+    candidate *c = j->candidate;
+    os_file_close(&j->image);
+    j->image = c->file;
+    c->file = (os_file)OS_FILE_INIT;
+    j->inode = c->inode;
+    j->end.image_epoch++;
+    j->end.file_end = c->file_end;
+    j->durable.image_epoch = j->end.image_epoch;
+    for (size_t i = 0; i < j->owners; i++) {
+        owner *who = (owner *)(void *)j->owner_table.base + i;
+        who->boundary = carried(j, who->boundary);
+    }
+    /* The seal may have taken bytes that were promised. */
+    uint64_t promised = j->end.file_end + j->reserved.bytes;
+    if (j->byte_limit < promised) j->byte_limit = promised;
+    j->writeback = WRITEBACK_INTACT;
+    if (j->append == APPEND_HELD) { /* the candidate has the frame */
+        j->append = APPEND_CLEAR;
+        j->effect.at = carried(j, j->effect.at);
+        publish(j);
+    }
+    candidate_drop(j);
+    j->switching = SWITCH_PARENT;
+}
+
+/* After a rename that reported an error: which image has the name? */
+static void switch_look(journal *j)
+{
+    os_stat st;
+    os_err e = os_stat_at(&j->dir, j->leaf, OS_STAT_NOFOLLOW, &st);
+    if (e == OS_OK && os_identity_equal(&st.id, &j->candidate->inode)) switch_route(j);
+    else j->switching = e == OS_OK || e == OS_E_NOENT ? SWITCH_FAILED : SWITCH_NAME_UNKNOWN;
+}
+
+static void switch_rename(journal *j)
+{
+    char name[OS_NAME_MAX];
+    journal_candidate_name(j->leaf, name);
+    if (os_rename_at(&j->dir, name, &j->dir, j->leaf, OS_RENAME_REPLACE) == OS_OK) switch_route(j);
+    else switch_look(j);
+}
+
+static void switch_step(journal *j)
+{
+    switch (j->switching) {
+    case SWITCH_IDLE:
+    case SWITCH_BUILDING:
+    case SWITCH_FAILED:
+    case SWITCH_NAME_UNKNOWN:
+    case SWITCH_PARENT_RUNNING:
+    case SWITCH_PARENT_FAILED: return;
+    case SWITCH_BUILT: switch_rename(j); return;
+    case SWITCH_PARENT:
+        j->parent = (parent_barrier){.j = j, .phase = JOB_RUN};
+        j->switching = SWITCH_PARENT_RUNNING; /* before the submit: the worker may answer at once */
+        if (!submit(j, sync_parent, &j->parent)) j->switching = SWITCH_PARENT;
+        return;
+    }
+}
+
+/* What a failed attempt reports it reports once; the next call tries again. */
+static journal_err switch_drive(journal *j)
+{
+    switch (j->switching) {
+    case SWITCH_IDLE: return switch_begin(j);
+    case SWITCH_FAILED:
+        candidate_drop(j);
+        j->switching = SWITCH_IDLE;
+        return JOURNAL_IO;
+    case SWITCH_NAME_UNKNOWN:
+        switch_look(j);
+        return j->switching == SWITCH_NAME_UNKNOWN ? JOURNAL_IO : JOURNAL_WAIT;
+    case SWITCH_PARENT_FAILED:
+        j->switching = SWITCH_PARENT;
+        return JOURNAL_IO;
+    case SWITCH_BUILDING:
+    case SWITCH_BUILT:
+    case SWITCH_PARENT:
+    case SWITCH_PARENT_RUNNING: break;
+    }
+    return JOURNAL_WAIT;
 }
 
 journal_err journal_reconcile(journal *j)
 {
     ASSERT(j != NULL);
+    if ((j->writeback == WRITEBACK_LOST && os_dir_is_open(&j->dir)) || j->switching != SWITCH_IDLE)
+        return switch_drive(j);
     if (j->append == APPEND_HELD) {
         if (!write_frame(j)) return JOURNAL_WAIT;
         j->append = APPEND_CLEAR;
@@ -909,17 +1134,6 @@ void journal_cutoff_release(journal_cutoff *c)
 
 /* ---- checkpoints: the worker's half ---- */
 
-/* The last touch of the job on success; a refused delivery comes back here. */
-static void deliver(work_ctx *w, job_phase *phase, journal *j, checkpoint *p)
-{
-    work_msg m = {.kind = JOURNAL_MAIL, .generation = w->generation};
-    _Static_assert(sizeof j + sizeof p <= WORK_MSG_DATA, "the delivery fits its message");
-    memcpy(m.data, &j, sizeof j);
-    memcpy(m.data + sizeof j, &p, sizeof p);
-    *phase = JOB_DELIVER;
-    if (!work_publish(w, &m)) (void)work_continue(w);
-}
-
 static size_t slice_bytes(const checkpoint *p, size_t i)
 {
     uint64_t left = p->descriptor.text_len - p->offset - (uint64_t)i * JOURNAL_LITERAL_LIMIT;
@@ -954,7 +1168,7 @@ static void read_batch(work_ctx *w)
         p->trusted = !b || (p->validate(p->ctx, b) && os_fault_poll(b->fault, &epoch) == OS_OK &&
                             epoch == 0);
     }
-    deliver(w, &p->phase, p->j, p);
+    deliver(w, &p->phase, (mail){.j = p->j, .p = p, .kind = MAIL_CHECKPOINT});
 }
 
 /* ---- checkpoints: the UI's half ---- */
@@ -1005,9 +1219,7 @@ static void submit_batch(checkpoint *p)
                     ? BATCH : (size_t)((left + JOURNAL_LITERAL_LIMIT - 1) / JOURNAL_LITERAL_LIMIT);
     p->next_slice = 0;
     p->phase = JOB_RUN;
-    work_handle h = work_submit(p->j->pool, (work_job){.fn = read_batch, .arg = p,
-                                                       .generation = JOURNAL_MAIL, .cls = WORK_BULK});
-    p->state = h.epoch ? CHECKPOINT_READING : CHECKPOINT_UNSUBMITTED;
+    p->state = submit(p->j, read_batch, p) ? CHECKPOINT_READING : CHECKPOINT_UNSUBMITTED;
 }
 
 /* A batch is consumed (or the descriptor written): what comes next? */
@@ -1085,6 +1297,7 @@ journal_err journal_checkpoint_request(journal *j, uint64_t id, piece_snapshot *
     owner *who = owner_find(j, id);
     const piece_view *v = piece_snapshot_view(text);
     ASSERT(who != NULL && (validate != NULL || !piece_view_backing(v)));
+    goal.minimum = carried(j, goal.minimum);
     ASSERT(goal.minimum.sequence == 0 || (goal.minimum.image_epoch == j->end.image_epoch &&
                                           goal.minimum.sequence <= who->boundary.sequence));
     size_t target_len = 0;
@@ -1184,6 +1397,7 @@ journal_err journal_sync(journal *j, journal_cutoff *payer, journal_position thr
     if (j->writeback == WRITEBACK_LOST) return JOURNAL_IO;
     /* The caller read a result that was not there yet. It may be by now. */
     if (through.image_epoch == 0) return JOURNAL_WAIT;
+    through = carried(j, through);
     ASSERT(through.image_epoch == j->end.image_epoch && through.file_end <= j->end.file_end);
     bool durable = through.file_end <= j->durable.file_end;
     bool terminal = payer && payer->terminal_end && through.file_end >= payer->terminal_end;
@@ -1221,7 +1435,7 @@ static void run_barrier(work_ctx *w)
         if (b->err == OS_OK) b->err = os_file_stat(&b->file, &st);
         b->inode = st.id;
     }
-    deliver(w, &b->phase, b->j, NULL);
+    deliver(w, &b->phase, (mail){.j = b->j, .kind = MAIL_BARRIER});
 }
 
 /* Seals the image as it stands for the oldest request and sends it to the
@@ -1243,9 +1457,39 @@ static void barrier_step(journal *j)
     b->j = j;
     b->file = j->image;
     b->phase = JOB_RUN;
-    work_handle h = work_submit(j->pool, (work_job){.fn = run_barrier, .arg = b,
-                                                    .generation = JOURNAL_MAIL, .cls = WORK_BULK});
-    j->barrier_state = h.epoch ? BARRIER_RUNNING : BARRIER_REFUSED;
+    j->barrier_state = submit(j, run_barrier, b) ? BARRIER_RUNNING : BARRIER_REFUSED;
+}
+
+/* Ends every admitted barrier that the durable end covers; after a loss, all. */
+static void serve_syncs(journal *j, os_err err)
+{
+    for (journal_request **at = &j->syncs; *at;) {
+        journal_request *q = *at;
+        bool covered = q->required_end <= j->durable.file_end;
+        if (!covered && j->writeback == WRITEBACK_INTACT) {
+            at = &q->next;
+            continue;
+        }
+        *at = q->next;
+        seal_return(j, &q->seal, q->payer);
+        q->result.native_error = covered ? 0 : (int)err;
+        if (covered) request_finish(q, JOURNAL_OK, JOURNAL_DURABLE, j->durable);
+        else request_finish(q, JOURNAL_IO, JOURNAL_POSSIBLE, (journal_position){0});
+    }
+}
+
+/* The directory is synced: the image has its name for good, and it was whole
+ * and sealed on the disk before it got it. */
+static void parent_received(journal *j)
+{
+    ASSERT(j->switching == SWITCH_PARENT_RUNNING);
+    if (j->parent.err != OS_OK) {
+        j->switching = SWITCH_PARENT_FAILED;
+        return;
+    }
+    j->switching = SWITCH_IDLE;
+    j->durable = j->end;
+    serve_syncs(j, OS_OK);
 }
 
 static void barrier_received(journal *j)
@@ -1262,19 +1506,7 @@ static void barrier_received(journal *j)
         j->writeback = WRITEBACK_LOST;
         while (j->ready_first) checkpoint_revoke(j->ready_first, JOURNAL_IO);
     }
-    for (journal_request **at = &j->syncs; *at;) {
-        journal_request *q = *at;
-        bool covered = q->required_end <= j->durable.file_end;
-        if (!covered && j->writeback == WRITEBACK_INTACT) {
-            at = &q->next;
-            continue;
-        }
-        *at = q->next;
-        seal_return(j, &q->seal, q->payer);
-        q->result.native_error = covered ? 0 : (int)b->err;
-        if (covered) request_finish(q, JOURNAL_OK, JOURNAL_DURABLE, j->durable);
-        else request_finish(q, JOURNAL_IO, JOURNAL_POSSIBLE, (journal_position){0});
-    }
+    serve_syncs(j, b->err);
 }
 
 /* ---- the turn ---- */
@@ -1283,16 +1515,20 @@ bool journal_receive(journal *j, const work_msg *m)
 {
     ASSERT(j != NULL && m != NULL);
     if (j->recovery) return journal_recovery_receive(j->recovery, m);
-    journal *to;
-    checkpoint *p;
+    mail got;
     if (m->kind != JOURNAL_MAIL) return false;
-    memcpy(&to, m->data, sizeof to);
-    memcpy(&p, m->data + sizeof to, sizeof p);
-    if (to != j) return false;
-    if (!p) {
-        barrier_received(j);
+    memcpy(&got, m->data, sizeof got);
+    if (got.j != j) return false;
+    switch (got.kind) {
+    case MAIL_BARRIER: barrier_received(j); return true;
+    case MAIL_CANDIDATE:
+        ASSERT(j->switching == SWITCH_BUILDING);
+        j->switching = j->candidate->err == OS_OK ? SWITCH_BUILT : SWITCH_FAILED;
         return true;
+    case MAIL_PARENT: parent_received(j); return true;
+    case MAIL_CHECKPOINT: break;
     }
+    checkpoint *p = got.p;
     /* The producer outlives its delivery, so its own state says whether this
      * delivery still has authority. */
     if (p->state == CHECKPOINT_REVOKED) {
@@ -1309,6 +1545,7 @@ void journal_service(journal *j)
 {
     ASSERT(j != NULL);
     if (j->recovery) journal_recovery_service(j->recovery);
+    switch_step(j);
     if (admission(j) != JOURNAL_OK) return;
     /* One record of the checkpoint class. Every producer visited moves behind
      * the others, so ready instances take turns. */
@@ -1326,6 +1563,7 @@ bool journal_runnable(const journal *j)
 {
     ASSERT(j != NULL);
     if (j->recovery) return journal_recovery_runnable(j->recovery);
+    if (j->switching == SWITCH_BUILT || j->switching == SWITCH_PARENT) return true;
     if (admission(j) != JOURNAL_OK) return false;
     if (j->barrier_state == BARRIER_SEALED || (j->barrier_state == BARRIER_IDLE && j->syncs)) return true;
     for (const checkpoint *p = j->ready_first; p; p = p->next) {
@@ -1366,7 +1604,7 @@ journal_err journal_writer_new(journal **out, work_pool *pool)
     if (base_arena_init(&memory, sizeof(journal) + JOURNAL_MAX_RECORD_BYTES + GENERATION_MAX + 3 * align))
         return JOURNAL_NOMEM;
     journal *j = base_arena_alloc(&memory, sizeof *j, align);
-    *j = (journal){.pool = pool, .image = OS_FILE_INIT, .byte_limit = INT64_MAX};
+    *j = (journal){.pool = pool, .image = OS_FILE_INIT, .dir = OS_DIR_INIT, .byte_limit = INT64_MAX};
     j->frame = base_arena_alloc(&memory, JOURNAL_MAX_RECORD_BYTES, align);
     j->scratch = base_arena_alloc(&memory, GENERATION_MAX, align);
     j->memory = memory;
@@ -1461,6 +1699,15 @@ journal_err journal_writer_adopt(journal *j, os_file *image)
     return JOURNAL_OK;
 }
 
+void journal_writer_name(journal *j, os_dir *dir, const char *leaf)
+{
+    size_t n = strlen(leaf);
+    ASSERT(n < sizeof j->leaf);
+    memcpy(j->leaf, leaf, n + 1);
+    j->dir = *dir;
+    *dir = (os_dir)OS_DIR_INIT;
+}
+
 journal_err journal_writer_open(journal **out, os_file *image, const journal_writer_start *start,
                                 work_pool *pool)
 {
@@ -1500,8 +1747,11 @@ journal_err journal_close(journal *j)
 {
     ASSERT(j != NULL);
     if (j->requests.live || j->commands.live || j->checkpoints.live || j->cutoffs.live ||
-        j->barrier_state == BARRIER_RUNNING) return JOURNAL_WAIT;
+        j->barrier_state == BARRIER_RUNNING || j->switching == SWITCH_BUILDING ||
+        j->switching == SWITCH_PARENT_RUNNING) return JOURNAL_WAIT;
+    candidate_drop(j);
     os_file_close(&j->image);
+    os_dir_close(&j->dir);
     release_storage(j);
     return JOURNAL_OK;
 }

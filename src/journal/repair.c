@@ -34,6 +34,8 @@ static const char *leaf_of(const char *path)
     return slash ? slash + 1 : path;
 }
 
+const char *journal_recovery_leaf(const journal_recovery *r) { return leaf_of(r->path); }
+
 os_err journal_recovery_open(const uint8_t *path, size_t len, os_file *out, os_stat *st)
 {
     char name[OS_PATH_MAX], parent[OS_PATH_MAX];
@@ -291,9 +293,13 @@ static os_err new_image(journal_recovery *r, const char *working)
 
 void journal_recovery_settle(journal_recovery *r)
 {
-    char working[OS_NAME_MAX];
+    char working[OS_NAME_MAX], parent[OS_PATH_MAX];
     (void)put(put(working, leaf_of(r->path)), ".new");
-    os_err e = find_copies(r);
+    /* What a switch of images left that never got the name. */
+    (void)os_unlink_at(&r->dir, working);
+    (void)parent_of(r->path, parent);
+    os_err e = os_dir_open(&r->home, parent);
+    if (e == OS_OK) e = find_copies(r);
     switch (r->verdict) {
     case IMAGE_DAMAGED:
         if (e == OS_OK) e = set_aside(r, working);

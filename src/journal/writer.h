@@ -65,6 +65,9 @@ typedef struct journal_known {
 journal_err journal_writer_new(journal **out, work_pool *pool);
 journal_err journal_writer_restore(journal *j, const journal_writer_start *start, const journal_known *known);
 journal_err journal_writer_adopt(journal *j, os_file *image);
+/* Takes over *dir, where the adopted image has the name leaf. Without it the
+ * writer cannot put another image in its place: a lost writeback stays. */
+void journal_writer_name(journal *j, os_dir *dir, const char *leaf);
 
 /* The three steps for an image without a session. Takes over *image on OK. */
 journal_err journal_writer_open(journal **out, os_file *image,

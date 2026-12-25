@@ -128,7 +128,7 @@ struct journal_recovery {
     char path[OS_PATH_MAX];
     aside *asides;                  /* damaged images nobody was told of, oldest first */
     size_t aside_count;
-    os_dir dir;
+    os_dir dir, home;               /* the same directory; home becomes the writer's */
     os_file file;
     image_verdict verdict;
     base_arena image_memory, plan_memory, index_memory, aside_memory;
@@ -171,6 +171,7 @@ _Static_assert(sizeof(checking_note) <= WORK_MSG_DATA, "a note is one message");
 /* Worker calls. Each leaves r->status, and w stops a long read. */
 void journal_recovery_load(journal_recovery *r);
 void journal_recovery_settle(journal_recovery *r);
+const char *journal_recovery_leaf(const journal_recovery *r);
 /* UI, at release: the reports were taken. */
 void journal_recovery_reported(journal_recovery *r);
 /* Opens a regular file by the bytes of its canonical path. */
