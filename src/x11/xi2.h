@@ -60,6 +60,9 @@ typedef struct xi2_result {
     uint32_t mods;                     /* X modifier mask (effective) | group << 13 */
 } xi2_result;
 
+/* Crossing into this window invalidates absolute values seen before entry. */
+void x11_xi2_enter(xi2 *x);
+
 /* Decode one raw generic event. Wire layout is 32 + 4*length bytes; libxcb's xcb_poll_for_event inserts a 4-byte
  * full_sequence after byte 32 of GE events, so pass xcb_layout=true with len = 36 + 4*length for those. Returns
  * true if it was an XI2 event we understand. Safe on arbitrary bytes. A

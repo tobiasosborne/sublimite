@@ -118,6 +118,15 @@ int x11_xi2_parse_query_device(xi2 *x, const uint8_t *r, size_t len) {
     return found;
 }
 
+void x11_xi2_enter(xi2 *x) {
+    for (uint32_t i = 0; i < x->ndev; i++)
+        for (uint32_t k = 0; k < x->dev[i].naxes; k++) {
+            xi2_axis *axis = &x->dev[i].axis[k];
+            axis->last_ok = false;
+            axis->rem = 0;
+        }
+}
+
 #define DEV_HDR 80u
 
 /* Wire offset -> buffer offset. */

@@ -136,7 +136,7 @@ void __wrap_xcb_disconnect(xcb_connection_t *c)
 static inline void f_put16(uint8_t *p, uint16_t value) { memcpy(p, &value, sizeof value); }
 static inline void f_put32(uint8_t *p, uint32_t value) { memcpy(p, &value, sizeof value); }
 
-static inline xcb_generic_event_t *f_xi_packet(uint32_t form)
+static inline xcb_generic_event_t *f_xi_packet(uint32_t form, uint32_t value)
 {
     /* P: XGE prefix incl. xcb's extra full_sequence word, XI2
      * DeviceChanged or DeviceEvent payloads in the donor's wire layout. */
@@ -152,6 +152,7 @@ static inline xcb_generic_event_t *f_xi_packet(uint32_t form)
         f_put16(b + 18, 123); /* synthetic master source */
         f_put16(b + 36, 2); f_put16(b + 38, 11); /* ValuatorClass */
         f_put16(b + 40, 123); f_put16(b + 42, 3);
+        f_put32(b + 64, value);
         f_put16(b + 80, 3); f_put16(b + 82, 6); /* ScrollClass, 1 unit/notch */
         f_put16(b + 84, 123); f_put16(b + 86, 3);
         f_put16(b + 88, 1); f_put32(b + 96, 1);
@@ -167,7 +168,7 @@ static inline xcb_generic_event_t *f_xi_packet(uint32_t form)
         b[84] = 2; /* button 1 held */
         if (form == 2) {
             b[88] = 9; /* X and scroll axis 3 */
-            f_put32(b + 100, 1);
+            f_put32(b + 100, value);
         }
     }
     return (xcb_generic_event_t *)b;
@@ -182,7 +183,7 @@ xcb_generic_event_t *__wrap_xcb_poll_for_event(xcb_connection_t *c)
     if ((e->response_type & 0x7fu) == XCB_CLIENT_MESSAGE) {
         const xcb_client_message_event_t *m = (const xcb_client_message_event_t *)e;
         if (m->type == f_xi_marker) {
-            uint32_t form = m->data.data32[0];
+            uint32_t form = m->data.data32[0], value = m->data.data32[1];
             xcb_window_t window = m->window;
             free(e);
             if (form == 4) {
@@ -193,7 +194,7 @@ xcb_generic_event_t *__wrap_xcb_poll_for_event(xcb_connection_t *c)
                 memcpy(packet, &button, sizeof button);
                 return packet;
             }
-            return f_xi_packet(form);
+            return f_xi_packet(form, value);
         }
     }
     return e;
@@ -329,12 +330,14 @@ static inline void f_send(const void *ev, size_t size)
     REQUIRE(xcb_flush(f_x) > 0);
 }
 
-static inline void f_xi_send(uint32_t form)
+static inline void f_xi_value(uint32_t form, uint32_t value)
 {
     xcb_client_message_event_t m = {.response_type = XCB_CLIENT_MESSAGE, .format = 32,
-        .window = f_window, .type = f_xi_marker, .data.data32 = {form}};
+        .window = f_window, .type = f_xi_marker, .data.data32 = {form, value}};
     f_send(&m, sizeof m);
 }
+
+static inline void f_xi_send(uint32_t form) { f_xi_value(form, form == 2 ? 1u : 0u); }
 
 static inline void f_key(uint8_t code, bool down, uint16_t mods)
 {

@@ -29,7 +29,7 @@ typedef struct {
     xi2 xi;
     xcb_cursor_t cursors[2];
     plat_cursor cursor;
-    bool focused, activate_pending, mapped;
+    bool focused, activate_pending, mapped, ungrab_keymap;
     uint32_t last_time, blink_ms;
     uint64_t blink_next;
     int native_error;
@@ -260,7 +260,8 @@ static plat_result setup(x11_window *x, const plat_startup *cfg, plat_native_tar
     uint32_t values[] = {0, 0, XCB_EVENT_MASK_EXPOSURE | XCB_EVENT_MASK_STRUCTURE_NOTIFY |
         XCB_EVENT_MASK_FOCUS_CHANGE | XCB_EVENT_MASK_KEY_PRESS | XCB_EVENT_MASK_KEY_RELEASE |
         XCB_EVENT_MASK_BUTTON_PRESS | XCB_EVENT_MASK_BUTTON_RELEASE | XCB_EVENT_MASK_POINTER_MOTION |
-        XCB_EVENT_MASK_LEAVE_WINDOW | XCB_EVENT_MASK_PROPERTY_CHANGE, map};
+        XCB_EVENT_MASK_ENTER_WINDOW | XCB_EVENT_MASK_LEAVE_WINDOW | XCB_EVENT_MASK_KEYMAP_STATE |
+        XCB_EVENT_MASK_PROPERTY_CHANGE, map};
     if (!checked(x, xcb_create_window_checked(x->c, target->u.x11.depth, x->window, x->screen.root, 0, 0,
             (uint16_t)w, (uint16_t)h, 0, XCB_WINDOW_CLASS_INPUT_OUTPUT, target->u.x11.visual,
             XCB_CW_BACK_PIXEL | XCB_CW_BORDER_PIXEL | XCB_CW_EVENT_MASK | XCB_CW_COLORMAP, values))) goto failed;
@@ -462,7 +463,10 @@ static bool dispatch(x11_window *x, const xcb_generic_event_t *event)
     }
     case XCB_FOCUS_IN: case XCB_FOCUS_OUT: {
         const xcb_focus_in_event_t *e = (const xcb_focus_in_event_t *)event;
-        if (e->event != x->window || !x11_focus_relevant(e->mode, e->detail)) return true;
+        if (e->event != x->window) return true;
+        x->ungrab_keymap = type == XCB_FOCUS_IN && e->mode == XCB_NOTIFY_MODE_UNGRAB;
+        if (type == XCB_FOCUS_OUT && e->mode == XCB_NOTIFY_MODE_GRAB) x11_input_grab(&x->input);
+        if (!x11_focus_relevant(e->mode, e->detail)) return true;
         x11_input_focus_reset(&x->input);
         x->focused = type == XCB_FOCUS_IN;
         blink_arm(x, now);
@@ -470,6 +474,13 @@ static bool dispatch(x11_window *x, const xcb_generic_event_t *event)
         out.u.focused = x->focused;
         break;
     }
+    case XCB_KEYMAP_NOTIFY:
+        if (x->ungrab_keymap) {
+            const xcb_keymap_notify_event_t *e = (const xcb_keymap_notify_event_t *)event;
+            x11_input_ungrab(&x->input, e->keys);
+            x->ungrab_keymap = false;
+        }
+        return true;
     case XCB_CLIENT_MESSAGE: {
         const xcb_client_message_event_t *m = (const xcb_client_message_event_t *)event;
         if (m->window != x->window || m->format != 32 || m->type != x->wm_protocols ||
@@ -490,6 +501,12 @@ static bool dispatch(x11_window *x, const xcb_generic_event_t *event)
         if (e->time) x->last_time = e->time;
         if (!x11_input_button(&x->input, e, type == XCB_BUTTON_PRESS, now, &out)) return true;
         break;
+    }
+    case XCB_ENTER_NOTIFY: {
+        const xcb_enter_notify_event_t *e = (const xcb_enter_notify_event_t *)event;
+        x->ungrab_keymap = false; /* Enter also generates its own KeymapNotify. */
+        if (e->event == x->window && e->mode == XCB_NOTIFY_MODE_NORMAL) x11_xi2_enter(&x->xi);
+        return true;
     }
     case XCB_LEAVE_NOTIFY: {
         const xcb_leave_notify_event_t *e = (const xcb_leave_notify_event_t *)event;

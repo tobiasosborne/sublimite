@@ -132,11 +132,9 @@ bool x11_input_key(x11_input *in, const xcb_key_press_event_t *ev, bool press, u
         (void)x11_mods_from_state(in, ev->state);
         return false;
     }     /* server autorepeat (detectable mode): ours replaces it */
-    if (!press && ((in->swallowed[(k >> 3) & 31] >> (k & 7)) & 1)) {   /* its press never reached the consumer */
-        in->swallowed[(k >> 3) & 31] &= (uint8_t)~(1u << (k & 7));
-        set_down(in, k, false);
-        return false;
-    }
+    uint8_t bit = (uint8_t)(1u << (k & 7));
+    bool swallowed_release = !press && (in->swallowed[k >> 3] & bit);
+    if (swallowed_release) in->swallowed[k >> 3] &= (uint8_t)~bit;
     bool was_down = is_down(in, k);
     set_down(in, k, press);
     translate(in, k, ev->state, out);
@@ -152,7 +150,7 @@ bool x11_input_key(x11_input *in, const xcb_key_press_event_t *ev, bool press, u
     if (!press) {
         set_text(&out->u.key, NULL, 0);
         if (in->rep_active && in->rep_key == k) x11_repeat_cancel(in);
-        return true;
+        return !swallowed_release;
     }
     /* Compose / dead keys: feed the keysym; swallow while composing. */
     if (in->cstate && out->u.key.keysym != XKB_KEY_NoSymbol && !is_modifier_sym(out->u.key.keysym)) {
@@ -246,8 +244,8 @@ bool x11_input_button(x11_input *in, const xcb_button_press_event_t *ev, bool pr
 }
 
 bool x11_focus_relevant(uint8_t mode, uint8_t detail) {
-    if (mode == 1 || mode == 2 || mode == 3) return false;     /* NotifyGrab, NotifyUngrab, NotifyWhileGrabbed */
-    if (detail == 5 || detail == 6) return false;              /* NotifyPointer, NotifyPointerRoot */
+    if (mode == XCB_NOTIFY_MODE_GRAB || mode == XCB_NOTIFY_MODE_UNGRAB) return false;
+    if (detail == XCB_NOTIFY_DETAIL_POINTER || detail == XCB_NOTIFY_DETAIL_POINTER_ROOT) return false;
     return true;
 }
 
@@ -257,10 +255,30 @@ void x11_input_focus_reset(x11_input *in) {
     sync_state(in, 0);
     in->rep_state = 0;
     memset(in->down, 0, sizeof in->down);
+    memset(in->grab_visible, 0, sizeof in->grab_visible);
     memset(in->swallowed, 0, sizeof in->swallowed);
     in->held_buttons = 0;
     x11_repeat_cancel(in);
     if (in->cstate) xkb_compose_state_reset(in->cstate);
+}
+
+void x11_input_grab(x11_input *in) {
+    uint8_t visible[sizeof in->grab_visible];
+    for (size_t i = 0; i < sizeof visible; i++) visible[i] = in->down[i] & (uint8_t)~in->swallowed[i];
+    x11_input_focus_reset(in);
+    memcpy(in->grab_visible, visible, sizeof visible);
+}
+
+void x11_input_ungrab(x11_input *in, const uint8_t keys[31]) {
+    /* Core KeymapNotify covers keycodes 8 through 255. Rebase without
+     * resuming repeat or delivering presses that happened in the grab. */
+    memcpy(in->down + 1, keys, sizeof in->down - 1);
+    for (size_t i = 1; i < sizeof in->down; i++) {
+        in->swallowed[i] = in->down[i] & (uint8_t)~in->grab_visible[i];
+        for (unsigned bit = 0; in->down[i] && bit < 8; bit++)
+            if (in->down[i] & (1u << bit)) xkb_state_update_key(in->state, (uint32_t)i * 8 + bit, XKB_KEY_DOWN);
+    }
+    memset(in->grab_visible, 0, sizeof in->grab_visible);
 }
 
 int x11_xi2_events(x11_input *in, const xi2_result *r, uint64_t now_ns, plat_event out[2]) {

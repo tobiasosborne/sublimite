@@ -26,6 +26,7 @@ typedef struct x11_input {
     uint32_t mod_idx[7];            /* PLAT_MOD bit order; XKB_MOD_INVALID if absent */
     x11_clock clock;
     uint8_t down[32];               /* keycode bitmap: keys currently held (drops server repeats) */
+    uint8_t grab_visible[32];       /* Delivered presses that may still be held at Ungrab. */
     uint8_t swallowed[32];          /* keycodes whose press was consumed by compose: their release is consumed too */
     uint32_t rep_delay_ms, rep_rate_hz;
     bool     rep_active;
@@ -66,6 +67,8 @@ bool x11_input_button(x11_input *in, const xcb_button_press_event_t *ev, bool pr
 bool x11_focus_relevant(uint8_t mode, uint8_t detail);
 /* Forget held keys, repeat and compose state (real focus change). */
 void x11_input_focus_reset(x11_input *in);
+void x11_input_grab(x11_input *in);
+void x11_input_ungrab(x11_input *in, const uint8_t keys[31]);
 /* Turn a decoded XI2 event into a button or motion-then-wheel; returns count (0..2). XI_DeviceChanged carries no
  * input modifiers and yields 0 events without touching the clock map or xkb state. */
 int x11_xi2_events(x11_input *in, const xi2_result *r, uint64_t now_ns, plat_event out[2]);
