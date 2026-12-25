@@ -443,8 +443,10 @@ static bool unsettled(const journal_request *q)
 static void blame_request(savectl *s, request_role role)
 {
     journal_result r = journal_request_result(s->request[role]);
-    /* A torn write reports WAIT with its native error: storage, not patience. */
-    blame_journal(s, r.status == JOURNAL_WAIT ? JOURNAL_IO : r.status, r.native_error);
+    /* A torn write reports WAIT, and a barrier that ended short of the record or
+     * in another image reports OK. Neither made the record safe. */
+    bool unsafe = r.status == JOURNAL_WAIT || r.status == JOURNAL_OK;
+    blame_journal(s, unsafe ? JOURNAL_IO : r.status, r.native_error);
 }
 
 /* The barrier's own request must be DURABLE through the record, in its image. */

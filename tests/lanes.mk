@@ -62,6 +62,7 @@ tests/law2_os_fault_test.c := law2
 tests/law2_os_persist_test.c := law2
 tests/law2_piece_test.c := law2
 tests/law2_render_test.c := law2
+tests/law2_savectl_test.c := law2
 tests/law2_tabs_test.c := law2
 tests/law2_trace_test.c := law2
 tests/law2_undo_test.c := law2

@@ -255,6 +255,8 @@ $(foreach c,rel san tsan,$(eval $(B)/$(c)/tests/savectl_test: private LDLIBS := 
 $(foreach c,rel san tsan,$(eval $(B)/$(c)/tests/savectl_test: private LDFLAGS_savectl_test := $(B)/$(c)/tests/support/savectl_journal_double.o))
 $(foreach c,rel san tsan,$(eval $(B)/$(c)/tests/savectl_writer_test: $(B)/$(c)/src/file/file_test_hooks.o))
 LDFLAGS_savectl_writer_test := $(SAVECTL_WRAPS),--wrap=os_file_pwrite_once,--wrap=os_file_sync_data
+LDFLAGS_law2_savectl_test := $(LDFLAGS_savectl_writer_test)
+$(B)/rel/tests/law2_savectl_test: $(B)/rel/src/file/file_test_hooks.o
 # Undo (v2-0fv.8) runs on the real tree (v2-0fv.17). Its suite observes the
 # span/count arrays offered to the batch planner and can refuse a replay step;
 # it shares piece_harness.h, so it links the piece hooks object too.

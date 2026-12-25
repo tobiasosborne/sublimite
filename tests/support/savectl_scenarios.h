@@ -39,7 +39,6 @@ static inline void to_writing(rig_t *r, buf *b)
     CHECK(save(b) == SAVECTL_OK);
     pump(r);
     expect(b, SAVECTL_WRITING, SAVECTL_ADMITTED, SAVECTL_OK, true);
-    expect_written(r, wrote(r).prepared, wrote(r).declared, wrote(r).finished, wrote(r).cancelled);
 }
 
 /* ---- the 22 states ------------------------------------------------------------------- */
@@ -1079,6 +1078,178 @@ static inline void s_two_controllers(void)
     rig_stop(&r);
 }
 
+/* ---- a restart ------------------------------------------------------------------------------------- */
+/* What journal_recover will hand back: an open PREPARED with its cutoff. The
+ * test makes both through the same signed calls, and leaves the disk as a kill
+ * before, or just after, the rename would. */
+typedef struct restart {
+    journal_cutoff *cutoff;
+    journal_save save;
+    file_target dest;
+    journal_target intended;
+} restart;
+static inline journal_wire_identity wire(const file_expectation *e)
+{
+    const os_stat *t = &e->stat;
+    if (e->presence == FILE_ABSENT) return (journal_wire_identity){0};
+    return (journal_wire_identity){t->id.volume, t->id.index[0], t->id.index[1], t->size,
+                                   t->mtime_ns, t->ctime_ns};
+}
+static inline void crash(rig_t *r, buf *b, restart *k, bool renamed)
+{
+    memset(b, 0, sizeof *b);
+    memset(k, 0, sizeof *k);
+    b->r = r;
+    b->id = b->next_id = 7;
+    CHECK(journal_new_owner(r->log, &b->owner) == JOURNAL_OK);
+    CHECK(piece_open_copy(r->reserve, (const uint8_t *)"new text", 8, &b->tree) == PIECE_OK);
+    CHECK(snprintf(b->path, sizeof b->path, "%s/crash.txt", r->dir) > 0);
+    replace_file(b->path, "old text");
+    observe(b->path, &k->dest);
+
+    journal_capture_info info;
+    CHECK(journal_capture(r->log, b->owner, 0, strlen(b->path), &info, &k->cutoff) == JOURNAL_OK);
+    piece_snapshot *text;
+    CHECK(piece_snapshot_take(b->tree, &text) == PIECE_OK);
+    file_temp t = {.fd = OS_FILE_INIT, .dir = OS_DIR_INIT};
+    os_err oe = OS_OK;
+    CHECK(file_temp_prepare(&t, b->path, text, &k->dest.expectation, 0, &oe) == FILE_OK);
+    piece_snapshot_release(text);
+    k->save = (journal_save){.phase = JOURNAL_SAVE_PREPARED, .token = info.token};
+    k->save.prepared = (struct journal_save_prepared){
+        .new_key = info.new_key, .snapshot_sequence = info.position.sequence,
+        .saved_content_id = 7, .expected_presence = JOURNAL_PRESENT,
+        .expected = wire(&k->dest.expectation),
+        .witness = {t.witness.volume, t.witness.index_low, t.witness.index_high, t.witness.size,
+                    t.witness.content_crc32c},
+        .path = (const uint8_t *)k->dest.path, .path_len = strlen(k->dest.path)};
+    static uint8_t bytes[136 + JOURNAL_PATH_MAX_BYTES];
+    size_t len = 0;
+    CHECK(journal_save_encode(bytes, sizeof bytes, &len, &k->save) == JOURNAL_CODEC_OK);
+    journal_request *q, *sync;
+    CHECK(journal_append(r->log, &(journal_record){JOURNAL_REC_SAVE, b->owner, bytes, len}, &q) ==
+          JOURNAL_OK);
+    CHECK(journal_sync(r->log, k->cutoff, journal_request_result(q).position, &sync) == JOURNAL_OK);
+    pump(r);
+    CHECK(journal_request_result(sync).publication == JOURNAL_DURABLE);
+    journal_request_release(sync);
+    journal_request_release(q);
+    file_save_outcome out;
+    if (renamed) CHECK(file_temp_publish(&t, &out) == FILE_OK);
+    file_temp_discard(&t);
+    k->intended = (journal_target){.binding = JOURNAL_TARGET_BOUND, .presence = JOURNAL_PRESENT,
+                                   .expected = k->save.prepared.expected,
+                                   .path = k->save.prepared.path,
+                                   .path_len = k->save.prepared.path_len};
+}
+static inline void restart_with(rig_t *r, buf *b, restart *k)
+{
+    file_target now;
+    observe(b->path, &now);
+    savectl_options o = buf_options(b, NULL, &now);
+    o.saved_id = 5;
+    savectl_recovery rec = {&k->intended, k->cutoff != NULL ? &k->save : NULL, k->cutoff};
+    o.recovery = &rec;
+    CHECK(savectl_create(&b->s, &o) == SAVECTL_OK);
+    b->admissions = k->cutoff != NULL;
+    r->bufs[0] = b;
+}
+static inline void s_restarts(void)
+{
+    restart k;
+    TEST("restart, prior file");
+    crash(&r, &a, &k, false);
+    unsigned renamed = atomic_load(&renames);
+    a.fence_answer = SAVECTL_BUSY; /* the reservation comes first */
+    restart_with(&r, &a, &k);
+    pump(&r);
+    CHECK(phase(&a) == SAVECTL_RECOVERY_PENDING_CLEAN && savectl_resolve(a.s) == SAVECTL_BUSY);
+    CHECK(save(&a) == SAVECTL_BUSY && a.token == k.save.token);
+    a.fence_answer = SAVECTL_OK;
+    pump(&r);
+    CHECK(phase(&a) == SAVECTL_RECOVERY_PENDING_CLEAN && savectl_resolve(a.s) == SAVECTL_OK);
+    pump(&r);
+    CHECK(phase(&a) == SAVECTL_IDLE_CLEAN && model(&a).outcome == SAVECTL_CANCELLED &&
+          model(&a).saved_id == 5 && a.last.result == SAVECTL_PRIOR);
+    CHECK(holds(a.path, "old text") && atomic_load(&renames) == renamed);
+    expect_written(&r, 1, 0, 0, 1);
+    CHECK(save(&a) == SAVECTL_OK); /* and saving works again */
+    pump(&r);
+    expect(&a, SAVECTL_IDLE_CLEAN, SAVECTL_SAVED, SAVECTL_OK, false);
+    buf_close(&r, 0);
+    rig_stop(&r);
+
+    AGAIN("restart, installed file");
+    crash(&r, &a, &k, true);
+    renamed = atomic_load(&renames);
+    atomic_store(&fault_dir_sync, 1); /* the barrier is owed, and can fail again */
+    restart_with(&r, &a, &k);
+    pump(&r);
+    expect(&a, SAVECTL_DIRSYNC_RETRY, SAVECTL_SAVE_FAILED, SAVECTL_FILE_IO, true);
+    CHECK(model(&a).request_id == k.save.token && savectl_resolve(a.s) == SAVECTL_OK);
+    pump(&r);
+    expect(&a, SAVECTL_IDLE_CLEAN, SAVECTL_SAVED, SAVECTL_OK, false);
+    CHECK(a.last.result == SAVECTL_INSTALLED && a.last.installed.key == k.save.prepared.new_key);
+    CHECK(holds(a.path, "new text") && atomic_load(&renames) == renamed); /* no second rename */
+    expect_written(&r, 1, 1, 1, 0);
+    buf_close(&r, 0);
+    rig_stop(&r);
+
+    AGAIN("restart, foreign file");
+    crash(&r, &a, &k, true);
+    replace_file(a.path, "foreign");
+    restart_with(&r, &a, &k);
+    pump(&r);
+    expect(&a, SAVECTL_RECOVERY_PENDING_CHANGED, SAVECTL_SAVE_FAILED, SAVECTL_CHANGED, true);
+    CHECK(wrote(&r).checkpoints == 1 && savectl_resolve(a.s) == SAVECTL_OK);
+    pump(&r);
+    expect(&a, SAVECTL_IDLE_CHANGED, SAVECTL_CANCELLED, SAVECTL_CHANGED, true);
+    CHECK(a.last.result == SAVECTL_FOREIGN && holds(a.path, "foreign"));
+    buf_close(&r, 0);
+    rig_stop(&r);
+
+    AGAIN("restart, no answer from the disk");
+    crash(&r, &a, &k, false);
+    restart_with(&r, &a, &k);
+    atomic_store(&fault_stat_path, 1);
+    pump(&r);
+    CHECK(phase(&a) == SAVECTL_RECOVERY_PENDING_CLEAN &&
+          model(&a).failure.error == SAVECTL_FILE_IO && a.releases == 0);
+    for (int i = 0; i < 2; i++) { /* look again, then cancel */
+        CHECK(savectl_resolve(a.s) == SAVECTL_OK);
+        pump(&r);
+    }
+    CHECK(phase(&a) == SAVECTL_IDLE_CLEAN && a.last.result == SAVECTL_PRIOR);
+    buf_close(&r, 0);
+    rig_stop(&r);
+
+    /* No open token, but the file is not the one the journal names. */
+    AGAIN("restart, changed while away");
+    buf_open(&r, 0, &a, "away.txt", NULL, false);
+    buf_close(&r, 0);
+    buf_open(&r, 0, &a, "away.txt", "old text", false);
+    file_target was;
+    observe(a.path, &was);
+    buf_close(&r, 0);
+    replace_file(a.path, "foreign");
+    memset(&k, 0, sizeof k);
+    k.intended = (journal_target){.binding = JOURNAL_TARGET_BOUND, .presence = JOURNAL_PRESENT,
+                                  .expected = wire(&was.expectation),
+                                  .path = (const uint8_t *)was.path, .path_len = strlen(was.path)};
+    a.id = 7;
+    CHECK(piece_open_copy(r.reserve, (const uint8_t *)"draft", 5, &a.tree) == PIECE_OK);
+    a.file = NULL;
+    a.releases = a.admissions = 0;
+    restart_with(&r, &a, &k);
+    pump(&r);
+    expect(&a, SAVECTL_IDLE_CHANGED, SAVECTL_NO_SAVE, SAVECTL_CHANGED, true);
+    CHECK(model(&a).saved_id == 0 && wrote(&r).checkpoints == 1);
+    /* The intended target survives: that is what the prompt is about. */
+    CHECK(savectl_target_identity(a.s)->stat.id.index[0] == was.expectation.stat.id.index[0]);
+    buf_close(&r, 0);
+    rig_stop(&r);
+}
+
 static inline void run_scenarios(void)
 {
     s_t1_ordinary_save();
@@ -1106,6 +1277,7 @@ static inline void run_scenarios(void)
     s_close_each_phase();
     s_custody_handovers();
     s_two_controllers();
+    s_restarts();
     s_states();
 }
 #endif

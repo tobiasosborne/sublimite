@@ -165,6 +165,15 @@ static inline int count_names(const char *dir, const char *needle)
     CHECK(closedir(d) == 0);
     return n;
 }
+/* A rig's own directory and the files in it. */
+static inline void remove_dir(const char *path)
+{
+    DIR *d = opendir(path);
+    CHECK(d != NULL);
+    for (struct dirent *e; (e = readdir(d)) != NULL;)
+        if (e->d_name[0] != '.') CHECK(unlinkat(dirfd(d), e->d_name, 0) == 0);
+    CHECK(closedir(d) == 0 && rmdir(path) == 0);
+}
 static inline int count_fds(void) { return count_names("/proc/self/fd", ""); }
 
 /* ---- the journal behind verbs ----------------------------------------------------- */
@@ -592,6 +601,7 @@ static inline void rig_stop(rig_t *r)
     CHECK(r->bufs[0] == NULL && r->bufs[1] == NULL);
     CHECK(count_names(r->dir, ".sublimite-v2-") == 0);
     CHECK(count_fds() == r->fds);
+    remove_dir(r->dir);
     CHECK(fault_dir_sync == 0 && fault_file_sync == 0 && fault_stat_path == 0 && fault_submit == 0 &&
           fault_rename == RENAME_OK && foreign_step == 0);
 #ifdef SAVECTL_REAL_WRITER
