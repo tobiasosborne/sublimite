@@ -9,6 +9,7 @@
  *     file that nobody accepted was replaced for it;
  *   - clean means the saved version is the live one;
  *   - an action out of turn gives the signed answer and changes nothing;
+ *   - a reload is taken only when no edit and no hint came after it;
  *   - a token is released once, and all are at rest.
  * At the end every hold is given back; the journal double stops the process on
  * a second terminal, a lost credit or a leaked request. */
@@ -29,6 +30,7 @@ typedef struct side {
     int bound;            /* the name Ctrl+S goes to */
     int target;           /* of the save in flight */
     uint64_t flying, seen; /* its content id; the request last judged */
+    uint64_t news, reloaded; /* edits and hints so far; at the reload */
     bool accepting;       /* a Keep or reload may accept what comes next */
 } side;
 static side sides[2];
@@ -109,6 +111,16 @@ static void judge(void)
             n->foreign = false;
             s->bound = s->target;
             memcpy(s->b.path, n->path, sizeof s->b.path);
+        }
+        /* An install that no look could verify is cancelled as a conflict. Our
+         * bytes stay under the name, and the user is asked about them. */
+        name *left = &s->names[s->target];
+        if (m.outcome == SAVECTL_CANCELLED && m.request_id != s->seen &&
+            m.phase == SAVECTL_IDLE_CHANGED && !on_disk(left, &left->disk, left->there) &&
+            on_disk(left, &s->version[s->flying], true)) {
+            left->disk = s->version[s->flying];
+            left->there = left->foreign = true;
+            left->accepted = false;
         }
         if (idle && m.request_id != 0) s->seen = m.request_id;
         for (int k = 0; k < NAMES; k++) {
@@ -198,6 +210,7 @@ static void user(side *s, action what, uint8_t arg)
     }
     if (what == A_TAKE && want == SAVECTL_OK) {
         if (s->b.next_id + 2 >= VERSIONS || !adopt_reload(&s->b)) return;
+        NEED(s->news == s->reloaded); /* anything newer revokes it */
         size_t page = os_page_size();
         close_source(&R, s->b.spent[0]);
         os_vm_release(s->b.spent[0], (sizeof(struct file) + page - 1) / page * page);
@@ -218,6 +231,7 @@ static void user(side *s, action what, uint8_t arg)
     if (want == SAVECTL_OK) {
         if (got == SAVECTL_OK && (what == A_KEEP || what == A_RELOAD))
             s->accepting = s->names[s->bound].accepted = true;
+        if (got == SAVECTL_OK && what == A_RELOAD) s->reloaded = s->news;
         NEED(got == SAVECTL_OK || got == SAVECTL_BUSY || got == SAVECTL_FILE_IO);
         return;
     }
@@ -235,11 +249,13 @@ static void edit(side *s, uint8_t arg)
         NEED(piece_replace(s->b.tree, 0, now.len, (const uint8_t *)t->bytes, t->len) == PIECE_OK);
         s->b.id = to;
         savectl_content_identity(s->b.s, to);
+        s->news++;
         return;
     }
     if (s->version[s->b.id].len + 1 > TEXT_MAX) return;
     char c[2] = {(char)('a' + (arg >> 1) % 26), 0};
     type(&s->b, c);
+    s->news++;
     s->version[s->b.id] = live(s->b.tree);
 }
 
@@ -291,7 +307,10 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         case 6: user(s, A_TAKE, arg); break;
         case 7: if ((arg & 3) == 0) user(s, A_REBASE, (uint8_t)(arg >> 2)); break;
         case 8: foreign(s, arg >> 7 ? 1 - s->bound : s->bound, arg); break;
-        case 9: savectl_file_event(s->b.s); break;
+        case 9:
+            savectl_file_event(s->b.s);
+            s->news++;
+            break;
         case 10: /* a foreign rename right behind ours */
             if (armed < 0) {
                 pump(&R);
