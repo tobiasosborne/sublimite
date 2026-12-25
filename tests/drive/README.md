@@ -25,6 +25,24 @@ These tools use the shipped program as a person does: through its X11 window. Th
 A failure leaves `build/drive/seed-N/` with the session, the picture, the logs, the expected and the found bytes, and
 in `small/` the shortest session that still fails the same way. `--role v1` is for calibration against the v1 oracle.
 
+## Scenarios
+
+`python3 -B tests/drive/edge.py --exe build/sublimite-v2 [NAME ...]` plays what the random attack does not reach: a
+95 MiB file, a 10 MB line, 4,000 keys at once, 1,500 undo steps, resizing and saving while typing, and one scenario for
+each fault found by hand. Each prints `ok` or `FAIL` and leaves a picture in `--out`.
+
+## Faults the attack steps around
+
+These are faults of the preview 9b6874cf that would hide others. Take the exception out of `attack.py` or `screen.py`
+when the fault is repaired, and let `edge.py` guard it.
+
+| fault | exception | scenario |
+|---|---|---|
+| a window under three rows can freeze it | `SMALLEST` | `small_window` |
+| the caret fills no block on a control character or invalid byte | `_look` | none |
+| "Saving" can stay after a fast save | the masked rows in `_same_picture` | `fast_saves` |
+| arrow keys are worked off slowly | `_drain` | `held_arrow` |
+
 ## What is checked
 
 After every burst: the process lives; a typed character changes the window within 6 s (E); the bytes saved with Ctrl+S

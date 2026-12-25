@@ -347,6 +347,8 @@ class Run:
             now = self.editor.settle(quiet=.03, timeout=.5)
             if now.shape == before.shape:
                 changed = (now != before).any(axis=2)
+                if not self.v1:     # known: "Saving" can stay in the strip and the status row
+                    changed[:20] = changed[-60:] = False
                 rows = np.flatnonzero(changed.any(axis=1))
                 columns = np.flatnonzero(changed.any(axis=0))
                 if not len(rows):
