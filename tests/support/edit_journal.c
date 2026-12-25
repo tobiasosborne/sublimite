@@ -3,6 +3,19 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef SUPPORT_TEST_HOOKS
+#define journal_range_allowed ej_range_allowed
+#define journal_command_begin ej_command_begin
+#define journal_command_payload ej_command_payload
+#define journal_command_member ej_command_member
+#define journal_command_abort ej_command_abort
+#define journal_command_final ej_command_final
+#define journal_request_result ej_request_result
+#define journal_request_release ej_request_release
+#define journal_state ej_state
+#define journal_reconcile ej_reconcile
+#endif
+
 typedef enum ej_phase { EJ_FREE, EJ_PRODUCING, EJ_ABANDONED, EJ_FINALIZED } ej_phase;
 
 typedef struct ej_frame {
@@ -24,6 +37,7 @@ struct journal_command {
     size_t member_bytes, sequence_credit, credit, largest, max_member, used_member;
     journal_record_type final_type;
     size_t final_len;
+    bool refers;            /* to the declared generation */
     journal_request request;
     uint8_t window[JOURNAL_PAGE_BYTES - JOURNAL_HEADER_BYTES];
 };
@@ -46,6 +60,21 @@ struct journal {
     size_t original_len;
     bool embargoed;
 };
+
+static uint64_t read_le(const uint8_t *p)
+{
+    uint64_t v = 0;
+    for (size_t i = sizeof v; i != 0; i--) v = (v << 8) | p[i - 1];
+    return v;
+}
+
+/* A lost writeback refuses every record of this image, all else waits. */
+static journal_err admission(const journal *j)
+{
+    journal_condition state = journal_state(j);
+    if (state == JOURNAL_HEALTHY) return JOURNAL_OK;
+    return state == JOURNAL_WRITEBACK_LOST ? JOURNAL_IO : JOURNAL_WAIT;
+}
 
 journal *ej_create(size_t bytes, size_t frames)
 {
@@ -77,7 +106,14 @@ void ej_original(journal *j, uint64_t key, const uint8_t *bytes, size_t len)
     j->original_len = len;
 }
 
-void ej_embargo(journal *j) { j->embargoed = true; }
+journal_err ej_embargo(journal *j)
+{
+    if (journal_state(j) != JOURNAL_HEALTHY) return admission(j);
+    for (size_t i = 0; i < sizeof j->slots / sizeof *j->slots; i++)
+        if (j->slots[i].phase == EJ_PRODUCING && j->slots[i].refers) return JOURNAL_WAIT;
+    j->embargoed = true;
+    return JOURNAL_OK;
+}
 
 void ej_refuse_begin(journal *j, edit_journal_claim claim, journal_err err)
 {
@@ -90,15 +126,21 @@ void ej_short(journal *j, journal_record_type type) { j->short_type = type; }
 void ej_health(journal *j, journal_condition state) { j->condition = state; }
 edit_journal_info ej_info(const journal *j) { return j->used; }
 
+edit_journal_record ej_record(const journal *j, size_t index)
+{
+    ASSERT(index < j->used.frames);
+    const ej_frame *f = &j->frames[index];
+    return (edit_journal_record){f->type, f->owner, j->image + f->at + JOURNAL_HEADER_BYTES, f->len};
+}
+
 bool journal_range_allowed(const journal *j, uint64_t generation)
 {
-    ((journal *)j)->used.range_checks++;
     return generation != 0 && generation == j->generation && !j->embargoed;
 }
 
 journal_condition journal_state(const journal *j)
 {
-    return j->held ? JOURNAL_GAP : j->condition;
+    return j->held && j->condition != JOURNAL_WRITEBACK_LOST ? JOURNAL_GAP : j->condition;
 }
 
 static void refund(journal_command *c)
@@ -150,7 +192,7 @@ static void append(journal_command *c, journal_record_type type, size_t len)
 
 journal_err journal_reconcile(journal *j)
 {
-    if (!j->held) return j->condition == JOURNAL_HEALTHY ? JOURNAL_OK : JOURNAL_WAIT;
+    if (!j->held) return admission(j);
     journal_command *c = j->held;
     j->held = NULL;
     accept(c, j->held_type, j->held_len);
@@ -158,14 +200,14 @@ journal_err journal_reconcile(journal *j)
         refund(c);
         c->phase = EJ_FREE;
     }
-    return JOURNAL_OK;
+    return admission(j);
 }
 
 journal_err journal_command_begin(journal *j, uint64_t owner, journal_member_claim claim,
                                   journal_record_type final_type, size_t final_len,
                                   journal_command **out)
 {
-    if (journal_state(j) != JOURNAL_HEALTHY) return JOURNAL_WAIT;
+    if (journal_state(j) != JOURNAL_HEALTHY) return admission(j);
     bool grouped = final_type == JOURNAL_REC_COMMAND_COMMIT;
     size_t markers = grouped ? 2u : 1u; /* BEGIN and COMMIT, or one standalone. */
     size_t framing = markers * JOURNAL_HEADER_BYTES + final_len;
@@ -215,6 +257,8 @@ journal_err journal_command_begin(journal *j, uint64_t owner, journal_member_cla
     c->used_member = 0;
     c->final_type = final_type;
     c->final_len = final_len;
+    /* A singleton may name the generation from its begin on. */
+    c->refers = final_type == JOURNAL_REC_RESTORE_BASE_RANGE;
     j->used.open++;
     if (largest > j->used.largest) j->used.largest = largest;
     if (grouped) append(c, JOURNAL_REC_COMMAND_BEGIN, 0);
@@ -225,20 +269,26 @@ journal_err journal_command_begin(journal *j, uint64_t owner, journal_member_cla
 uint8_t *journal_command_payload(journal_command *command)
 {
     ASSERT(command->phase == EJ_PRODUCING);
-    return command->j->held == command ? NULL : command->window;
+    if (journal_state(command->j) != JOURNAL_HEALTHY) return NULL;
+    bool grouped = command->final_type == JOURNAL_REC_COMMAND_COMMIT;
+    return grouped && !command->members ? NULL : command->window;
 }
 
 journal_err journal_command_member(journal_command *c, journal_record_type type, size_t len)
 {
-    ASSERT(c->phase == EJ_PRODUCING && c->members && c->j->held != c);
+    ASSERT(c->phase == EJ_PRODUCING && c->members);
     ASSERT(type == JOURNAL_REC_COMMAND_INSERT || type == JOURNAL_REC_COMMAND_DELETE ||
            type == JOURNAL_REC_COMMAND_RESTORE_BASE_RANGE);
     size_t framed = JOURNAL_HEADER_BYTES + len;
     ASSERT(framed <= c->max_member && framed <= c->member_bytes);
-    if (journal_state(c->j) != JOURNAL_HEALTHY) return JOURNAL_WAIT;
+    if (journal_state(c->j) != JOURNAL_HEALTHY) return admission(c->j);
     journal_err err = c->j->member_error;
     c->j->member_error = JOURNAL_OK;
     if (err != JOURNAL_OK) return err;
+    if (type == JOURNAL_REC_COMMAND_RESTORE_BASE_RANGE) {
+        if (!journal_range_allowed(c->j, read_le(c->window + sizeof(uint64_t)))) return JOURNAL_SOURCE;
+        c->refers = true;
+    }
     c->members--;
     c->member_bytes -= framed;
     if (framed > c->used_member) c->used_member = framed;
@@ -268,11 +318,13 @@ journal_request *journal_command_final(journal_command *c)
 {
     ASSERT(c->phase == EJ_PRODUCING && c->members == 0 && c->member_bytes == 0 &&
            c->used_member == c->max_member);
+    if (c->final_type == JOURNAL_REC_RESTORE_BASE_RANGE)
+        ASSERT(journal_range_allowed(c->j, read_le(c->window + sizeof(uint64_t))));
     c->phase = EJ_FINALIZED;
     c->j->used.open--;
     c->j->used.finals++;
     c->j->used.requests++;
-    c->request = (journal_request){c, {JOURNAL_IO, JOURNAL_POSSIBLE, {0}, 0}, true};
+    c->request = (journal_request){c, {JOURNAL_WAIT, JOURNAL_POSSIBLE, {0}, 0}, true};
     append(c, c->final_type, c->final_len);
     return &c->request;
 }
@@ -290,13 +342,6 @@ void journal_request_release(journal_request *request)
     c->j->used.requests--;
     request->owned = false;
     if (c->j->held != c) c->phase = EJ_FREE;
-}
-
-static uint64_t read_le(const uint8_t *p)
-{
-    uint64_t v = 0;
-    for (size_t i = sizeof v; i != 0; i--) v = (v << 8) | p[i - 1];
-    return v;
 }
 
 static void apply_frame(const journal *j, const ej_frame *f, uint8_t *text,

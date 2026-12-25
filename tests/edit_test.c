@@ -1,3 +1,4 @@
+#include "assert_death.h"
 #include "support/edit_fixture.h"
 #include "piece/piece_test.h"
 #include "edit/edit_test.h"
@@ -106,14 +107,14 @@ static void t_refusals(void)
         edit_fixture f;
         ef_open(&f, seed, 2, undo_default_cap_bytes(), small_journal());
         edit_boundary old = boundary(f.edit, EDIT_IDLE);
-        if (n == 0) ej_refuse_member(f.j, JOURNAL_NOMEM);
         edit_result r = edit_apply_plan(f.edit, compound, sizeof compound / sizeof *compound,
                                         (edit_selection){3, 3});
-        for (size_t i = 1; i < n; i++) {
+        for (size_t i = 0; i < n; i++) {
             ECHECK(r == EDIT_MORE);
             r = edit_continue(f.edit, OS_DEADLINE_NEVER);
         }
-        if (n) ej_refuse_member(f.j, JOURNAL_NOMEM);
+        ECHECK(r == EDIT_MORE && ej_info(f.j).frames == n + 1);
+        ej_refuse_member(f.j, JOURNAL_NOMEM);
         ECHECK(ef_finish(f.edit, r) == EDIT_NOMEM);
         unchanged(f.edit, old, EDIT_IDLE);
         ECHECK(piece_add_length(f.tree) == 0 && ej_info(f.j).committed == 0);
@@ -136,29 +137,39 @@ os_err __wrap_os_vm_reserve(void **out, size_t len)
 static void t_base(void)
 {
     /* Walk the exact cold request sequence, including descriptor, history
-     * and piece/ADD funding. Each cold attempt starts with the same owners.
-     * The first index beyond that sequence must complete. */
-    for (size_t fail = 1;; fail++) {
-        edit_fixture f;
-        ef_open(&f, seed, 2, undo_default_cap_bytes(), small_journal());
-        edit_boundary old = boundary(f.edit, EDIT_IDLE);
-        base_calls = 0;
-        refuse_call = fail;
-        edit_result r = apply_compound(f.edit);
-        refuse_call = 0;
-        if (r == EDIT_OK) {
+     * and piece/ADD funding, of the compound command and of its undo. Each
+     * cold attempt starts with the same owners. The first index beyond that
+     * sequence must complete. */
+    for (size_t undo = 0; undo <= 1; undo++) {
+        for (size_t fail = 1;; fail++) {
+            edit_fixture f;
+            ef_open(&f, seed, 2, undo_default_cap_bytes(), small_journal());
+            if (undo) retry_compound(&f);
+            edit_boundary old = boundary(f.edit, EDIT_IDLE);
+            uint64_t add = piece_add_length(f.tree);
+            size_t frames = ej_info(f.j).frames;
+            base_calls = 0;
+            refuse_call = fail;
+            edit_result r = undo ? ef_finish(f.edit, edit_replay(f.edit, UNDO_REPLAY_UNDO, 0)) :
+                                   apply_compound(f.edit);
+            refuse_call = 0;
+            bool done = r == EDIT_OK;
+            if (!done) {
+                ECHECK(r == EDIT_NOMEM && base_calls >= fail);
+                unchanged(f.edit, old, EDIT_IDLE);
+                ECHECK(piece_add_length(f.tree) == add && ej_info(f.j).frames == frames);
+                quiescent(f.j);
+                if (undo) ECHECK(ef_finish(f.edit, edit_replay(f.edit, UNDO_REPLAY_UNDO, 0)) == EDIT_OK);
+                else ECHECK(apply_compound(f.edit) == EDIT_OK);
+            }
             ef_submit(f.edit);
+            ef_text(f.edit, undo ? seed : (const uint8_t *)"XbY", undo ? 2 : 3);
             ef_close(&f);
+            if (!done) continue;
             ECHECK(fail > 1 && base_calls < fail);
-            printf("edit_test: %zu cold base refusals\n", fail - 1);
-            return;
+            printf("edit_test: %zu cold base refusals (%s)\n", fail - 1, undo ? "undo" : "forward");
+            break;
         }
-        ECHECK(r == EDIT_NOMEM && base_calls >= fail);
-        unchanged(f.edit, old, EDIT_IDLE);
-        ECHECK(piece_add_length(f.tree) == 0 && ej_info(f.j).frames == 0);
-        quiescent(f.j);
-        retry_compound(&f);
-        ef_close(&f);
     }
 }
 
@@ -381,7 +392,7 @@ static void t_stream(void)
                           2 * JOURNAL_MARKER_BYTES + JOURNAL_DELETE_BYTES;
         open_mapped(&f, &m, bytes, len, key_id, ej_create(len + overhead, slices + 3));
         ej_original(f.j, 1, bytes, len);
-        if (key_id) ej_embargo(f.j);
+        if (key_id) ECHECK(ej_embargo(f.j) == JOURNAL_OK);
         delete_at(f.edit, 0, len);
         edit_boundary prior = boundary(f.edit, EDIT_IDLE);
         edit_result r = edit_replay(f.edit, UNDO_REPLAY_UNDO, 0);
@@ -394,7 +405,6 @@ static void t_stream(void)
         ECHECK(info.ranges == 0 && info.inserts == slices && info.frames == slices + 3);
         ECHECK(info.bytes == len + overhead && info.largest == JOURNAL_PAGE_BYTES);
         ECHECK(edit_test_scratch_high(f.edit) == JOURNAL_PAGE_BYTES);
-        ECHECK(info.range_checks == (size_t)key_id);
         ef_text(f.edit, bytes, len);
         journal_text(f.j, bytes, len, bytes, len);
         close_mapped(&f, &m);
@@ -442,7 +452,11 @@ static void t_stream_conflict_and_repair(void)
 }
 
 static size_t maintenance_step;
-static bool maintenance_window, refuse_topup;
+static bool maintenance_window, refuse_topup, last_more;
+/* What each call reports is replaced when its slot is set. */
+typedef enum forced { AS_IS, FORCE_NO, FORCE_YES } forced;
+static forced say_reclaim, say_resolve;
+static bool refuse_resolve;
 bool __real_piece_reclaim(piece_tree *t, size_t n);
 piece_err __real_piece_lines_resolve(piece_tree *t, size_t n, bool *more);
 piece_err __real_piece_replenish(piece_tree *t);
@@ -451,13 +465,17 @@ size_t __real_undo_maintain(undo_log *u, size_t n);
 bool __wrap_piece_reclaim(piece_tree *t, size_t n)
 {
     ECHECK(maintenance_window && maintenance_step++ == 0);
-    return __real_piece_reclaim(t, n);
+    bool more = __real_piece_reclaim(t, n);
+    return say_reclaim == AS_IS ? more : say_reclaim == FORCE_YES;
 }
 
 piece_err __wrap_piece_lines_resolve(piece_tree *t, size_t n, bool *more)
 {
     ECHECK(maintenance_window && maintenance_step++ == 1);
-    return __real_piece_lines_resolve(t, n, more);
+    if (refuse_resolve) return PIECE_ERR_NOMEM; /* leaves *more alone, as piece does */
+    piece_err e = __real_piece_lines_resolve(t, n, more);
+    if (say_resolve != AS_IS) *more = say_resolve == FORCE_YES;
+    return e;
 }
 
 piece_err __wrap_piece_replenish(piece_tree *t)
@@ -476,9 +494,11 @@ static edit_result maintain(edit_buffer *b, size_t reclaim, size_t resolve, size
 {
     maintenance_step = 0;
     maintenance_window = true;
-    edit_result r = edit_maintain(b, reclaim, resolve, undo);
+    last_more = true;
+    edit_result r = edit_maintain(b, reclaim, resolve, undo, &last_more);
     maintenance_window = false;
     ECHECK(maintenance_step == (r == EDIT_WAIT ? 0u : 4u));
+    ECHECK(r != EDIT_WAIT || !last_more);
     return r;
 }
 
@@ -497,6 +517,324 @@ static void t_maintenance(void)
     refuse_topup = false;
     delete_at(f.edit, 0, 1);
     ECHECK(maintain(f.edit, 1, 1, 1) == EDIT_OK);
+    ef_close(&f);
+}
+
+/* Slices until none can progress. Returns their number. */
+static size_t drain(edit_buffer *b, size_t reclaim, size_t resolve, size_t undo)
+{
+    size_t slices = 0;
+    do {
+        ECHECK(maintain(b, reclaim, resolve, undo) == EDIT_OK);
+        ECHECK(++slices < 10000); /* (G) a stop for a report that never settles */
+    } while (last_more);
+    return slices;
+}
+
+static void t_more(void)
+{
+    edit_fixture f;
+    ef_open(&f, seed, 2, undo_default_cap_bytes(), small_journal());
+    drain(f.edit, SIZE_MAX, SIZE_MAX, SIZE_MAX);
+    ECHECK(maintain(f.edit, 0, 0, 0) == EDIT_OK && !last_more);
+    /* Each source of work alone, on an otherwise settled tree. */
+    say_reclaim = FORCE_YES;
+    ECHECK(maintain(f.edit, 1, 1, 1) == EDIT_OK && last_more);
+    refuse_resolve = true; /* its refusal waits, the reclaim does not */
+    ECHECK(maintain(f.edit, 1, 1, 1) == EDIT_NOMEM && last_more);
+    say_reclaim = FORCE_NO;
+    ECHECK(maintain(f.edit, 1, 1, 1) == EDIT_NOMEM && !last_more);
+    refuse_resolve = false;
+    say_resolve = FORCE_YES;
+    ECHECK(maintain(f.edit, 1, 1, 1) == EDIT_OK && last_more);
+    refuse_topup = true;
+    ECHECK(maintain(f.edit, 1, 1, 1) == EDIT_NOMEM && last_more);
+    refuse_topup = false;
+    say_reclaim = say_resolve = FORCE_NO;
+
+    /* Undo retires a discarded branch of many groups: a full budget asks
+     * for a probe, a part of one does not. */
+    enum { groups = 40 };
+    for (size_t i = 0; i < groups; i++) {
+        ECHECK(edit_replace(f.edit, EDIT_TYPE, (edit_splice){0, 0, key, 1}, 0) == EDIT_OK);
+        ef_submit(f.edit);
+    }
+    for (size_t i = 0; i < groups; i++) replay(f.edit, UNDO_REPLAY_UNDO);
+    ECHECK(edit_replace(f.edit, EDIT_TYPE, (edit_splice){0, 0, key, 1}, 0) == EDIT_OK);
+    ef_submit(f.edit);
+    say_reclaim = say_resolve = AS_IS;
+    ECHECK(maintain(f.edit, SIZE_MAX, SIZE_MAX, 0) == EDIT_OK); /* the pins of the published text */
+    say_reclaim = say_resolve = FORCE_NO;
+    ECHECK(maintain(f.edit, SIZE_MAX, SIZE_MAX, 1) == EDIT_OK && last_more);
+    ECHECK(maintain(f.edit, SIZE_MAX, SIZE_MAX, SIZE_MAX) == EDIT_OK && !last_more);
+    say_reclaim = say_resolve = AS_IS;
+    ef_close(&f);
+
+    /* Mapped text, all of it pinned by the published snapshot, resolved one
+     * path at a time. The last slice releases a snapshot whose storage only
+     * the next one can reclaim: the work has settled when nothing is queued. */
+    enum { chunks = 40 };
+    uint8_t *bytes = calloc(chunks, PIECE_CHUNK);
+    ECHECK(bytes);
+    map_owner m;
+    open_mapped(&f, &m, bytes, (size_t)chunks * PIECE_CHUNK, 0, small_journal());
+    uint32_t counts[chunks] = {0};
+    ECHECK(piece_lines_adopt(f.tree, m.fault, 0, counts, chunks));
+    ECHECK(drain(f.edit, 1, PIECE_MAX_HEIGHT + 1, 1) > 1);
+    ECHECK(!__real_piece_reclaim(f.tree, 0));
+    uint64_t count;
+    edit_boundary b = boundary(f.edit, EDIT_IDLE);
+    ECHECK(piece_lines_before(piece_snapshot_view(b.snapshot), (size_t)chunks * PIECE_CHUNK, &count));
+    close_mapped(&f, &m);
+    free(bytes);
+}
+
+/* Item 8: a call issues at most one record, a peer's key fits between any
+ * two of them, and the last call is the only one that commits. */
+static void one_by_one(edit_fixture *f, edit_result r, size_t records)
+{
+    size_t calls = 1, prior = ej_info(f->j).finals;
+    while (r == EDIT_MORE) {
+        edit_boundary b;
+        edit_phase phase = edit_read(f->edit, &b);
+        ECHECK(phase == EDIT_OPEN || phase == EDIT_REPLAYING);
+        ECHECK(ej_info(f->j).finals == prior);
+        journal_command *peer;
+        ECHECK(journal_command_begin(f->j, EDIT_TEST_PEER, (journal_member_claim){0},
+                                     JOURNAL_REC_INSERT, sizeof(uint64_t) + 1, &peer) == JOURNAL_OK);
+        memset(journal_command_payload(peer), 0, sizeof(uint64_t) + 1);
+        journal_request_release(journal_command_final(peer));
+        prior++;
+        size_t frames = ej_info(f->j).frames;
+        r = edit_continue(f->edit, OS_DEADLINE_NEVER);
+        ECHECK(ej_info(f->j).frames == frames + 1);
+        calls++;
+    }
+    ECHECK(r == EDIT_OK && calls == records);
+    ef_submit(f->edit);
+}
+
+static void t_one_record(void)
+{
+    edit_fixture f;
+    ef_open(&f, seed, 2, undo_default_cap_bytes(), ej_create(16 * JOURNAL_PAGE_BYTES, 512));
+    /* DELETE, INSERT, INSERT and two markers. */
+    one_by_one(&f, edit_apply_plan(f.edit, compound, 2, (edit_selection){3, 3}), 5);
+    ECHECK(ej_info(f.j).frames == 5 + 4);
+    one_by_one(&f, edit_replay(f.edit, UNDO_REPLAY_UNDO, OS_DEADLINE_NEVER), 5);
+    /* One splice of two slices. */
+    static uint8_t paste[JOURNAL_LITERAL_LIMIT + 1];
+    memset(paste, 'p', sizeof paste);
+    edit_splice in = {1, 0, paste, sizeof paste};
+    one_by_one(&f, edit_apply_plan(f.edit, &in, 1, (edit_selection){0}), 4);
+    /* A single record is one call. */
+    one_by_one(&f, edit_replay(f.edit, UNDO_REPLAY_UNDO, OS_DEADLINE_NEVER), 1);
+    ef_text(f.edit, seed, 2);
+    ef_close(&f);
+}
+
+/* A37. Undo two deletions of mapped text, the second of `first` bytes, so
+ * that undo restores it first; and embargo the generation at one point. */
+typedef enum strike {
+    STRIKE_NEVER, STRIKE_PREPARED, STRIKE_BEGUN, STRIKE_REFERRED, STRIKES
+} strike;
+
+static void t_embargo(void)
+{
+    enum { exact = JOURNAL_RESTORE_BASE_RANGE_BYTES - JOURNAL_HEADER_BYTES - 8 };
+    uint8_t bytes[128];
+    for (size_t i = 0; i < sizeof bytes; i++) bytes[i] = (uint8_t)i;
+    for (size_t single = 0; single <= 1; single++)
+    for (size_t first = exact - 1; first <= exact + 1; first++)
+    for (strike when = STRIKE_NEVER; when < STRIKES; when++)
+    for (size_t refuse = 0; refuse <= 1; refuse++) {
+        edit_fixture f;
+        map_owner m;
+        open_mapped(&f, &m, bytes, sizeof bytes, 7, small_journal());
+        ej_original(f.j, 7, bytes, sizeof bytes);
+        edit_splice cut[] = {{60, first, NULL, 0}, {10, exact, NULL, 0}};
+        if (single) cut[1] = (edit_splice){0};
+        else cut[0] = (edit_splice){60, exact, NULL, 0}, cut[1] = (edit_splice){10, first, NULL, 0};
+        /* The mark lies at the edge of one cut and inside the other. */
+        edit_selection_state sel = {.active = {3, 4}, .mark = {12, 70}, .mark_kind = EDIT_MARK_SET};
+        ECHECK(edit_select(f.edit, sel) == EDIT_OK);
+        ECHECK(ef_finish(f.edit, edit_apply_plan(f.edit, cut, 2, (edit_selection){0})) == EDIT_OK);
+        ef_submit(f.edit);
+        edit_boundary old = boundary(f.edit, EDIT_IDLE);
+        size_t aborts = ej_info(f.j).aborts;
+
+        edit_result r = edit_replay(f.edit, UNDO_REPLAY_UNDO, 0);
+        size_t refs = single ? 1 : 2;
+        while (r == EDIT_MORE && when >= STRIKE_BEGUN && !single && !ej_info(f.j).open)
+            r = edit_continue(f.edit, 0);
+        if (when == STRIKE_REFERRED && !single) {
+            r = edit_continue(f.edit, 0);
+            ECHECK(ej_info(f.j).ranges == 1);
+        }
+        ECHECK(r == EDIT_MORE);
+        bool waits = when == STRIKE_REFERRED && !single;
+        bool struck = when != STRIKE_NEVER && !waits;
+        if (when != STRIKE_NEVER) ECHECK(ej_embargo(f.j) == (waits ? JOURNAL_WAIT : JOURNAL_OK));
+        /* A group begun by reference is sent again unless each literal
+         * fills its claim exactly. */
+        bool again = struck && !single && when != STRIKE_PREPARED && first != exact;
+        if (refuse && again) {
+            /* The second begin may be refused; then nothing has changed. */
+            r = edit_continue(f.edit, 0);
+            ECHECK(r == EDIT_MORE && ej_info(f.j).open == 0);
+            ej_refuse_begin(f.j, EJ_BYTES, JOURNAL_LIMIT);
+            ECHECK(ef_finish(f.edit, r) == EDIT_LIMIT);
+            unchanged(f.edit, old, EDIT_IDLE);
+            quiescent(f.j);
+            r = edit_replay(f.edit, UNDO_REPLAY_UNDO, 0);
+        }
+        ECHECK(ef_finish(f.edit, r) == EDIT_OK);
+        edit_change change = ef_submit(f.edit);
+        uint64_t from = single ? 60 : 10;
+        uint64_t whole = single ? first : 60 + exact - 10;
+        ECHECK(change.off == from && change.new_len == whole);
+        ECHECK(change.old_len == whole - (single ? first : first + exact));
+        edit_boundary b = boundary(f.edit, EDIT_IDLE);
+        /* The forward cuts moved the mark, their inverse moves it back out
+         * past each restored run whose start it touches. */
+        ECHECK(b.selection.active.cursor == 3 && b.selection.active.anchor == 4);
+        static edit_selection marks[2][3]; /* the run without an embargo decides */
+        edit_selection *mark = &marks[single][first - (exact - 1)];
+        if (when == STRIKE_NEVER) *mark = b.selection.mark;
+        ECHECK(b.selection.mark.cursor == mark->cursor && b.selection.mark.anchor == mark->anchor);
+        ef_text(f.edit, bytes, sizeof bytes);
+        journal_text(f.j, bytes, sizeof bytes, bytes, sizeof bytes);
+        edit_journal_info info = ej_info(f.j);
+        ECHECK(info.ranges == (struck ? 0 : refs) && info.inserts == (struck ? refs : 0));
+        ECHECK(info.aborts == aborts + again);
+        ECHECK(ej_embargo(f.j) == JOURNAL_OK);
+        quiescent(f.j);
+        /* Redo and undo again under the embargo. */
+        replay(f.edit, UNDO_REPLAY_REDO);
+        replay(f.edit, UNDO_REPLAY_UNDO);
+        ef_text(f.edit, bytes, sizeof bytes);
+        close_mapped(&f, &m);
+    }
+}
+
+/* A lost writeback cannot be repaired in this image, so a command that has
+ * not committed gives the buffer back; a repairable gap keeps it. */
+static void t_lost(void)
+{
+    for (size_t undo = 0; undo <= 1; undo++)
+    for (size_t calls = undo ? 1 : 0; calls <= 4; calls++) {
+        edit_fixture f;
+        ef_open(&f, seed, 2, undo_default_cap_bytes(), small_journal());
+        if (undo) retry_compound(&f);
+        edit_boundary old = boundary(f.edit, EDIT_IDLE);
+        uint64_t add = piece_add_length(f.tree);
+        edit_result r = undo ? edit_replay(f.edit, UNDO_REPLAY_UNDO, 0) :
+                               edit_apply_plan(f.edit, compound, 2, (edit_selection){3, 3});
+        for (size_t i = undo; i < calls && r == EDIT_MORE; i++) r = edit_continue(f.edit, OS_DEADLINE_NEVER);
+        if (r == EDIT_OK) { /* every record is out */
+            ef_submit(f.edit);
+            ef_close(&f);
+            continue;
+        }
+        ECHECK(r == EDIT_MORE);
+        ej_health(f.j, JOURNAL_NAME_UNCERTAIN);
+        ECHECK(edit_continue(f.edit, OS_DEADLINE_NEVER) == EDIT_SUSPENDED);
+        unchanged(f.edit, old, undo ? EDIT_REPLAYING : EDIT_OPEN);
+        ej_health(f.j, JOURNAL_WRITEBACK_LOST);
+        ECHECK(ef_finish(f.edit, edit_continue(f.edit, OS_DEADLINE_NEVER)) == EDIT_SUSPENDED);
+        unchanged(f.edit, old, EDIT_IDLE);
+        ECHECK(piece_add_length(f.tree) == add);
+        quiescent(f.j);
+        ECHECK(edit_select(f.edit, (edit_selection_state){.active = {1, 1}}) == EDIT_OK);
+        ECHECK(edit_replace(f.edit, EDIT_TYPE, (edit_splice){0, 0, key, 1}, 0) == EDIT_SUSPENDED);
+        ej_health(f.j, JOURNAL_HEALTHY); /* a fresh image */
+        if (undo) replay(f.edit, UNDO_REPLAY_UNDO);
+        else retry_compound(&f);
+        ef_close(&f);
+    }
+}
+
+/* D1': journal abort, then the candidate, then undo, in one dispatch. */
+static char abort_trace[8];
+static size_t aborted;
+static bool abort_window, keep_candidate;
+static void note(char c)
+{
+    if (abort_window && aborted < sizeof abort_trace - 1) abort_trace[aborted++] = c;
+}
+void __real_journal_command_abort(journal_command *c);
+void __wrap_journal_command_abort(journal_command *c) { note('J'); __real_journal_command_abort(c); }
+void __real_piece_snapshot_release(piece_snapshot *s);
+void __wrap_piece_snapshot_release(piece_snapshot *s)
+{
+    note('S');
+    if (!(abort_window && keep_candidate)) __real_piece_snapshot_release(s);
+}
+void __real_undo_abort(undo_log *u);
+void __wrap_undo_abort(undo_log *u)
+{
+    note('U');
+    abort_window = false; /* what undo releases itself is its own affair */
+    __real_undo_abort(u);
+}
+
+/* The assertion of piece_checkpoint_abort. */
+#define ABORT_LIVE "piece_cell_live(t->checkpoint) == 0"
+
+static edit_result refuse_at_closing(void)
+{
+    edit_fixture f;
+    map_owner m;
+    open_mapped(&f, &m, seed, 2, 0, small_journal());
+    m.refuse_after_frames = 4; /* BEGIN, DELETE and two INSERTs */
+    edit_result r = edit_apply_plan(f.edit, compound, 2, (edit_selection){3, 3});
+    while (ej_info(f.j).frames < 4) r = edit_continue(f.edit, OS_DEADLINE_NEVER);
+    ECHECK(r == EDIT_MORE);
+    abort_window = true;
+    aborted = 0;
+    r = edit_continue(f.edit, OS_DEADLINE_NEVER);
+    ECHECK(!abort_window && boundary(f.edit, EDIT_IDLE).revision == 0);
+    m.refuse_after_frames = SIZE_MAX;
+    close_mapped(&f, &m);
+    return r;
+}
+
+static void abort_with_live_candidate(void)
+{
+    keep_candidate = true;
+    (void)refuse_at_closing();
+}
+
+static void t_abort_order(void)
+{
+    ECHECK(refuse_at_closing() == EDIT_CONFLICT);
+    ECHECK(strcmp(abort_trace, "JSU") == 0);
+    ECHECK(assert_death(abort_with_live_candidate, "src/piece/piece.c", ABORT_LIVE));
+}
+
+/* A splice inserts text that the next one deletes: the journal still gets
+ * the inserted bytes, forward and on redo, from their ADD coordinates. */
+static void t_source_coordinates(void)
+{
+    edit_fixture f;
+    ef_open(&f, seed, 2, undo_default_cap_bytes(), small_journal());
+    static const uint8_t gone[] = "gone";
+    const edit_splice plan[] = {{1, 0, gone, 4}, {0, 6, key, 1}};
+    for (size_t redo = 0; redo <= 1; redo++) {
+        size_t at = ej_info(f.j).frames + 1; /* past BEGIN */
+        if (redo) replay(f.edit, UNDO_REPLAY_REDO);
+        else {
+            ECHECK(ef_finish(f.edit, edit_apply_plan(f.edit, plan, 2, (edit_selection){0})) == EDIT_OK);
+            ef_submit(f.edit);
+        }
+        ef_text(f.edit, key, 1);
+        edit_journal_record in = ej_record(f.j, at), out = ej_record(f.j, at + 1);
+        ECHECK(in.type == JOURNAL_REC_COMMAND_INSERT && in.len == 8 + 4 && in.payload[0] == 1 &&
+               memcmp(in.payload + 8, gone, 4) == 0);
+        ECHECK(out.type == JOURNAL_REC_COMMAND_DELETE && out.payload[8] == 6);
+        replay(f.edit, UNDO_REPLAY_UNDO);
+        ef_text(f.edit, seed, 2);
+    }
     ef_close(&f);
 }
 
@@ -617,6 +955,16 @@ static void t_bookmarks(void)
     replay(f.edit, UNDO_REPLAY_REDO);
     replay(f.edit, UNDO_REPLAY_UNDO);
     ECHECK(boundary(f.edit, EDIT_IDLE).content_id == cutoff);
+    /* A released cutoff leaves the saved bookmark where it was. */
+    replay(f.edit, UNDO_REPLAY_REDO);
+    uint64_t other = boundary(f.edit, EDIT_IDLE).content_id;
+    edit_save_boundary(f.edit, EDIT_SAVE_CAPTURED);
+    edit_save_boundary(f.edit, EDIT_SAVE_RELEASED);
+    replay(f.edit, UNDO_REPLAY_UNDO);
+    ECHECK(boundary(f.edit, EDIT_IDLE).content_id == cutoff);
+    replay(f.edit, UNDO_REPLAY_REDO);
+    ECHECK(boundary(f.edit, EDIT_IDLE).content_id != other);
+    replay(f.edit, UNDO_REPLAY_UNDO);
     edit_save_boundary(f.edit, EDIT_SAVE_FORGOTTEN);
     replay(f.edit, UNDO_REPLAY_REDO);
     replay(f.edit, UNDO_REPLAY_UNDO);
@@ -698,7 +1046,9 @@ int main(int argc, char **argv)
         {"A13-A19", t_counted}, {"E3", t_stream}, {"maintenance", t_maintenance},
         {"replay-refusal", t_replay_refusal}, {"stream-conflict", t_stream_conflict_and_repair},
         {"selection-branch", t_selection_and_branch}, {"eviction", t_eviction},
-        {"MUST-FIX-2", t_trace}, {"fence", t_fence}, {"bookmarks-burst", t_bookmarks}
+        {"MUST-FIX-2", t_trace}, {"fence", t_fence}, {"bookmarks-burst", t_bookmarks},
+        {"more", t_more}, {"one-record", t_one_record}, {"embargo", t_embargo}, {"lost", t_lost},
+        {"abort-order", t_abort_order}, {"source-coordinates", t_source_coordinates}
     };
     ECHECK(argc <= 2);
     size_t ran = 0;

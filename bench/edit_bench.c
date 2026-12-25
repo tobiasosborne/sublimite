@@ -26,7 +26,8 @@ int main(void)
     for (size_t i = 0; i < samples; i++) {
         /* The UI supplies a one-step allowance for queues that receive one
          * change per iteration. Each call is outside the sample window. */
-        ECHECK(edit_maintain(f.edit, 1, 1, 1) == EDIT_OK);
+        bool more;
+        ECHECK(edit_maintain(f.edit, 1, 1, 1, &more) == EDIT_OK);
         uint64_t start = os_now_ns();
         ECHECK(edit_replace(f.edit, EDIT_TYPE, (edit_splice){i, 0, &x, 1}, start) == EDIT_OK);
         ef_submit(f.edit);

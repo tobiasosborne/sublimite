@@ -840,9 +840,11 @@ void edit_save_boundary(edit_buffer *b, edit_save_event event)
     ASSERT(false);
 }
 
-edit_result edit_maintain(edit_buffer *b, size_t reclaim, size_t resolve, size_t undo)
+edit_result edit_maintain(edit_buffer *b, size_t reclaim, size_t resolve, size_t undo, bool *out)
 {
     edit_require(b);
+    ASSERT(out);
+    *out = false;
     if (!edit_complete(b)) return EDIT_WAIT;
     b->in_dispatch = true;
     (void)piece_reclaim(b->tree, reclaim);
