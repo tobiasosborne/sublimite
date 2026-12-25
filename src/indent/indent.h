@@ -116,12 +116,16 @@ size_t indent_trailing_ws(const indent_text *text, uint64_t lo, uint64_t hi,
  * - Indent: a complete line with a nonempty leading SP/TAB run and some
  *   byte other than SP, TAB or CR votes tabs when the run holds a tab,
  *   else spaces. A tie chooses spaces.
- * - Width: the GCD of the space-only run lengths, or INDENT_DEFAULT_WIDTH
- *   when there are none or the GCD exceeds INDENT_MAX_WIDTH.
+ * - Width: the most frequent change in leading spaces from one line to the
+ *   next, counting only complete lines without a tab in the leading run and
+ *   with some byte other than SP, TAB or CR (an unindented line has 0), and
+ *   only changes from 2 to INDENT_MAX_WIDTH. A tie chooses the smaller. With
+ *   no such change INDENT_DEFAULT_WIDTH.
  * - Line break: every LF in the prefix votes CRLF when a CR precedes it,
  *   else LF. A tie, or no LF at all, chooses LF.
- * A deterministic heuristic, not a language inference: a one-space
- * continuation line makes the width 1. */
+ * A deterministic heuristic, not a language inference. Changes of 1 are the
+ * " * " lines of block comments, so a file indented by one space gets the
+ * default. */
 indent_style indent_detect(const indent_text *text);
 
 #endif

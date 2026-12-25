@@ -7,7 +7,8 @@
 
 typedef struct config_settings {
     double font_points; /* finite and above zero. plat_em_px caps the pixels */
-    const char *note;   /* one line for the status row, constant, or NULL */
+    const char *note;   /* start of a line for the status row, constant, or NULL: the
+                         * caller ends it with the size in use, which it may override */
 } config_settings;
 
 /* Reads font.size from config.toml in the app's own config directory

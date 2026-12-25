@@ -1,7 +1,7 @@
 # v2-4ht (EDIT-CORE): the edit kernel
 
 Contract: `wave1-edit-spec.md` (signed `edit.h`), `docs/briefs/edit-core.md`, `docs/briefs/edit-core-finish.md`, A13, A19,
-A26 to A28, A31, A37. This page records what the texts left open, and what the second pass found in `dd58ba7`.
+A26 to A28, A31, A37, A38. This page records what the texts left open, and what the second pass found in `dd58ba7`.
 
 ## Found when reading dd58ba7 against the spec
 
@@ -12,7 +12,7 @@ A26 to A28, A31, A37. This page records what the texts left open, and what the s
 | 3 | Up to two records in a call: BEGIN with the first member, the last member with COMMIT. | Every grouped command. | One. |
 | 4 | `edit_maintain` had no `more`. Storage released by its own snapshot exchange stayed queued. | Mapped file, idle after its last resolve slice. | L5 item 8. |
 | 5 | A lost writeback left an uncommitted command open for ever: no caret motion, no save, no destroy, and a live command in the journal. The same loss seen by a member call aborted instead. | A failed sync during a paste or undo of several records. | Uncommitted commands abort; a repairable gap still keeps them. |
-| 6 | `edit.h` was older than the signed text (item 8, `original_generation`, maintenance). | | The header is the spec's block, byte for byte. |
+| 6 | `edit.h` was older than the signed text (item 8, `original_generation`, maintenance). | | The header became the spec's block, byte for byte; A38 has since changed one sentence of it. |
 
 The rest of `edit.c` agreed with the spec: admission, join, change envelope, mark motion, bookmark identity, the abort order,
 the closing check, publication and adoption of a repaired final.
@@ -21,18 +21,19 @@ the closing check, publication and adoption of a repaired final.
 
 1. **A call issues BEGIN, or one member, or the final.** So a command of n members takes n + 2 calls, a singleton one. The
    call that commits is the only one that issues COMMIT; health check, owner commit and final share it.
-2. **A37, by value or again.** The journal's final asserts that the claim was spent exactly. A reference frame has 64 B
-   (P: 32 + 32) and a literal of n bytes has 40 + n (P: 32 + 8 + n), so a literal takes the member's place only at n = 24. Then the
-   descriptor becomes a literal and the member is filled again. For any other length edit aborts the journal command and plans
-   the still prepared group once more, by value. Undo's checkpoint and the candidate snapshot stay, so no text is replayed twice.
-   The embargo is permanent, so a command begins at most twice.
+2. **A refused reference begins again (A38).** Edit aborts the journal command and plans the still prepared group once more,
+   by value. Undo's checkpoint and the candidate snapshot stay, so no text is replayed twice. The embargo is permanent, so a
+   command begins at most twice. The second begin needs a claim of its own, and the first BEGIN has used its bytes, so a nearly
+   full image can answer LIMIT. Then the undo is refused whole: text, caret, selection, mark and history are as before the call.
+   The former path, a literal in the refused member's place, fitted 24 bytes only (P: 64 - 40, the reference frame less a
+   literal's framing and offset) and is gone.
 3. **`more`** is true after a slice that left retired storage, that replaced the published snapshot (its release queues
    storage behind this slice's reclaim), whose resolve has eligible work and was not refused, or whose undo budget was positive
    and fully used. If a reader still holds the old snapshot, one probe slice finds nothing.
 4. **A pause in an admitted command** is `SUSPENDED` for every condition but healthy, not `MORE`: the host then waits for
    journal progress and does not spin.
-5. **The bookmark rule for a joined endpoint** is kept as the spec states it, though no sequence reaches it: every capture
-   seals the burst, so a bookmark never lies on an endpoint that a join replaces.
+5. **No bookmark rule for a joined endpoint (A38).** Every capture seals the burst, so a bookmark never lies on an endpoint
+   that a join replaces. `edit_forward` asserts this before it changes anything.
 
 ## The double and the writer
 
@@ -47,9 +48,8 @@ The image is a memfd.
 
 ## Tests that hold the errata
 
-Each rule was removed from `edit.c` on its own (41 mutants, seven of them of the double) and a suite had to fail. Two rules
-have no observable effect and so no test: the joined endpoint (choice 5) and a bookmark in evicted history, whose position
-cannot come back.
+Each rule was removed from `edit.c` on its own (41 mutants, seven of them of the double) and a suite had to fail. One rule
+has no observable effect and so no test: a bookmark in evicted history, whose position cannot come back.
 
 | Rule | Test |
 |---|---|
@@ -58,7 +58,8 @@ cannot come back.
 | literals by source coordinate | `source-coordinates`, `E3`, `MUST-FIX-2` |
 | one record a call | `one-record`, and every fuzz step |
 | `more` | `more` |
-| A37 | `embargo`, `embargo-external`, `edit_double_test`, `edit_fuzz` |
+| A37, A38 | `embargo`, `embargo-limit` (a full image, each member refused), `embargo-external`, `edit_double_test`, `edit_fuzz` |
+| replay to an in-flight cutoff restores its ID | `bookmarks-burst` |
 
 ## For EDIT-INTEGRATION
 

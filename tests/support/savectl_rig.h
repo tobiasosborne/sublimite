@@ -35,7 +35,7 @@ static const char *rig_test = "?";
 static _Atomic int fault_dir_sync, fault_file_sync, fault_stat_path, fault_submit;
 typedef enum rename_fault { RENAME_OK, RENAME_REFUSED, RENAME_LOST } rename_fault;
 static _Atomic int fault_rename; /* rename_fault, once */
-static _Atomic unsigned renames, submits;
+static _Atomic unsigned renames, submits, looks; /* looks: a worker asked for a name */
 static _Thread_local bool on_ui;
 static bool submit_waits; /* a worker so fast that its job ends within the turn */
 static bool fault_reserve; /* the UI's next reservation, once */
@@ -78,7 +78,10 @@ os_err __real_os_stat_path(const char *path, unsigned flags, os_stat *st);
 os_err __wrap_os_stat_path(const char *path, unsigned flags, os_stat *st);
 os_err __wrap_os_stat_path(const char *path, unsigned flags, os_stat *st)
 {
-    if (!on_ui) gate_wait(GATE_LOOK);
+    if (!on_ui) {
+        atomic_fetch_add(&looks, 1);
+        gate_wait(GATE_LOOK);
+    }
     if (!on_ui && atomic_load(&fault_stat_path) > 0) { /* the test's own looks work */
         atomic_fetch_sub(&fault_stat_path, 1);
         return OS_E_IO;
@@ -536,11 +539,11 @@ static void rig_release(void *ctx, uint64_t token, savectl_settlement how)
 }
 
 /* ---- a buffer ---------------------------------------------------------------------------- */
-static inline savectl_options buf_options(buf *b, file_source *source, const file_target *t)
+static inline savectl_options buf_options(buf *b, file_source *src, const file_target *t)
 {
     return (savectl_options){.session = {b, rig_checkpoint, rig_fence, rig_release},
                              .pool = b->r->pool, .reserve = b->r->reserve, .log = b->r->log,
-                             .source = source, .binding = t, .buffer_id = b->owner,
+                             .source = src, .binding = t, .buffer_id = b->owner,
                              .current_id = b->id, .saved_id = t != NULL ? b->id : 0};
 }
 static inline savectl_model model(const buf *b) { return savectl_get_model(b->s); }
@@ -562,7 +565,7 @@ static inline void buf_open(rig_t *r, int slot, buf *b, const char *name, const 
     b->r = r;
     b->id = b->next_id = 1;
     CHECK(journal_new_owner(r->log, &b->owner) == JOURNAL_OK);
-    file_source *source = NULL;
+    file_source *src = NULL;
     file_target t;
     if (name != NULL) {
         CHECK(snprintf(b->path, sizeof b->path, "%s/%s", r->dir, name) < (int)sizeof b->path);
@@ -579,7 +582,7 @@ static inline void buf_open(rig_t *r, int slot, buf *b, const char *name, const 
             os_sleep_ns(20000);
         }
         CHECK(file_open_tree(b->file, r->reserve, &b->tree) == FILE_OK);
-        CHECK(file_source_acquire(b->file, &source) == FILE_OK);
+        CHECK(file_source_acquire(b->file, &src) == FILE_OK);
         memset(&t, 0, sizeof t);
         memcpy(t.path, b->path, strlen(b->path));
         t.expectation = *file_baseline(b->file);
@@ -587,9 +590,9 @@ static inline void buf_open(rig_t *r, int slot, buf *b, const char *name, const 
         CHECK(piece_open_copy(r->reserve, NULL, 0, &b->tree) == PIECE_OK);
         if (name != NULL) observe(b->path, &t);
     }
-    savectl_options o = buf_options(b, source, name != NULL ? &t : NULL);
+    savectl_options o = buf_options(b, src, name != NULL ? &t : NULL);
     CHECK(savectl_create(&b->s, &o) == SAVECTL_OK);
-    if (source != NULL) file_source_release(source);
+    if (src != NULL) file_source_release(src);
     r->bufs[slot] = b;
 }
 /* One published edit. */

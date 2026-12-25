@@ -606,6 +606,7 @@ static void draw_status(app_paint *p, picture *pic)
     case APP_PAINT_DISK_CHANGED: notice = "File changed on disk"; break;
     case APP_PAINT_SAVED_IN_PLACE: notice = "Saved in place without crash safety"; break;
     }
+    if (s->message) notice = s->message;
 
     uint32_t cols = pic->binding.cols;
     for (uint32_t x = 0; x < cols; ++x) pic->status[x] = blank(colors.chrome, colors.status);
@@ -634,6 +635,7 @@ static void style_row(render_cell *out, const render_cell *src, uint32_t cols, u
             uint32_t fg = c.fg;
             c.fg = c.bg;
             c.bg = fg;
+            c.attrs &= (uint16_t)~RENDER_ATTR_INVERSE;  /* the presenter would swap them again */
         }
         if (c.attrs & RENDER_ATTR_SELECTION) {
             c.fg = colors.select_fg;

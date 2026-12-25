@@ -20,6 +20,13 @@ static bool ignorable(uint32_t cp)
            (cp >= 0xe0000u && cp <= 0xe0fffu);
 }
 
+/* The characters whose picture is a blank. */
+static bool space(uint32_t cp)
+{
+    return cp == 0x20u || cp == 0xa0u || cp == 0x1680u || (cp >= 0x2000u && cp <= 0x200au) ||
+           cp == 0x202fu || cp == 0x205fu || cp == 0x2800u || cp == 0x3000u;
+}
+
 static size_t shape(const font_face *face, font_key key, size_t *visits,
                     font_art *out)
 {
@@ -85,14 +92,14 @@ font_rc font_plan_key(const font_family *family, font_key key, size_t *visits, f
     plan->query = 0;
     for (size_t at = 0; at < key.cluster.len;) {
         utf8_step u = utf8_decode(key.cluster.data + at, key.cluster.len - at);
-        if (!u.valid || u.cp < 0x20u || u.cp == 0x7fu) return FONT_INVALID;
+        if (!u.valid || u.cp < 0x20u || (u.cp >= 0x7fu && u.cp < 0xa0u)) return FONT_INVALID;
         at += u.len;
         if (stopped) continue;
         int decision = utf8_artwork_step(&art, u.cp);
         stopped = decision < 0;
         if (decision > 0 && !ignorable(u.cp)) cp[count++] = u.cp;
     }
-    if (!count) return FONT_EMPTY;
+    if (!count) return FONT_MISSING;    /* only ignorable ones: the marker tells of them */
     if (key.presentation == FONT_TEXT) {
         for (size_t i = 0; i < count; ++i) {
             font_rc rc = text_art(family, cp[i], 0, visits, plan->glyphs + plan->count);
@@ -182,5 +189,10 @@ font_rc font_compose(base_arena *scratch, const font_family *family, font_key ke
     for (size_t y = 0; y < c.height; ++y)
         for (size_t x = 0; x < width; ++x)
             if (tile[y * stride + x]) return FONT_OK;
-    return FONT_EMPTY;
+    for (size_t at = 0; at < key.cluster.len;) {
+        utf8_step u = utf8_decode(key.cluster.data + at, key.cluster.len - at);
+        if (space(u.cp)) return FONT_EMPTY;
+        at += u.len;
+    }
+    return FONT_MISSING;
 }

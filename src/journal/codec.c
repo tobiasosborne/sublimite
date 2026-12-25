@@ -1,7 +1,7 @@
 /* Pure wire codec for journal.h sections 1-8 (L2-2a): encode, decode,
  * validate. No allocation, no I/O, no globals: the CRC table is built
  * in a caller-frame context per operation, and all state is local. */
-#include "journal/journal.h"
+#include "journal/writer.h"
 #include "base/base.h"
 #include "os/os.h"
 
@@ -138,12 +138,17 @@ static uint32_t crc_record(const journal_crc *crc, const uint8_t *p, size_t n)
     return ~crc_update(crc, c, p + 16, n - 16);
 }
 
-uint32_t journal_crc32c(const uint8_t *data, size_t len)
+uint32_t journal_crc32c_extend(uint32_t so_far, const uint8_t *data, size_t len)
 {
     ASSERT(data != NULL || len == 0);
     journal_crc crc;
     crc_init(&crc);
-    return ~crc_update(&crc, UINT32_MAX, data, len);
+    return ~crc_update(&crc, ~so_far, data, len);
+}
+
+uint32_t journal_crc32c(const uint8_t *data, size_t len)
+{
+    return journal_crc32c_extend(0, data, len);
 }
 
 /* ---- preamble ---- */

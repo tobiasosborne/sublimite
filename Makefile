@@ -234,6 +234,13 @@ LDFLAGS_journal_codec_test := -Wl,--wrap=base_cpu_has_sse42
 # inode, a faulted source and a full pool are injected at the module seams.
 LDFLAGS_journal_ledger_test := -Wl,--wrap=os_file_pwrite_once,--wrap=os_file_sync_data,--wrap=work_submit,--wrap=base_pool_init
 LDFLAGS_journal_test := -Wl,--wrap=os_file_pwrite_once,--wrap=os_file_sync_data,--wrap=os_file_stat,--wrap=os_fault_poll,--wrap=work_submit,--wrap=base_pool_init
+# journal kills (v2-0fv.29): every disk step is a place to die.
+LDFLAGS_journal_kill_test := -Wl,--wrap=os_file_pwrite_once,--wrap=os_file_pwrite,--wrap=os_file_set_size,--wrap=os_rename_at,--wrap=os_file_sync,--wrap=os_dir_sync,--wrap=os_file_sync_data
+# journal recovery (v2-0fv.29): refused disk steps and reservations, a full
+# pool, and a source replaced between its proof and its use.
+LDFLAGS_journal_recover_model_test := -Wl,--wrap=os_file_sync,--wrap=os_dir_sync
+$(B)/fuzz/journal_recover_fuzz: private LDLIBS += -Wl,--wrap=os_file_sync,--wrap=os_dir_sync
+LDFLAGS_journal_recover_test := -Wl,--wrap=os_file_pwrite,--wrap=os_file_sync,--wrap=os_dir_sync,--wrap=os_file_set_size,--wrap=os_rename_at,--wrap=base_arena_init,--wrap=work_submit,--wrap=file_open_begin,--wrap=journal_recovery_fetch
 $(B)/fuzz/journal_writer_fuzz: private LDLIBS += -Wl,--wrap=os_file_pwrite_once,--wrap=os_file_sync_data,--wrap=work_submit
 # Render probes inspect the real owner slot and retained scene.
 render_hooks = $(B)/$(1)/src/render/render_test_hooks.o $(B)/$(1)/src/render/render_null_test_hooks.o
@@ -279,6 +286,34 @@ LDFLAGS_law2_edit_test := $(foreach s,os_vm_reserve os_file_pwrite_once journal_
 $(B)/fuzz/edit_fuzz: $(B)/fuzz/tests/support/edit_journal.o
 $(B)/rel/bench/edit_bench: $(B)/rel/bench/edit_bench.o $(call libs_of,rel,L2 L1 L0)
 	$(CC_RELEASE) $(REL_F) -pthread $^ $(LDLIBS) -o $@
+
+# The minimal application (v2-0fv.34): the faults and gates of
+# tests/support/app_script.h. No archive holds any of them.
+APP_TEST_SUITES := app_test law2_app_test
+APP_TEST_OBJS := tests/support/app_faults.o
+APP_TEST_WRAPS := app_step os_file_sync_data os_file_pwrite_once os_path_canonical file_open_begin
+APP_TEST_LDFLAGS = $(foreach o,$(APP_TEST_OBJS),$(filter %/$(o),$^)) $(foreach s,$(APP_TEST_WRAPS),-Wl,--wrap=$(s))
+$(foreach t,$(APP_TEST_SUITES),$(eval LDFLAGS_$(t) = $$(APP_TEST_LDFLAGS)))
+$(foreach c,rel san tsan,$(foreach t,$(APP_TEST_SUITES),$(eval $(B)/$(c)/tests/$(t): $(addprefix $(B)/$(c)/,$(APP_TEST_OBJS)))))
+$(B)/fuzz/app_command_fuzz: $(addprefix $(B)/fuzz/,$(APP_TEST_OBJS))
+$(B)/fuzz/app_command_fuzz: private LDLIBS := $(addprefix $(B)/fuzz/,$(APP_TEST_OBJS)) $(call libs_desc,fuzz) $(foreach s,$(APP_TEST_WRAPS),-Wl,--wrap=$(s)) $(LDLIBS)
+# The shipped binary as a user runs it (v2-g1m): one private Xvfb, real keys,
+# the file's bytes and the window's pixels. Part of every landing.
+PREVIEW_RUN_DISPLAYS ?= :270-:279
+.PHONY: check-run
+check-run: $(EDIT_BIN) $(B)/preview_run $(B)/preview_run_fault.so $(B)/preview_run_settled
+	@run="$(B)/preview_run $(EDIT_BIN) $(B)/preview_run_fault.so $(PREVIEW_RUN_DISPLAYS)"; pids=; bad=0; \
+	for part in 0 1 2; do $$run $$part/3 & pids="$$pids $$!"; done; \
+	for p in $$pids; do wait $$p || bad=1; done; \
+	$$run alone || bad=1; exit $$bad
+$(B)/preview_run: tests/preview_run.c $(call libs_of,rel,L0) | $(B)
+	$(CC_RELEASE) $(WARN) $(REL_F) -Isrc $< $(call libs_of,rel,L0) -pthread -lxcb -ldl -lm -o $@
+$(B)/preview_run_fault.so: tests/preview_run_fault.c | $(B)
+	$(CC_RELEASE) $(WARN) $(REL_F) -shared -fPIC $< -ldl -o $@
+# The editor again, where a save has ended when its own turn asks for it.
+$(B)/preview_run_settled: $(B)/rel/src/main.o tests/preview_run_settled.c $(call libs_desc,rel)
+	$(CC_RELEASE) $(WARN) $(REL_F) -Isrc -pthread $(filter %main.o %.c,$^) $(REL_GUARD) $(call libs_desc,rel) \
+	    $(LDLIBS) -Wl,--wrap=work_handle_finished -o $@
 
 # Local stream and wait-set faults are injected beneath os (v2-0fv.13).
 OS_ENDPOINT_TEST_WRAPS := recv send accept4 connect bind epoll_wait timerfd_settime
@@ -336,6 +371,9 @@ $(B)/rel/bench/journal_bench: $(B)/rel/bench/journal_bench.o $(call libs_of,rel,
 $(B)/rel/bench/savectl_bench: $(B)/rel/bench/savectl_bench.o $(B)/rel/src/file/file_test_hooks.o $(call libs_of,rel,L2 L1 L0)
 	$(CC_RELEASE) $(REL_F) -pthread $^ $(LDFLAGS_savectl_writer_test) $(LDLIBS) -o $@
 
+$(B)/rel/bench/journal_recover_bench: $(B)/rel/bench/journal_recover_bench.o $(call libs_of,rel,L2 L1 L0)
+	$(CC_RELEASE) $(REL_F) -pthread $^ $(LDLIBS) -o $@
+
 $(B)/rel/bench/render_bench: $(B)/rel/bench/render_bench.o $(call libs_of,rel,L3 L2 L1 L0)
 	$(CC_RELEASE) $(REL_F) -pthread $^ $(LDLIBS) -o $@
 
@@ -350,6 +388,7 @@ check:
 	@$(MAKE) --no-print-directory check-san
 	@$(MAKE) --no-print-directory check-law2
 	@$(MAKE) --no-print-directory check-contract
+	@$(MAKE) --no-print-directory check-run
 	@echo "check: ok"
 
 # Contract self-tests that need no oracle (docs/decisions/v2-he7.16.md): the runner's own
@@ -429,8 +468,10 @@ check-includes: $(LINT_OBJS)
 run_test_binaries = set -e; for t in $(1); do echo "== $$t"; $(RUN)"$$t"; done
 
 # Isolated --whole-archive link per layer against lower archives only, then run.
+# L5's is the editor itself: it runs without a display and opens no window.
 check-layers: check-suites $(LAYER_TEST_BINS) $(LAYER_L5_BIN)
-	@$(call run_test_binaries,$(LAYER_TEST_BINS) $(LAYER_L5_BIN)); \
+	@$(call run_test_binaries,$(LAYER_TEST_BINS)); \
+	echo "== $(LAYER_L5_BIN) --help"; env -u DISPLAY -u WAYLAND_DISPLAY $(LAYER_L5_BIN) --help; \
 	echo "check-layers: $(words $(LAYER_TEST_BINS) $(LAYER_L5_BIN)) isolated layer links passed (L0-L4 tests, L5 via main.o)"
 
 # Link-level symbol checks. Use the same member order as the archive recipes.
@@ -534,10 +575,12 @@ check-lints: check-tabs-exports
 check-tabs-exports: $(call libs_desc,rel) $(B)/rel/src/main.o
 	python3 -B tools/check_exports.py $(symbol_inputs) --module tabs
 
-# App paint observes the actual offer before/after null-render acceptance.
-LDFLAGS_app_paint_test := -Wl,--wrap=render_submit,--wrap=font_async_lookup,--wrap=layout_begin
-LDFLAGS_law2_app_paint_test := $(REL_GUARD)
-$(B)/rel/bench/app_paint_bench: $(B)/rel/bench/app_paint_bench.o $(call libs_desc,rel)
+# Raster transport witnesses interpose the real owner-side XCB intake.
+RASTER_TRANSPORT_WRAPS := xcb_present_select_input_checked xcb_shm_query_version_reply raster_draw_row xcb_sync_query_fence xcb_poll_for_reply os_now_ns xcb_poll_for_event xcb_poll_for_queued_event xcb_disconnect
+LDFLAGS_raster_transport_test := $(foreach s,$(RASTER_TRANSPORT_WRAPS),-Wl,--wrap=$(s))
+RASTER_LAW2_WRAPS := xcb_present_select_input_checked xcb_poll_for_event xcb_poll_for_queued_event
+LDFLAGS_law2_raster_test := $(REL_GUARD) $(foreach s,$(RASTER_LAW2_WRAPS),-Wl,--wrap=$(s))
+$(B)/rel/bench/raster_bench: $(B)/rel/bench/raster_bench.o $(call libs_of,rel,L3 L2 L1 L0)
 	$(CC_RELEASE) $(REL_F) -pthread $^ $(LDLIBS) -o $@
 
 # Cmd: L5 runs the commands and applies the edits (v2-4tr.7).
@@ -546,10 +589,8 @@ check-lints: check-cmd-exports
 check-cmd-exports: $(call libs_desc,rel) $(B)/rel/src/main.o
 	python3 -B tools/check_exports.py $(symbol_inputs) --module cmd
 
-# Raster transport witnesses interpose the real owner-side XCB intake.
-RASTER_TRANSPORT_WRAPS := xcb_present_select_input_checked xcb_shm_query_version_reply raster_draw_row xcb_sync_query_fence xcb_poll_for_reply os_now_ns xcb_poll_for_event xcb_poll_for_queued_event xcb_disconnect
-LDFLAGS_raster_transport_test := $(foreach s,$(RASTER_TRANSPORT_WRAPS),-Wl,--wrap=$(s))
-RASTER_LAW2_WRAPS := xcb_present_select_input_checked xcb_poll_for_event xcb_poll_for_queued_event
-LDFLAGS_law2_raster_test := $(REL_GUARD) $(foreach s,$(RASTER_LAW2_WRAPS),-Wl,--wrap=$(s))
-$(B)/rel/bench/raster_bench: $(B)/rel/bench/raster_bench.o $(call libs_of,rel,L3 L2 L1 L0)
+# App paint observes the actual offer before/after null-render acceptance.
+LDFLAGS_app_paint_test := -Wl,--wrap=render_submit,--wrap=font_async_lookup,--wrap=layout_begin
+LDFLAGS_law2_app_paint_test := $(REL_GUARD)
+$(B)/rel/bench/app_paint_bench: $(B)/rel/bench/app_paint_bench.o $(call libs_desc,rel)
 	$(CC_RELEASE) $(REL_F) -pthread $^ $(LDLIBS) -o $@

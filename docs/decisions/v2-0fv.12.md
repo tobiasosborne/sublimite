@@ -183,7 +183,7 @@ The module has no globals and keeps no state across calls.
 | `tail` and `blanks` (`blank_tail`) | BLANK: `blanks <= B` SP/TAB bytes from `hi` were seen. CR: they were followed by one CR, whose successor decides. Within `B + 2` bytes the answer is always decided, so a walk that runs out has reached the end of the text. |
 | `trail` and `run` (trailing blanks) | TEXT: no open run. RUN: `[run, x)` is SP/TAB and reaches the current byte. RUN_CR: `[run, x - 1)` is SP/TAB, followed by one CR. |
 | `phase`, `lead`, `kind`, `prev` (detect) | LEAD: the line so far is SP/TAB. `lead` counts them, and `kind` is TABS iff one is a tab. BLANK: a CR ended the run and only SP/TAB/CR followed. BODY: a byte other than SP/TAB/CR was seen. `prev` is the byte before the current one, so it decides the vote of each LF. |
-| `votes` | Counts over complete lines (`tabs`, `spaces`, `gcd` of the space-only `lead`s) and over the LFs in the prefix (`crlf`, `lf`). |
+| `votes` | Counts over complete lines (`tabs`, `spaces`, `change`: steps between consecutive space-only `lead`s) and over the LFs in the prefix (`crlf`, `lf`). |
 | `depth` (brackets) | 1 + the unmatched own-type openers (forward) or closers (backward) between the source and the scan position. |
 
 ## 7. Not carried over from v1
@@ -343,3 +343,12 @@ That is the 13 µs window re-walk removed. The worst rows are lines of
 - `tests/indent_test.c` (619), `tests/indent_model.h` (307): `tests/indent_test.c := san`.
 - `fuzz/indent_fuzz.c` (117) and `fuzz/corpus/indent/` (12 seeds): `fuzz/indent_fuzz.c := fuzz`.
 - `bench/indent_bench.c` (181) and its `Makefile` rule, which links `libtext.a` and `libcore.a`.
+
+## Correction, 2026-12-25: width by the most frequent change
+
+The GCD rule gave width 1 for 237 of this repository's 298 .c and .h files, because the " * " lines of a block comment are
+indented by one. Advisor's ruling: the most frequent change of 2 to 16 leading spaces between consecutive space-indented
+lines; a tie takes the smaller, none gives the default. Lines without content and lines indented by a tab are skipped.
+Over the 337 .c, .h and .py files (M): 326 give 4, 5 are indented by tabs, 3 give 3, and one each 5, 6 and 7, where
+aligned tables or few lines outvote the blocks. Known miss: GNU headers, whose comment text is indented by 3 and which
+hold little code, give 3.

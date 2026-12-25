@@ -1,0 +1,1622 @@
+/* The lane check-run: the shipped binary on a private Xvfb, driven by another
+ * X client with real key events, judged by the file's bytes and by pixels.
+ *
+ *   preview_run BINARY FAULT.so DISPLAYS [CASE | PART/PARTS | alone]
+ *
+ * A picture is judged without a font of its own: the file shows the same
+ * characters on another line, and typing must reproduce those cells. */
+#include <dirent.h>
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/prctl.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+#include <xcb/xcb.h>
+
+#include "os/os.h"
+#include "trace/trace.h"
+
+/* (G) No single answer takes this long on a loaded box: a hang, not a
+ * verdict on speed. */
+#define PATIENCE_MS 20000
+#define SCREEN_W 1920
+#define SCREEN_H 1200
+
+static pid_t xvfb, editor;
+static char root[512], display[16];
+static const char *binary, *fault, *running = "start";
+static xcb_connection_t *x;
+static xcb_window_t top, window;
+
+static void stop(pid_t *pid)
+{
+    if (*pid <= 0) return;
+    (void)kill(*pid, SIGKILL);
+    (void)waitpid(*pid, NULL, 0);
+    *pid = 0;
+}
+
+static void picture_save(const char *name);
+
+static _Noreturn void fail(int line, const char *what)
+{
+    (void)fprintf(stderr, "preview_run: FAIL %s, line %d: %s\n", running, line, what);
+    if (xvfb > 0) (void)kill(xvfb, SIGCONT);
+    static bool twice;      /* the picture may be what failed */
+    if (x && window && !twice) {
+        twice = true;
+        picture_save("failed.ppm");
+    }
+    stop(&editor);
+    stop(&xvfb);
+    exit(1);
+}
+#define CHECK(c) do { if (!(c)) fail(__LINE__, #c); } while (0)
+
+static uint64_t now_ms(void)
+{
+    struct timespec t;
+    (void)clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000u + (uint64_t)t.tv_nsec / 1000000u;
+}
+static void nap(void) { (void)usleep(5000); }
+
+/* ---- the server ---------------------------------------------------------- */
+
+static bool server_start(unsigned number)
+{
+    char lock[64], fd[16], geometry[32];
+    (void)snprintf(lock, sizeof lock, "/tmp/.X%u-lock", number);
+    if (access(lock, F_OK) == 0) return false;
+    (void)snprintf(display, sizeof display, ":%u", number);
+    (void)snprintf(geometry, sizeof geometry, "%dx%dx24", SCREEN_W, SCREEN_H);
+    int ready[2];
+    CHECK(pipe(ready) == 0);
+    (void)snprintf(fd, sizeof fd, "%d", ready[1]);
+    xvfb = fork();
+    CHECK(xvfb >= 0);
+    if (xvfb == 0) {
+        (void)prctl(PR_SET_PDEATHSIG, SIGTERM);
+        (void)close(ready[0]);
+        int null = open("/dev/null", O_WRONLY);
+        (void)dup2(null, 2);
+        execlp("Xvfb", "Xvfb", display, "-displayfd", fd, "-screen", "0", geometry, "-dpi", "120",
+               "-nolisten", "tcp", "-noreset", (char *)NULL);
+        _exit(127);
+    }
+    (void)close(ready[1]);
+    char digit = 0;
+    while (read(ready[0], &digit, 1) == 1 && digit != '\n') { }
+    (void)close(ready[0]);
+    if (digit == '\n') return true;
+    stop(&xvfb);
+    return false;
+}
+
+typedef xcb_void_cookie_t (*fake_input)(xcb_connection_t *, uint8_t, uint8_t, uint32_t, xcb_window_t,
+                                        int16_t, int16_t, uint8_t);
+static fake_input fake;
+static xcb_get_keyboard_mapping_reply_t *map;
+static uint8_t first_code;
+
+/* A button at a cell of the text; 0 only moves there. */
+static void pointer(int row, int col, uint8_t button, bool down);
+static uint32_t symbol(uint32_t cp) { return cp < 0x100u ? cp : UINT32_C(0x1000000) | cp; }
+
+static uint8_t code_of(uint32_t sym)
+{
+    const xcb_keysym_t *s = xcb_get_keyboard_mapping_keysyms(map);
+    unsigned per = map->keysyms_per_keycode;
+    for (unsigned i = 0; i * per < map->length; i++)
+        if (s[i * per] == sym) return (uint8_t)(first_code + i);
+    return 0;
+}
+
+static void keys_read(void)
+{
+    const xcb_setup_t *s = xcb_get_setup(x);
+    free(map);
+    first_code = s->min_keycode;
+    map = xcb_get_keyboard_mapping_reply(x, xcb_get_keyboard_mapping(x, first_code,
+        (uint8_t)(s->max_keycode - first_code + 1)), NULL);
+    CHECK(map);
+}
+
+/* The characters no key of the layout has get the free keycodes, before the
+ * editor starts. */
+static void keys_extend(const uint32_t *cp, size_t n)
+{
+    keys_read();
+    const xcb_keysym_t *s = xcb_get_keyboard_mapping_keysyms(map);
+    unsigned per = map->keysyms_per_keycode, count = map->length / per;
+    for (unsigned i = count; i-- > 0 && n > 0;) {
+        bool empty = true;
+        for (unsigned k = 0; k < per; k++) empty &= s[i * per + k] == 0;
+        if (!empty) continue;
+        xcb_keysym_t pair[2] = { symbol(cp[n - 1u]), symbol(cp[n - 1u]) };
+        (void)xcb_change_keyboard_mapping(x, 1, (uint8_t)(first_code + i), 2, pair);
+        n--;
+    }
+    CHECK(n == 0);
+    keys_read();
+}
+
+static void server_open(void)
+{
+    x = xcb_connect(display, NULL);
+    CHECK(!xcb_connection_has_error(x));
+    top = xcb_setup_roots_iterator(xcb_get_setup(x)).data->root;
+    void *lib = dlopen("libxcb-xtest.so.0", RTLD_NOW);
+    CHECK(lib);
+    void *f = dlsym(lib, "xcb_test_fake_input");
+    CHECK(f);
+    memcpy(&fake, &f, sizeof fake);
+}
+
+static void press(uint8_t code, bool down)
+{
+    CHECK(code);
+    (void)fake(x, down ? XCB_KEY_PRESS : XCB_KEY_RELEASE, code, 0, XCB_NONE, 0, 0, 0);
+}
+
+enum { CTRL = 0xffe3, SHIFT = 0xffe1, ENTER = 0xff0d, BACK = 0xff08, HOME = 0xff50, END = 0xff57, LEFT = 0xff51,
+       RIGHT = 0xff53 };    /* X11/keysymdef.h */
+
+static void chord(uint32_t mod, uint32_t mod2, uint32_t sym)
+{
+    if (mod) press(code_of(mod), true);
+    if (mod2) press(code_of(mod2), true);
+    press(code_of(sym), true);
+    press(code_of(sym), false);
+    if (mod2) press(code_of(mod2), false);
+    if (mod) press(code_of(mod), false);
+    (void)xcb_flush(x);
+}
+static void key(uint32_t sym) { chord(0, 0, sym); }
+static void type(const uint32_t *cp, size_t n)
+{
+    for (size_t i = 0; i < n; i++) key(symbol(cp[i]));
+}
+
+/* ---- the picture --------------------------------------------------------- */
+
+typedef struct picture { uint32_t *px; int w, h; } picture;
+
+/* Cells as the caret shows them: it stands on the first one at the start. */
+static struct { int x, y, w, h; uint32_t caret; } cell;
+
+static picture look(void)
+{
+    static uint32_t *copy;
+    xcb_get_geometry_reply_t *g = xcb_get_geometry_reply(x, xcb_get_geometry(x, window), NULL);
+    CHECK(g);
+    picture p = { .w = g->width, .h = g->height };
+    free(g);
+    xcb_get_image_reply_t *i = xcb_get_image_reply(x, xcb_get_image(x, XCB_IMAGE_FORMAT_Z_PIXMAP, window,
+        0, 0, (uint16_t)p.w, (uint16_t)p.h, UINT32_MAX), NULL);
+    CHECK(i);
+    size_t size = (size_t)p.w * (size_t)p.h * 4u;
+    CHECK((size_t)xcb_get_image_data_length(i) >= size);
+    copy = realloc(copy, size);
+    CHECK(copy);
+    memcpy(copy, xcb_get_image_data(i), size);
+    free(i);
+    for (size_t k = 0; k < size / 4u; k++) copy[k] &= 0xffffffu;
+    p.px = copy;
+    return p;
+}
+
+static void picture_save(const char *name)
+{
+    char path[600];
+    (void)snprintf(path, sizeof path, "%s/%s", root, name);
+    FILE *f = fopen(path, "wb");
+    if (!f) return;
+    picture p = look();
+    (void)fprintf(f, "P6\n%d %d\n255\n", p.w, p.h);
+    for (int i = 0; i < p.w * p.h; i++) {
+        uint8_t rgb[3] = { (uint8_t)(p.px[i] >> 16), (uint8_t)(p.px[i] >> 8), (uint8_t)p.px[i] };
+        (void)fwrite(rgb, 1, 3, f);
+    }
+    (void)fclose(f);
+    (void)fprintf(stderr, "preview_run: picture %s\n", path);
+}
+
+static uint32_t at(const picture *p, int px, int py) { return p->px[py * p->w + px]; }
+
+/* The caret's cell: a block of a colour nothing else has at the start. */
+static bool caret_find(const picture *p, int *cx, int *cy)
+{
+    for (int py = 0; py < p->h; py++)
+        for (int px = 0; px < p->w; px++)
+            if (at(p, px, py) == cell.caret) {
+                *cx = px;
+                *cy = py;
+                return true;
+            }
+    return false;
+}
+
+/* A saturated block between unsaturated text: blue far above red. */
+static bool calibrate(const picture *p)
+{
+    int x0 = p->w, y0 = p->h, x1 = -1, y1 = -1;
+    for (int py = 0; py < p->h; py++)
+        for (int px = 0; px < p->w; px++) {
+            uint32_t c = at(p, px, py);
+            if ((c & 0xffu) < ((c >> 16) & 0xffu) + 100u) continue;
+            if (x1 < 0) cell.caret = c;
+            if (c != cell.caret) continue;
+            if (px < x0) x0 = px;
+            if (px > x1) x1 = px;
+            if (py < y0) y0 = py;
+            if (py > y1) y1 = py;
+        }
+    if (x1 < 0) return false;
+    cell.x = x0; cell.y = y0; cell.w = x1 - x0 + 1; cell.h = y1 - y0 + 1;
+    return cell.w >= 4 && cell.h >= 8 && cell.w < cell.h;
+}
+
+static bool caret_at(const picture *p, int row, int col)
+{
+    int cx, cy;
+    return caret_find(p, &cx, &cy) && cx >= cell.x + col * cell.w && cx < cell.x + (col + 1) * cell.w &&
+           cy >= cell.y + row * cell.h && cy < cell.y + (row + 1) * cell.h;
+}
+
+static bool cells_same(const picture *p, int row, int other, int cols)
+{
+    for (int py = 0; py < cell.h; py++)
+        for (int px = 0; px < cols * cell.w; px++)
+            if (at(p, cell.x + px, cell.y + row * cell.h + py) !=
+                at(p, cell.x + px, cell.y + other * cell.h + py)) return false;
+    return true;
+}
+
+static bool inked(const picture *p, int row, int col)
+{
+    int px0 = cell.x + col * cell.w, py0 = cell.y + row * cell.h;
+    uint32_t c = at(p, px0, py0);
+    for (int py = 0; py < cell.h; py++)
+        for (int px = 0; px < cell.w; px++)
+            if (at(p, px0 + px, py0 + py) != c) return true;
+    return false;
+}
+
+/* The messages the cases look for. The window shows them in the file's rows
+ * too, which spares the harness a font: file() puts them there. */
+static const char *const says_what[] = { "Saved", "Not saved: ", "The file changed on disk",
+                                         "Unsaved changes. ", "The file is write-protected. ",
+                                         "Font size 12 pt", "Font size 11 pt", "font size 11 pt" };
+#define FIRST_SAID 1    /* the row of the first */
+
+/* Which pixels of n cells are ink, whatever the two colours are. */
+static void mask(const picture *p, int px0, int py0, int n, uint8_t *out)
+{
+    int far = 1;
+    uint32_t c = at(p, px0, py0);
+    for (int pass = 0; pass < 2; pass++)
+        for (int py = 0; py < cell.h; py++)
+            for (int px = 0; px < n * cell.w; px++) {
+                uint32_t d = at(p, px0 + px, py0 + py);
+                int off = abs((int)(d >> 8 & 0xffu) - (int)(c >> 8 & 0xffu));
+                if (pass == 0) far = off > far ? off : far;
+                else out[py * n * cell.w + px] = off * 2 > far;
+            }
+}
+
+/* The status row shows the first n cells of that row of the text. */
+static bool says_row(int row, int n)
+{
+    static uint8_t want[1 << 16], got[1 << 16];
+    picture p = look();
+    int y = (p.h / cell.h - 1) * cell.h;
+    size_t size = (size_t)(n * cell.w * cell.h);
+    CHECK(n <= 256 && size <= sizeof want && cell.y % cell.h == 0);
+    mask(&p, cell.x, cell.y + row * cell.h, n, want);
+    for (int px = 0; px + n * cell.w <= p.w; px += cell.w) {
+        int wrong[256] = { 0 }, worst = 0;
+        mask(&p, px, y, n, got);
+        for (size_t i = 0; i < size; i++)
+            if (want[i] != got[i]) wrong[i % (size_t)(n * cell.w) / (size_t)cell.w]++;
+        for (int i = 0; i < n; i++) worst = wrong[i] > worst ? wrong[i] : worst;
+        if (worst * 25 < cell.w * cell.h) return true;  /* (G) blending rounds, no two letters are this near */
+    }
+    return false;
+}
+
+static bool says(const char *message)
+{
+    int row = 0;
+    while (row < (int)(sizeof says_what / sizeof *says_what) && strcmp(says_what[row], message) != 0) row++;
+    CHECK(row < (int)(sizeof says_what / sizeof *says_what));
+    return says_row(FIRST_SAID + row, (int)strlen(message));
+}
+
+/* first, a newline and the messages. */
+static const char *file_of(const char *first)
+{
+    static char text[4][600];
+    static int turn;
+    char *t = text[turn++ % 4];
+    int n = snprintf(t, sizeof text[0], "%s\n", first);
+    for (size_t i = 0; i < sizeof says_what / sizeof *says_what; i++)
+        n += snprintf(t + n, sizeof text[0] - (size_t)n, "%s\n", says_what[i]);
+    return t;
+}
+
+/* The status row ends the window. */
+static uint64_t status_hash(void)
+{
+    picture p = look();
+    uint64_t h = 1469598103934665603u;
+    for (int py = p.h - cell.h; py < p.h; py++)
+        for (int px = p.w / 2; px < p.w; px++) h = (h ^ at(&p, px, py)) * 1099511628211u;
+    return h;
+}
+
+#define WAIT_FOR(c) do { uint64_t end_ = now_ms() + PATIENCE_MS; \
+    while (!(c)) { if (now_ms() > end_) fail(__LINE__, "never: " #c); nap(); } } while (0)
+
+static bool shows_caret(int row, int col) { picture p = look(); return caret_at(&p, row, col); }
+
+/* ---- the editor ---------------------------------------------------------- */
+
+static const char *in_root(const char *name)
+{
+    static char path[32][1300];    /* more than one case and its start() use */
+    static int turn;
+    char *p = path[turn++ % 32];
+    (void)snprintf(p, sizeof path[0], "%s/%s", root, name);
+    return p;
+}
+
+static void put(const char *path, const void *bytes, size_t n)
+{
+    FILE *f = fopen(path, "wb");
+    CHECK(f && fwrite(bytes, 1, n, f) == n && fclose(f) == 0);
+}
+
+static void put_text(const char *path, const char *text) { put(path, text, strlen(text)); }
+
+static bool holds(const char *path, const void *bytes, size_t n)
+{
+    char *got = malloc(n + 1u);
+    FILE *f = fopen(path, "rb");
+    CHECK(got);
+    if (!f) {
+        free(got);
+        return false;
+    }
+    bool same = fread(got, 1, n + 1u, f) == n && !memcmp(got, bytes, n);
+    (void)fclose(f);
+    free(got);
+    return same;
+}
+
+static bool holds_text(const char *path, const char *text) { return holds(path, text, strlen(text)); }
+
+static xcb_window_t find(void)
+{
+    xcb_window_t found = 0;
+    xcb_query_tree_reply_t *t = xcb_query_tree_reply(x, xcb_query_tree(x, top), NULL);
+    CHECK(t);
+    for (int i = 0; i < xcb_query_tree_children_length(t); i++) {
+        xcb_window_t w = xcb_query_tree_children(t)[i];
+        xcb_get_window_attributes_reply_t *a = xcb_get_window_attributes_reply(x, xcb_get_window_attributes(x, w), NULL);
+        xcb_get_geometry_reply_t *g = xcb_get_geometry_reply(x, xcb_get_geometry(x, w), NULL);
+        if (a && g && a->map_state == XCB_MAP_STATE_VIEWABLE && g->width > 100) found = w;
+        free(a);
+        free(g);
+    }
+    free(t);
+    return found;
+}
+
+static bool alive(int *status)
+{
+    if (waitpid(editor, status, WNOHANG) != editor) return true;
+    editor = 0;
+    return false;
+}
+
+static bool opened(void)
+{
+    int status;
+    CHECK(alive(&status));
+    window = find();
+    return window != 0;
+}
+
+static bool calibrated(void)
+{
+    int status;
+    CHECK(alive(&status));
+    picture p = look();
+    return calibrate(&p);
+}
+
+/* argv after the binary; the editor sees only directories of its own. */
+static void launch(const char *const *args)
+{
+    window = 0;
+    editor = fork();
+    CHECK(editor >= 0);
+    if (editor == 0) {
+        const char *argv[8] = { binary };
+        for (int i = 0; args[i]; i++) argv[i + 1] = args[i];
+        (void)prctl(PR_SET_PDEATHSIG, SIGKILL);
+        (void)setenv("DISPLAY", display, 1);
+        (void)setenv("HOME", in_root("home"), 1);
+        (void)setenv("XDG_DATA_HOME", in_root("data"), 1);
+        (void)setenv("XDG_CONFIG_HOME", in_root("config"), 1);
+        (void)setenv("XDG_RUNTIME_DIR", in_root("run"), 1);
+        (void)unsetenv("WAYLAND_DISPLAY");
+        (void)setenv("LD_PRELOAD", fault, 1);
+        (void)setenv("PREVIEW_RUN_FAIL_SYNC", in_root("fail-sync"), 1);
+        (void)setenv("PREVIEW_RUN_HOLD_SYNC", in_root("hold-sync"), 1);
+        (void)setenv("PREVIEW_RUN_HOLD_SAVE", in_root("hold-save"), 1);
+        (void)setenv("PREVIEW_RUN_FAIL_SAVE", in_root("fail-save"), 1);
+        (void)setenv("PREVIEW_RUN_SETTLED", in_root("settled"), 1);
+        (void)setenv("PREVIEW_RUN_FULL_DISK", in_root("full-disk"), 1);
+        (void)setenv("PREVIEW_RUN_HOLD_LOOP", in_root("hold-loop"), 1);
+        int log = open(in_root("editor.log"), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        (void)dup2(log, 2);
+        execv(binary, (char *const *)(uintptr_t)argv);
+        _exit(127);
+    }
+    WAIT_FOR(opened());
+    (void)xcb_set_input_focus(x, XCB_INPUT_FOCUS_PARENT, window, XCB_CURRENT_TIME);
+    (void)xcb_flush(x);
+}
+
+static void start(const char *const *args)
+{
+    launch(args);
+    WAIT_FOR(calibrated());
+}
+
+static int ended(void)
+{
+    int status = 0;
+    WAIT_FOR(!alive(&status));
+    window = 0;
+    CHECK(WIFEXITED(status));
+    return WEXITSTATUS(status);
+}
+
+static unsigned journals(void)
+{
+    unsigned n = 0;
+    DIR *d = opendir(in_root("data/sublimite-v2"));
+    CHECK(d);
+    for (struct dirent *e; (e = readdir(d));) n += strstr(e->d_name, ".journal") != NULL;
+    (void)closedir(d);
+    return n;
+}
+
+static const char *title(void)
+{
+    static const char name[] = "_NET_WM_NAME";
+    static char title[1025];
+    xcb_intern_atom_reply_t *a = xcb_intern_atom_reply(x, xcb_intern_atom(x, 0, sizeof name - 1u, name), NULL);
+    CHECK(a);
+    xcb_get_property_reply_t *p = xcb_get_property_reply(x, xcb_get_property(x, 0, window, a->atom,
+        XCB_GET_PROPERTY_TYPE_ANY, 0, 256), NULL);
+    CHECK(p);
+    size_t n = (size_t)xcb_get_property_value_length(p);
+    CHECK(n < sizeof title);
+    memcpy(title, xcb_get_property_value(p), n);
+    title[n] = 0;
+    free(a);
+    free(p);
+    return title;
+}
+
+static bool title_marked(void)
+{
+    static const char mark[] = "\xe2\x80\xa2 ";
+    CHECK(strstr(title(), "PREVIEW, no crash recovery"));
+    return !strncmp(title(), mark, sizeof mark - 1u);
+}
+
+/* Long enough for a wrong answer to show; a right one shows nothing. */
+static void linger(void) { (void)usleep(300000); }
+
+static void close_button(void)
+{
+    static const char *const names[2] = { "WM_PROTOCOLS", "WM_DELETE_WINDOW" };
+    xcb_atom_t atom[2];
+    for (int i = 0; i < 2; i++) {
+        xcb_intern_atom_reply_t *r = xcb_intern_atom_reply(x, xcb_intern_atom(x, 0, (uint16_t)strlen(names[i]), names[i]), NULL);
+        CHECK(r);
+        atom[i] = r->atom;
+        free(r);
+    }
+    xcb_client_message_event_t m = { .response_type = XCB_CLIENT_MESSAGE, .format = 32, .window = window,
+                                     .type = atom[0] };
+    m.data.data32[0] = atom[1];
+    (void)xcb_send_event(x, 0, window, 0, (const char *)&m);
+    (void)xcb_flush(x);
+}
+
+static void quit(int want)
+{
+    chord(CTRL, 0, 'q');
+    CHECK(ended() == want);
+    CHECK(journals() == 0);
+}
+
+/* ---- the cases ----------------------------------------------------------- */
+
+static const uint32_t typed[] = { 'a', 0xe9, 0x6f22, 0x1f600, 0x378, 'z' };
+#define TYPED "a\xc3\xa9\xe6\xbc\xa2\xf0\x9f\x98\x80\xcd\xb8z"
+#define TYPED_COLS 8    /* the third and fourth are two cells wide */
+#define LEN(s) (sizeof(s) - 1u)
+
+static bool row_typed(void)
+{
+    picture p = look();
+    return caret_at(&p, 0, TYPED_COLS) && cells_same(&p, 0, 1, TYPED_COLS) && inked(&p, 0, 0) &&
+           inked(&p, 0, 1) && inked(&p, 0, 2) && inked(&p, 0, 4) && inked(&p, 0, 6) && inked(&p, 0, 7);
+}
+
+static void edit_save_quit(void)
+{
+    static const char before[] = "\n" TYPED "\nend\n", after[] = TYPED "\n" TYPED "\nend\n";
+    const char *path = in_root("text.txt"), *const args[] = { path, NULL };
+    put(path, before, LEN(before));
+    start(args);
+    CHECK(!title_marked());
+    type(typed, sizeof typed / sizeof *typed);
+    WAIT_FOR(row_typed());
+    WAIT_FOR(title_marked());
+    CHECK(holds(path, before, LEN(before)));
+    chord(CTRL, 0, 's');
+    WAIT_FOR(holds(path, after, LEN(after)));
+    WAIT_FOR(!title_marked());
+    chord(CTRL, 0, 'z');
+    WAIT_FOR(shows_caret(0, 0));
+    chord(CTRL, 0, 's');
+    WAIT_FOR(holds(path, before, LEN(before)));
+    chord(CTRL, SHIFT, 'z');
+    WAIT_FOR(row_typed());
+    chord(CTRL, 0, 's');
+    WAIT_FOR(holds(path, after, LEN(after)));
+
+    /* Unsaved text: one refusal, withdrawn by any key that does something. */
+    key('q');
+    WAIT_FOR(shows_caret(0, TYPED_COLS + 1));
+    linger();
+    int status;
+    uint64_t row = status_hash();
+    chord(CTRL, 0, 'q');
+    WAIT_FOR(status_hash() != row);
+    linger();
+    CHECK(alive(&status));
+    key(LEFT);
+    WAIT_FOR(shows_caret(0, TYPED_COLS));
+    close_button();
+    linger();
+    CHECK(alive(&status));
+    CHECK(holds(path, after, LEN(after)));
+    CHECK(journals() == 1);
+    quit(0);
+    CHECK(holds(path, after, LEN(after)));
+}
+
+/* No byte that is not text comes back changed. */
+static void wrong_bytes(void)
+{
+    static const char before[] = "\xff\xfe ok \xc3\n\x01\x7f\x00\xed\xa0\x80 tail\r\nlast \xf0\x9f\x98";
+    char after[sizeof before + 1];
+    const char *path = in_root("bytes.bin"), *const args[] = { path, NULL };
+    put(path, before, LEN(before));
+    after[0] = 'x';
+    memcpy(after + 1, before, sizeof before);
+    start(args);
+    key('x');
+    WAIT_FOR(shows_caret(0, 1));
+    chord(CTRL, 0, 's');
+    WAIT_FOR(holds(path, after, LEN(before) + 1u));
+    key(BACK);
+    WAIT_FOR(shows_caret(0, 0));
+    chord(CTRL, 0, 's');
+    WAIT_FOR(holds(path, before, LEN(before)));
+    linger();
+    quit(0);
+}
+
+/* The disk refuses the journal: said, input refused, save still works. */
+static void failed_sync(void)
+{
+    static const char before[] = "text\n", after[] = "atext\n";
+    const char *path = in_root("sync.txt"), *const args[] = { path, NULL };
+    put(path, before, LEN(before));
+    start(args);
+    put(in_root("fail-sync"), "", 0);
+    key('a');
+    WAIT_FOR(shows_caret(0, 1));
+    linger();
+    uint64_t row = status_hash();
+    WAIT_FOR(status_hash() != row);     /* the idle barrier fails, and it says so */
+    key('b');
+    key(BACK);
+    key(ENTER);
+    linger();
+    CHECK(shows_caret(0, 1));
+    key(RIGHT);
+    WAIT_FOR(shows_caret(0, 2));
+    chord(CTRL, 0, 's');
+    WAIT_FOR(holds(path, after, LEN(after)));
+    linger();
+    quit(0);
+    (void)unlink(in_root("fail-sync"));
+}
+
+/* A crash leaves the journal where a later version can read it. */
+static void crash(void)
+{
+    const char *path = in_root("crash.txt"), *const args[] = { path, NULL };
+    put(path, "text\n", 5);
+    start(args);
+    key('a');
+    WAIT_FOR(shows_caret(0, 1));
+    stop(&editor);
+    window = 0;
+    CHECK(journals() == 1 && holds(path, "text\n", 5));
+    char leaf[300];
+    DIR *d = opendir(in_root("data/sublimite-v2"));
+    for (struct dirent *e; (e = readdir(d));)
+        if (strstr(e->d_name, ".journal")) {
+            (void)snprintf(leaf, sizeof leaf, "data/sublimite-v2/%s", e->d_name);
+            (void)unlink(in_root(leaf));
+        }
+    (void)closedir(d);
+}
+
+/* Quit during a save ends after it, and a server that answers nothing any
+ * more does not keep the process. */
+static void server_hangs(void)
+{
+    const char *path = in_root("hang.txt"), *const args[] = { path, NULL };
+    put(path, "text\n", 5);
+    start(args);
+    key('a');
+    WAIT_FOR(shows_caret(0, 1));
+    put(in_root("hold-save"), "", 0);
+    chord(CTRL, 0, 's');
+    chord(CTRL, 0, 'q');
+    linger();
+    int status;
+    CHECK(alive(&status));
+    CHECK(kill(xvfb, SIGSTOP) == 0);
+    uint64_t t0 = now_ms();
+    CHECK(unlink(in_root("hold-save")) == 0);
+    status = ended();
+    uint64_t took = now_ms() - t0;
+    CHECK(kill(xvfb, SIGCONT) == 0);
+    (void)printf("quit without an answer from the server: %llu ms\n", (unsigned long long)took);
+    CHECK(status == 0 && journals() == 0 && holds(path, "atext\n", 6));
+    CHECK(took < 5000);         /* (P) app_window's SHUT_NS is 2 s; the rest is the box's load */
+}
+
+static void resize(uint32_t w, uint32_t h)
+{
+    (void)xcb_configure_window(x, window, XCB_CONFIG_WINDOW_WIDTH | XCB_CONFIG_WINDOW_HEIGHT, (uint32_t[]){ w, h });
+    (void)xcb_flush(x);
+}
+
+/* Sizes that follow each other while the window starts, keys between them:
+ * the UI thread reads the first size when the window has the last. */
+static void early_resize(void)
+{
+    const char *path = in_root("early.txt"), *const args[] = { path, NULL };
+    put(path, "\n", 1);
+    put(in_root("hold-loop"), "", 0);
+    launch(args);
+    linger();               /* the first size is out */
+    key('a');
+    linger();
+    resize(700, 500);
+    linger();
+    key('b');
+    linger();
+    resize(900, 600);
+    linger();
+    CHECK(unlink(in_root("hold-loop")) == 0);
+    WAIT_FOR(calibrated());
+    WAIT_FOR(cell.x > 2 * cell.w);
+    key('c');
+    chord(CTRL, 0, 's');
+    WAIT_FOR(holds(path, "abc\n", 4));
+    quit(0);
+
+    /* Without the hold: whatever order the threads take. */
+    for (int i = 0; i < 20; i++) {
+        launch(args);
+        for (uint32_t k = 0; k < 8; k++) resize(700 + 10 * k, 500 + 10 * k);
+        WAIT_FOR(calibrated());
+        quit(0);
+    }
+}
+
+static uint64_t ticks(void)
+{
+    char path[64], line[1024];
+    (void)snprintf(path, sizeof path, "/proc/%d/stat", (int)editor);
+    FILE *f = fopen(path, "r");
+    CHECK(f && fgets(line, sizeof line, f));
+    (void)fclose(f);
+    char *p = strrchr(line, ')');
+    unsigned long long user, system;
+    CHECK(p && sscanf(p + 2, "%*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %llu %llu", &user, &system) == 2);
+    return user + system;
+}
+
+/* No command waits for a size: motion, text, save and close all work in a
+ * window too small to show them, and the next size shows what they did. */
+static void small_sizes(void)
+{
+    static const uint32_t sizes[][2] = { { 1, 1 }, { 200, 5 }, { 400, 50 }, { 400, 54 } };
+    for (size_t i = 0; i < sizeof sizes / sizeof *sizes; i++) {
+        const char *path = in_root("small.txt"), *const args[] = { path, NULL };
+        put(path, "abc\n", 4);
+        start(args);
+        key('q');
+        WAIT_FOR(shows_caret(0, 1));
+        resize(sizes[i][0], sizes[i][1]);
+        linger();
+        key(END);
+        key('r');
+        chord(CTRL, 0, 's');
+        WAIT_FOR(holds(path, "qabcr\n", 6));
+        key(LEFT);
+        key('s');
+        linger();
+        uint64_t before = ticks();
+        (void)usleep(1000000);
+        CHECK(ticks() - before <= 1);       /* (P) as in idle */
+        resize(900, 600);
+        WAIT_FOR(shows_caret(0, 5));
+        chord(CTRL, 0, 's');
+        WAIT_FOR(holds(path, "qabcsr\n", 7));
+
+        resize(sizes[i][0], sizes[i][1]);
+        linger();
+        key(LEFT);
+        key('t');
+        close_button();                     /* refused: the letter came first */
+        linger();
+        int status;
+        CHECK(alive(&status));
+        chord(CTRL, 0, 's');
+        WAIT_FOR(holds(path, "qabctsr\n", 8));
+        linger();
+        close_button();
+        CHECK(ended() == 0 && journals() == 0);
+    }
+}
+
+/* A motion there and back: the caret stands where it was, the message goes. */
+static void message_gone(uint64_t message)
+{
+    key(RIGHT);
+    key(LEFT);
+    WAIT_FOR(shows_caret(0, 1));
+    WAIT_FOR(status_hash() != message);
+    linger();
+    CHECK(shows_caret(0, 1) && status_hash() != message);   /* told once */
+}
+
+static uint64_t message_after_save(uint64_t before)
+{
+    chord(CTRL, 0, 's');
+    WAIT_FOR(status_hash() != before);
+    linger();
+    return status_hash();
+}
+
+/* Every save tells its end, also one that starts and ends in one turn and
+ * ends as the one before it did: the cases below. */
+static uint64_t idle_row, first_answer;
+
+static const char *answers_start(void)
+{
+    static char settled[600];
+    const char *shipped = binary, *path = in_root("answers.txt"), *const args[] = { path, NULL };
+    (void)snprintf(settled, sizeof settled, "%.*ssettled", (int)(strlen(fault) - LEN("fault.so")), fault);
+    put(path, "text\n", 5);
+    binary = settled;
+    start(args);
+    binary = shipped;
+    put(in_root("settled"), "", 0);
+    key('a');
+    WAIT_FOR(shows_caret(0, 1));
+    linger();
+    idle_row = status_hash();
+    return path;
+}
+
+static void answers_twice(void)
+{
+    first_answer = message_after_save(idle_row);
+    message_gone(first_answer);
+    idle_row = status_hash();       /* a save may have taken the mark away */
+}
+
+static void again_the_same(void)
+{
+    chord(CTRL, 0, 's');
+    WAIT_FOR(status_hash() == first_answer);
+}
+
+static void answers_end(void)
+{
+    (void)unlink(in_root("fail-save"));
+    chord(CTRL, 0, 's');
+    linger();
+    chord(CTRL, 0, 's');            /* the first may have met a changed file */
+    linger();
+    quit(0);
+    (void)unlink(in_root("settled"));
+}
+
+static void save_and_close(void)
+{
+    put(in_root("hold-loop"), "", 0);
+    chord(CTRL, 0, 's');
+    chord(CTRL, 0, 'q');
+    linger();
+    CHECK(unlink(in_root("hold-loop")) == 0);
+}
+
+static void saved_twice(void)
+{
+    const char *path = answers_start();
+    answers_twice();
+    CHECK(holds(path, "atext\n", 6));
+    again_the_same();
+    answers_end();
+}
+
+static void changed_twice(void)
+{
+    const char *path = answers_start();
+    put(path, "other\n", 6);
+    answers_twice();
+    put(path, "third\n", 6);
+    again_the_same();
+    CHECK(holds(path, "third\n", 6));
+    answers_end();
+    CHECK(holds(path, "atext\n", 6));
+}
+
+static void failed_twice(void)
+{
+    const char *path = answers_start();
+    put(in_root("fail-save"), "", 0);
+    answers_twice();
+    again_the_same();
+    CHECK(holds(path, "text\n", 5));
+    answers_end();
+}
+
+/* A failed save says so, and the text stays marked. */
+static void failed_says(void)
+{
+    const char *path = in_root("failed.txt"), *const args[] = { path, NULL }, *before = file_of("mine");
+    put_text(path, before);
+    start(args);
+    key('a');
+    WAIT_FOR(shows_caret(0, 1));
+    put(in_root("fail-save"), "", 0);
+    chord(CTRL, 0, 's');
+    WAIT_FOR(says("Not saved: "));
+    linger();
+    CHECK(says("Not saved: ") && !says("Saved") && title_marked() && holds_text(path, before));
+    CHECK(unlink(in_root("fail-save")) == 0);
+    chord(CTRL, 0, 's');
+    WAIT_FOR(says("Saved"));
+    CHECK(!says("Not saved: ") && holds_text(path, file_of("amine")));
+    WAIT_FOR(!title_marked());
+    quit(0);
+}
+
+static void saved_then_closed(void)
+{
+    const char *path = answers_start();
+    answers_twice();
+    save_and_close();
+    CHECK(ended() == 0 && journals() == 0 && holds(path, "atext\n", 6));
+    (void)unlink(in_root("settled"));
+}
+
+/* The close that waited for a save that fails again stays, and says so. */
+static void failed_not_closed(void)
+{
+    const char *path = answers_start();
+    put(in_root("fail-save"), "", 0);
+    answers_twice();
+    save_and_close();
+    WAIT_FOR(status_hash() == first_answer);
+    int status;
+    CHECK(alive(&status) && holds(path, "text\n", 5));
+    answers_end();
+    CHECK(holds(path, "atext\n", 6));
+}
+
+static void hold_loop(void) { put(in_root("hold-loop"), "", 0); }
+static void free_loop(void)
+{
+    linger();               /* what was sent has arrived */
+    CHECK(unlink(in_root("hold-loop")) == 0);
+}
+
+/* What another program wrote is replaced by the second request alone: the one
+ * that follows the warning on the screen, and nothing between them. */
+static void replace_asks(void)
+{
+    const char *path = in_root("theirs.txt"), *const args[] = { path, NULL };
+    const char *theirs = file_of("THEIRS"), *others = file_of("OTHERS");
+    put_text(path, file_of("mine"));
+    start(args);
+    key('a');
+    WAIT_FOR(shows_caret(0, 1));
+    put_text(path, theirs);
+    /* Held: its repeats are the same request. */
+    press(code_of(CTRL), true);
+    press(code_of('s'), true);
+    (void)xcb_flush(x);
+    (void)usleep(800000);   /* (P) app_window's REPEAT_DELAY_MS is 300 */
+    press(code_of('s'), false);
+    press(code_of(CTRL), false);
+    (void)xcb_flush(x);
+    linger();
+    CHECK(holds_text(path, theirs));
+    WAIT_FOR(says("The file changed on disk"));
+    /* The warning went with the next command: the next save warns again. */
+    key('b');
+    WAIT_FOR(shows_caret(0, 2));
+    linger();
+    CHECK(!says("The file changed on disk"));
+    chord(CTRL, 0, 's');
+    linger();
+    CHECK(holds_text(path, theirs) && says("The file changed on disk"));
+    key(RIGHT);
+    key(LEFT);
+    /* Both sent before the first could be answered. */
+    hold_loop();
+    chord(CTRL, 0, 's');
+    chord(CTRL, 0, 's');
+    free_loop();
+    linger();
+    CHECK(holds_text(path, theirs) && says("The file changed on disk"));
+    /* It is given for the version that was found, not for a newer one. */
+    put_text(path, others);
+    chord(CTRL, 0, 's');
+    linger();
+    CHECK(holds_text(path, others) && says("The file changed on disk") && title_marked());
+    chord(CTRL, 0, 's');
+    WAIT_FOR(holds_text(path, file_of("abmine")));
+    WAIT_FOR(says("Saved"));
+    quit(0);
+}
+
+static void locked(const char *path, const char *text, mode_t mode)
+{
+    (void)unlink(path);
+    put_text(path, text);
+    CHECK(chmod(path, mode) == 0);
+}
+
+static bool mode_is(const char *path, mode_t mode)
+{
+    struct stat st;
+    return stat(path, &st) == 0 && (st.st_mode & 07777u) == mode;
+}
+
+/* A file without write permission has a question of its own, by the rules of
+ * the other two, and neither permission stands for the other. */
+static void write_protected(void)
+{
+    static const mode_t modes[] = { 0444, 0400 };
+    static const char ask[] = "The file is write-protected. ", other[] = "The file changed on disk";
+    const char *path = in_root("locked.txt"), *const args[] = { path, NULL };
+    int status;
+    for (size_t i = 0; i < sizeof modes / sizeof *modes; i++) {
+        const char *before = file_of("mine");
+        locked(path, before, modes[i]);
+        start(args);
+        key('a');
+        WAIT_FOR(shows_caret(0, 1));
+        press(code_of(CTRL), true);
+        press(code_of('s'), true);
+        (void)xcb_flush(x);
+        (void)usleep(800000);   /* (P) as in replace_asks */
+        press(code_of('s'), false);
+        press(code_of(CTRL), false);
+        (void)xcb_flush(x);
+        WAIT_FOR(says(ask));
+        CHECK(holds_text(path, before) && title_marked());
+        key('b');               /* withdraws it */
+        WAIT_FOR(shows_caret(0, 2));
+        hold_loop();
+        chord(CTRL, 0, 's');
+        chord(CTRL, 0, 's');
+        chord(CTRL, 0, 'q');
+        free_loop();
+        linger();
+        CHECK(alive(&status) && holds_text(path, before));
+        WAIT_FOR(says(ask));
+        chord(CTRL, 0, 's');
+        WAIT_FOR(holds_text(path, file_of("abmine")));
+        WAIT_FOR(says("Saved"));
+        CHECK(mode_is(path, modes[i]));
+
+        const char *theirs = file_of("THEIRS"), *others = file_of("OTHERS");
+        key('c');
+        WAIT_FOR(shows_caret(0, 3));
+        locked(path, theirs, modes[i]);
+        chord(CTRL, 0, 's');
+        WAIT_FOR(says(other));
+        linger();
+        chord(CTRL, 0, 's');
+        WAIT_FOR(says(ask));
+        linger();
+        CHECK(holds_text(path, theirs));
+        locked(path, others, modes[i]);
+        chord(CTRL, 0, 's');
+        WAIT_FOR(says(other));
+        linger();
+        chord(CTRL, 0, 's');
+        WAIT_FOR(says(ask));
+        linger();
+        CHECK(holds_text(path, others));
+        chord(CTRL, 0, 's');
+        WAIT_FOR(holds_text(path, file_of("abcmine")));
+        WAIT_FOR(says("Saved"));
+        CHECK(mode_is(path, modes[i]));
+        quit(0);
+    }
+}
+
+/* The size the window has is the size it names, and Ctrl+0 returns to the
+ * one it started with. */
+static void font_sizes(void)
+{
+    const char *path = in_root("sizes.txt"), *const args[] = { "--font-size", "11", path, NULL };
+    put_text(path, file_of("mine"));
+    CHECK(mkdir(in_root("config/sublimite-v2"), 0700) == 0);
+    put(in_root("config/sublimite-v2/config.toml"), "broken", 6);
+    start(args);
+    WAIT_FOR(says("font size 11 pt"));
+    int h = cell.h;
+    chord(CTRL, 0, '=');
+    WAIT_FOR(calibrated() && cell.h > h);
+    WAIT_FOR(says("Font size 12 pt"));
+    chord(CTRL, 0, '0');
+    WAIT_FOR(calibrated() && cell.h == h);
+    WAIT_FOR(says("Font size 11 pt"));
+    CHECK(unlink(in_root("config/sublimite-v2/config.toml")) == 0);
+    quit(0);
+}
+
+/* Text is given up by a close that follows the refusal on the screen. */
+static void discard_asks(void)
+{
+    const char *path = in_root("discard.txt"), *const args[] = { path, NULL }, *before = file_of("mine");
+    int status;
+    put_text(path, before);
+    start(args);
+    key('a');
+    WAIT_FOR(shows_caret(0, 1));
+    hold_loop();
+    for (int i = 0; i < 3; i++) key(RIGHT);
+    chord(CTRL, 0, 'q');
+    chord(CTRL, 0, 'q');
+    close_button();
+    free_loop();
+    linger();
+    CHECK(alive(&status));
+    WAIT_FOR(says("Unsaved changes. "));
+    key(LEFT);              /* withdraws it */
+    linger();
+    CHECK(!says("Unsaved changes. "));
+    close_button();
+    linger();
+    CHECK(alive(&status) && says("Unsaved changes. ") && holds_text(path, before));
+    close_button();
+    CHECK(ended() == 0 && journals() == 0 && holds_text(path, before));
+}
+
+/* A name without a file is a file to come. */
+static void new_file(void)
+{
+    int status;
+    const char *path = in_root("new.txt"), *const args[] = { path, NULL };
+    (void)unlink(path);
+    start(args);
+    CHECK(strstr(title(), "new.txt") && !title_marked() && access(path, F_OK) != 0);
+    key('a');
+    WAIT_FOR(shows_caret(0, 1));
+    chord(CTRL, 0, 's');
+    WAIT_FOR(holds(path, "a", 1));
+    WAIT_FOR(!title_marked());
+    quit(0);
+
+    CHECK(unlink(path) == 0);
+    start(args);
+    key('b');
+    WAIT_FOR(shows_caret(0, 1));
+    put(path, "theirs\n", 7);
+    chord(CTRL, 0, 's');
+    linger();
+    CHECK(alive(&status) && holds(path, "theirs\n", 7));
+    chord(CTRL, 0, 's');
+    WAIT_FOR(holds(path, "b", 1));
+    linger();
+    quit(0);
+
+    /* What cannot be opened gives its name to nothing. */
+    const char *shut = in_root("shut.txt"), *link = in_root("link.txt");
+    put(shut, "secret\n", 7);
+    CHECK(chmod(shut, 0) == 0);
+    CHECK(symlink("nowhere", link) == 0);
+    const char *const refused[] = { in_root("home"), shut, link };
+    for (size_t i = 0; i < sizeof refused / sizeof *refused; i++) {
+        start((const char *const[]){ refused[i], NULL });
+        WAIT_FOR(strstr(title(), "untitled"));
+        key('c');
+        WAIT_FOR(shows_caret(0, 1));
+        chord(CTRL, 0, 's');
+        linger();
+        CHECK(alive(&status) && title_marked() && strstr(title(), "untitled"));
+        chord(CTRL, 0, 'q');
+        linger();
+        quit(0);
+    }
+    /* A name in no directory keeps its text until there is one. */
+    static const char why[] = "directory does not exist";
+    const char *lost = in_root("no-such/lost.txt");
+    start((const char *const[]){ lost, NULL });
+    CHECK(strstr(title(), "lost.txt"));
+    for (size_t i = 0; i < LEN(why); i++) key((uint8_t)why[i]);
+    WAIT_FOR(shows_caret(0, (int)LEN(why)));
+    CHECK(!says_row(0, (int)LEN(why)));
+    chord(CTRL, 0, 's');
+    WAIT_FOR(says_row(0, (int)LEN(why)));
+    CHECK(title_marked() && mkdir(in_root("no-such"), 0700) == 0);
+    chord(CTRL, 0, 's');
+    WAIT_FOR(holds(lost, why, LEN(why)));
+    linger();
+    quit(0);
+    CHECK(chmod(shut, 0600) == 0 && holds(shut, "secret\n", 7) && access(in_root("nowhere"), F_OK) != 0);
+}
+
+/* A save asked for while one runs is done, not dropped. */
+static void save_behind(void)
+{
+    const char *path = in_root("behind.txt"), *const args[] = { path, NULL };
+    put_text(path, file_of("mine"));
+    start(args);
+    for (int closing = 0; closing < 2; closing++) {
+        put(in_root("hold-save"), "", 0);
+        key('a');
+        chord(CTRL, 0, 's');
+        linger();
+        key('b');
+        chord(CTRL, 0, 's');
+        if (closing) chord(CTRL, 0, 'q');
+        linger();
+        CHECK(!says("Saved"));
+        CHECK(unlink(in_root("hold-save")) == 0);
+        if (closing) break;
+        WAIT_FOR(holds_text(path, file_of("abmine")));
+        WAIT_FOR(says("Saved"));
+        WAIT_FOR(!title_marked());
+    }
+    CHECK(ended() == 0 && journals() == 0 && holds_text(path, file_of("ababmine")));
+}
+
+/* A quit that waits for a slow disk sleeps, though the text typed last is
+ * due a barrier of its own meanwhile. */
+static void slow_quit(void)
+{
+    const char *path = in_root("slow.txt"), *const args[] = { path, NULL };
+    put(path, "text\n", 5);
+    start(args);
+    put(in_root("hold-sync"), "", 0);
+    key('a');
+    chord(CTRL, 0, 's');
+    WAIT_FOR(holds(path, "atext\n", 6));
+    linger();
+    chord(CTRL, 0, 'q');
+    (void)usleep(1500000);  /* (P) app_session's BARRIER_DELAY_NS is 1 s */
+    int status;
+    CHECK(alive(&status));
+    uint64_t before = ticks();
+    (void)usleep(1000000);
+    uint64_t spent = ticks() - before;
+    (void)printf("quitting on a slow disk: %llu ticks of 100 in 1 s\n", (unsigned long long)spent);
+    CHECK(unlink(in_root("hold-sync")) == 0);
+    CHECK(spent <= 1);      /* (P) as in idle */
+    CHECK(ended() == 0 && journals() == 0);
+}
+
+static void pointer(int row, int col, uint8_t button, bool down)
+{
+    xcb_translate_coordinates_reply_t *t = xcb_translate_coordinates_reply(x,
+        xcb_translate_coordinates(x, window, top, 0, 0), NULL);
+    CHECK(t);
+    int px = t->dst_x + cell.x + col * cell.w + 1, py = t->dst_y + cell.y + row * cell.h + cell.h / 2;
+    free(t);
+    (void)fake(x, XCB_MOTION_NOTIFY, 0, 0, top, (int16_t)px, (int16_t)py, 0);
+    if (button) (void)fake(x, down ? XCB_BUTTON_PRESS : XCB_BUTTON_RELEASE, button, 0, XCB_NONE, 0, 0, 0);
+    (void)xcb_flush(x);
+}
+
+static void click(int row, int col, uint8_t button)
+{
+    pointer(row, col, button, true);
+    pointer(row, col, button, false);
+}
+
+/* Clicks, a drag, the wheel and Shift, each told by the bytes a letter
+ * typed after it replaces. */
+static void pointing(void)
+{
+    enum { ROWS = 200 };
+    static char before[ROWS * 16], after[ROWS * 16 + 64];
+    const char *path = in_root("pointing.txt"), *const args[] = { path, NULL };
+    int n = 0;
+    for (int i = 0; i < ROWS; i++) n += snprintf(before + n, sizeof before - (size_t)n, "line %03d end\n", i);
+    put_text(path, before);
+    start(args);
+    click(2, 3, 1);
+    WAIT_FOR(shows_caret(2, 3));
+    key('1');
+    WAIT_FOR(shows_caret(2, 4));
+    pointer(3, 0, 1, true);
+    pointer(3, 2, 0, false);
+    pointer(3, 4, 0, false);
+    pointer(3, 4, 1, false);
+    WAIT_FOR(shows_caret(3, 4));
+    key('2');
+    WAIT_FOR(shows_caret(3, 1));
+    click(4, 6, 1);
+    click(4, 6, 1);         /* the word */
+    WAIT_FOR(shows_caret(4, 8));
+    key('3');
+    WAIT_FOR(shows_caret(4, 6));
+    click(5, 0, 1);
+    WAIT_FOR(shows_caret(5, 0));
+    chord(SHIFT, 0, RIGHT);
+    chord(SHIFT, 0, RIGHT);
+    WAIT_FOR(shows_caret(5, 2));
+    key('4');
+    WAIT_FOR(shows_caret(5, 1));
+    /* The wheel moves the rows under the caret, by whole rows, and back. */
+    click(5, 5, 5);
+    WAIT_FOR(shows_caret(2, 1));
+    click(5, 5, 4);
+    WAIT_FOR(shows_caret(5, 1));
+    click(5, 5, 5);
+    WAIT_FOR(shows_caret(2, 1));
+    click(5, 0, 1);         /* line 8 */
+    WAIT_FOR(shows_caret(5, 0));
+    key('5');
+    chord(CTRL, 0, 's');
+    n = 0;
+    for (int i = 0; i < ROWS; i++) {
+        char line[32];
+        (void)snprintf(line, sizeof line, "line %03d end", i);
+        n += snprintf(after + n, sizeof after - (size_t)n, i == 2 ? "%.3s1%s\n" : i == 3 ? "%.0s2%s\n" :
+                      i == 4 ? "%.5s3%s\n" : i == 5 ? "%.0s4%s\n" : i == 8 ? "%.0s5%s\n" : "%.0s%s\n",
+                      line, line + (i == 2 ? 3 : i == 3 ? 4 : i == 4 ? 8 : i == 5 ? 2 : 0));
+    }
+    WAIT_FOR(holds_text(path, after));
+    linger();
+    quit(0);
+}
+
+/* Nor for being seen: the keys were sent before the window went away. */
+static void unseen(void)
+{
+    const char *path = in_root("unseen.txt"), *const args[] = { path, NULL };
+    put(path, "abc\n", 4);
+    start(args);
+    put(in_root("hold-loop"), "", 0);
+    for (int i = 0; i < 3; i++) {
+        key(RIGHT);
+        key('-');
+    }
+    chord(CTRL, 0, 's');
+    linger();
+    (void)xcb_unmap_window(x, window);
+    (void)xcb_flush(x);
+    linger();
+    CHECK(unlink(in_root("hold-loop")) == 0);
+    WAIT_FOR(holds(path, "a-b-c-\n", 7));
+    linger();
+    close_button();
+    CHECK(ended() == 0 && journals() == 0);
+}
+
+/* Keys that wait cost nothing: the server answers no frame, so the third
+ * motion waits, and the letters, sizes and the save stand behind it. */
+static void waiting(void)
+{
+    const char *path = in_root("waiting.txt"), *const args[] = { path, NULL };
+    put(path, "abc\n", 4);
+    start(args);
+    put(in_root("hold-loop"), "", 0);
+    for (int i = 0; i < 3; i++) key(RIGHT);
+    key('d');
+    resize(700, 500);
+    chord(CTRL, 0, 's');
+    linger();
+    CHECK(kill(xvfb, SIGSTOP) == 0);
+    CHECK(unlink(in_root("hold-loop")) == 0);
+    linger();
+    uint64_t before = ticks();
+    (void)usleep(1000000);
+    uint64_t spent = ticks() - before;
+    CHECK(kill(xvfb, SIGCONT) == 0);
+    (void)printf("waiting for a frame: %llu ticks of 100 in 1 s\n", (unsigned long long)spent);
+    CHECK(spent <= 1);                      /* (P) as in idle */
+    WAIT_FOR(holds(path, "abcd\n", 5));
+    quit(0);
+}
+
+/* A full disk tears the record of a letter. The next letter is refused and
+ * does not wait for a repair: the save and the close behind it work. */
+static void full_disk(void)
+{
+    const char *path = in_root("full.txt"), *const args[] = { path, NULL };
+    put(path, "text\n", 5);
+    start(args);
+    key('a');
+    WAIT_FOR(shows_caret(0, 1));
+    put(in_root("full-disk"), "", 0);
+    key('b');
+    key('c');
+    key(RIGHT);
+    key('d');
+    chord(CTRL, 0, 's');
+    WAIT_FOR(holds(path, "atext\n", 6));
+    linger();
+    uint64_t before = ticks();
+    (void)usleep(1000000);
+    CHECK(ticks() - before <= 1);           /* (P) as in idle */
+    CHECK(unlink(in_root("full-disk")) == 0);
+    key('e');                               /* its turn repairs the record of b */
+    linger();
+    chord(CTRL, 0, 's');
+    WAIT_FOR(!holds(path, "atext\n", 6));
+    linger();
+    put(in_root("full-disk"), "", 0);
+    key('f');
+    key('g');
+    close_button();
+    linger();
+    close_button();
+    CHECK(ended() == 0);
+    (void)unlink(in_root("full-disk"));
+}
+
+/* Another program cuts a mapped file short: its text can neither be shown nor
+ * saved. The title says so, nothing spins, and the window still closes. */
+static void cut_short(void)
+{
+    enum { SIZE = 4 << 20 };
+    static char text[SIZE];
+    const char *path = in_root("cut.txt"), *const args[] = { path, NULL };
+    for (size_t i = 0; i < SIZE; i++) text[i] = i % 32u == 31u ? '\n' : 'x';
+    put(path, text, SIZE);
+    (void)setenv("PREVIEW_RUN_SMALL_MEMORY", "1", 1);
+    start(args);
+    (void)unsetenv("PREVIEW_RUN_SMALL_MEMORY");
+    CHECK(truncate(path, 100) == 0);
+    chord(CTRL, 0, END);
+    WAIT_FOR(strstr(title(), "another program") != NULL);
+    key('a');
+    chord(CTRL, 0, 's');
+    linger();
+    uint64_t before = ticks();
+    (void)usleep(1000000);
+    CHECK(ticks() - before <= 1);       /* (P) as in idle */
+    struct stat st;
+    CHECK(stat(path, &st) == 0 && st.st_size == 100);
+    quit(0);
+}
+
+static void idle(void)
+{
+    const char *path = in_root("idle.txt"), *const args[] = { path, NULL };
+    put(path, "text\n", 5);
+    start(args);
+    key('a');
+    WAIT_FOR(shows_caret(0, 1));
+    (void)usleep(2000000);      /* past the barrier behind the key */
+    uint64_t before = ticks();
+    (void)usleep(10000000);     /* the brief's ten seconds */
+    uint64_t spent = ticks() - before;
+    (void)printf("idle: %llu ticks of %ld a second in 10 s\n", (unsigned long long)spent, sysconf(_SC_CLK_TCK));
+    CHECK(spent <= 1);          /* (P) a tick can fall on any single wake */
+    chord(CTRL, 0, 'q');
+    linger();
+    quit(0);
+}
+
+/* On the first row; a wider gutter moved the text. */
+static bool caret_column(int col)
+{
+    picture p = look();
+    int cx, cy;
+    return caret_find(&p, &cx, &cy) && cy == cell.y && (cx - cell.x) / cell.w >= col;
+}
+
+/* The caret's row has its line number, whose last digit stands two blank
+ * cells before the text. */
+static bool numbered(void)
+{
+    picture p = look();
+    int cx, cy;
+    if (!caret_find(&p, &cx, &cy) || cx < 3 * cell.w) return false;
+    uint32_t c = at(&p, cx - 3 * cell.w, cy);
+    for (int py = 0; py < cell.h; py++)
+        for (int px = 0; px < cell.w; px++)
+            if (at(&p, cx - 3 * cell.w + px, cy + py) != c) return true;
+    return false;
+}
+
+/* 100 MB: kept beside the runs, since every run would write it again. */
+static void large(void)
+{
+    enum { LINE = 64, LINES = 1562500 };
+    char path[600];
+    (void)snprintf(path, sizeof path, "%s/../large.txt", root);
+    struct stat st;
+    if (stat(path, &st) != 0 || st.st_size != (off_t)LINE * LINES) {
+        FILE *f = fopen(path, "wb");
+        CHECK(f);
+        for (int i = 0; i < LINES; i++)
+            CHECK(fprintf(f, "%-*d\n", LINE - 1, i) == LINE);
+        CHECK(fclose(f) == 0);
+    }
+    const char *const args[] = { path, NULL };
+    uint64_t t0 = now_ms();
+    start(args);
+    uint64_t shown = now_ms();
+    chord(CTRL, 0, END);        /* before the lines are counted */
+    WAIT_FOR(!shows_caret(0, 0));
+    uint64_t ended_at = now_ms();
+    WAIT_FOR(numbered());
+    uint64_t counted = now_ms();
+    key('a');
+    chord(CTRL, 0, HOME);
+    key('b');
+    WAIT_FOR(caret_column(1));
+    (void)printf("100 MB: text in the window after %llu ms, end of file on screen %llu ms later, "
+                 "its line number %llu ms later\n", (unsigned long long)(shown - t0),
+                 (unsigned long long)(ended_at - shown), (unsigned long long)(counted - ended_at));
+    chord(CTRL, 0, 'q');
+    linger();
+    quit(0);
+}
+
+static void percentile(const trace_loaded *t, enum trace_ev to, const char *name, size_t least)
+{
+    static uint64_t lat[TRACE_RING_CAP];
+    size_t n = 0;
+    CHECK(trace_fmt_latencies(t->recs, t->nrecs, TRACE_T0_INGRESS, to, lat, TRACE_RING_CAP, &n) == 0);
+    CHECK(n >= least);
+    double p50 = (double)trace_fmt_pct(lat, n, 50) / 1e6, p99 = (double)trace_fmt_pct(lat, n, 99) / 1e6;
+    (void)printf("G1: key to %s, %zu keys: p50 %.3f ms, p99 %.3f ms\n", name, n, p50, p99);
+}
+
+/* Law 2 and G1 in the shipped binary: every key's own span. */
+static void typing(void)
+{
+    enum { KEYS = 200 };
+    const char *path = in_root("typing.txt"), *trace = in_root("typing.trace");
+    const char *const args[] = { "--trace", trace, path, NULL };
+    put(path, "int main(void)\n", 15);
+    start(args);
+    char want[KEYS + 32];
+    for (int i = 0; i < KEYS; i++) {
+        key(i % 40 == 39 ? (uint32_t)ENTER : (uint32_t)('a' + i % 26));
+        want[i] = i % 40 == 39 ? '\n' : (char)('a' + i % 26);
+        (void)usleep(35000);    /* (G) 28 keys a second, above any typist; two frames of 60 Hz apart (P) */
+    }
+    WAIT_FOR(shows_caret(KEYS / 40, 0));
+    chord(CTRL, 0, 's');
+    memcpy(want + KEYS, "int main(void)\n", 15);
+    WAIT_FOR(holds(path, want, KEYS + 15u));
+    linger();
+    quit(0);
+    unsigned long long keys = 0;
+    int active = 0;
+    size_t own = 1, other = 1;
+    char line[256] = "";
+    FILE *f = fopen(in_root("editor.log"), "r");
+    CHECK(f && fgets(line, sizeof line, f));
+    (void)fclose(f);
+    char *at_guard = strstr(line, "guard ");
+    CHECK(at_guard && sscanf(at_guard, "guard active=%d keys=%llu ui=%zu other=%zu", &active, &keys, &own, &other) == 4);
+    (void)printf("Law 2: guard active=%d, %llu keys, %zu allocations on the UI thread, %zu on others\n",
+                 active, keys, own, other);
+    CHECK(active == 1 && keys >= KEYS / 2 && own == 0);
+    os_dir dir;
+    os_file dump;
+    trace_loaded t;
+    CHECK(os_dir_open(&dir, root) == OS_OK && os_file_open_at(&dump, &dir, "typing.trace", OS_OPEN_READ) == OS_OK);
+    CHECK(trace_fmt_load_dump(&dump, &t) == 0);
+    percentile(&t, TRACE_T3_RENDER_DONE, "submit", KEYS / 2);
+    percentile(&t, TRACE_T4_PRESENT_SUBMITTED, "present", 1);
+    trace_fmt_dump_free(&t);
+    os_file_close(&dump);
+    os_dir_close(&dir);
+}
+
+int main(int argc, char **argv)
+{
+#define CASE(name) { #name, name, false }
+#define ALONE(name) { #name, name, true }     /* it measures: nothing runs beside it */
+    static const struct { const char *name; void (*run)(void); bool alone; } cases[] = {
+        CASE(edit_save_quit), CASE(wrong_bytes), CASE(failed_sync), CASE(crash), CASE(server_hangs),
+        CASE(early_resize), CASE(small_sizes), CASE(unseen), CASE(waiting), CASE(full_disk),
+        CASE(replace_asks), CASE(write_protected), CASE(font_sizes), CASE(discard_asks), CASE(new_file), CASE(save_behind), CASE(slow_quit),
+        CASE(pointing), CASE(failed_says), CASE(saved_twice), CASE(changed_twice), CASE(failed_twice),
+        CASE(saved_then_closed), CASE(failed_not_closed), CASE(cut_short),
+        ALONE(typing), ALONE(large), ALONE(idle) };
+    unsigned from, to;
+    if (argc < 4 || sscanf(argv[3], ":%u-:%u", &from, &to) != 2) {
+        (void)fprintf(stderr, "usage: preview_run BINARY FAULT.so :FROM-:TO [CASE | PART/PARTS | alone]\n");
+        return 2;
+    }
+    char cwd[256], base[300], a[600], b[600];
+    CHECK(getcwd(cwd, sizeof cwd));
+    (void)snprintf(a, sizeof a, argv[1][0] == '/' ? "%.0s%s" : "%s/%s", cwd, argv[1]);
+    (void)snprintf(b, sizeof b, argv[2][0] == '/' ? "%.0s%s" : "%s/%s", cwd, argv[2]);
+    binary = a;
+    fault = b;
+    (void)snprintf(base, sizeof base, "%s/build/preview-run", cwd);
+    (void)mkdir(base, 0700);
+    (void)snprintf(root, sizeof root, "%s/%d", base, (int)getpid());
+    CHECK(mkdir(root, 0700) == 0);
+    static const char *const dirs[] = { "home", "data", "config", "run" };
+    for (size_t i = 0; i < sizeof dirs / sizeof *dirs; i++) CHECK(mkdir(in_root(dirs[i]), 0700) == 0);
+
+    while (from <= to && !server_start(from)) from++;
+    CHECK(from <= to);
+    server_open();
+    keys_extend(typed + 1, 4);
+    unsigned ran = 0, part = 0, parts = 0, seen = 0;
+    if (argc > 4 && sscanf(argv[4], "%u/%u", &part, &parts) != 2) parts = 0;
+    for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) {
+        bool named = argc <= 4 || !strcmp(argv[4], cases[i].name) || (cases[i].alone && !strcmp(argv[4], "alone"));
+        if (parts ? cases[i].alone || seen++ % parts != part : !named) continue;
+        running = cases[i].name;
+        uint64_t t0 = now_ms();
+        cases[i].run();
+        (void)printf("preview_run: %s ok, %llu ms\n", running, (unsigned long long)(now_ms() - t0));
+        (void)fflush(stdout);
+        ran++;
+    }
+    running = "end";
+    CHECK(ran > 0);
+    xcb_disconnect(x);
+    stop(&xvfb);
+    return 0;
+}

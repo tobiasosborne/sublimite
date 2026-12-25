@@ -469,11 +469,8 @@ static edit_result edit_fill(edit_buffer *b, edit_pending *p, edit_op op, uint8_
 
 static void edit_trim_bookmark(edit_bookmark *m, undo_history before, undo_history after)
 {
-    /* Evicted, in the discarded redo, or the endpoint a join replaced. */
-    uint64_t prior = edit_position(before);
-    if (m->reachable && (m->position < after.evicted_groups || m->position > prior ||
-                         (m->position == prior && before.group_serial == after.group_serial)))
-        m->reachable = false;
+    /* Evicted, or in the discarded redo. */
+    if (m->position < after.evicted_groups || m->position > edit_position(before)) m->reachable = false;
 }
 
 static uint64_t edit_replay_id(const edit_buffer *b, uint64_t position)
@@ -563,19 +560,12 @@ static void edit_plan_group(edit_buffer *b, edit_replaying *r)
     edit_start_walk(b, r, EDIT_SIZE_GROUP);
 }
 
-/* A37: the journal refused a reference to a generation embargoed since the
- * group began, and consumed nothing. The claim is spent exactly, so the
- * literal takes the member's place only if its frame has the same size.
- * Otherwise the group begins again by value. The prepared text stands. */
+/* A38: the journal refused a reference to a generation embargoed since the
+ * group began, and consumed nothing. The group begins again by value, under
+ * a claim of its own. The prepared text stands until that is refused. */
 static edit_result edit_embargoed(edit_buffer *b, edit_pending *p)
 {
     ASSERT(b->phase == EDIT_REPLAYING); /* a forward command names only ADD */
-    edit_op *op = &edit_ops(p)[p->emitted];
-    if (JOURNAL_HEADER_BYTES + sizeof op->off + op->source.len == JOURNAL_RESTORE_BASE_RANGE_BYTES) {
-        op->kind = EDIT_LITERAL;
-        p->loan = EDIT_NEEDS_PAYLOAD;
-        return EDIT_MORE;
-    }
     journal_command_abort(p->command);
     p->command = NULL;
     edit_plan_group(b, &b->state.replay);
@@ -612,11 +602,12 @@ static edit_result edit_emit(edit_buffer *b, edit_pending *p)
     return grouped ? edit_pause(b, p) : edit_commit(b, p);
 }
 
-static bool edit_join(const edit_buffer *b, edit_burst next, undo_history before)
+/* A replay ends the burst, so no redo is left when this holds. */
+static bool edit_join(const edit_buffer *b, edit_burst next)
 {
     edit_burst last = b->burst;
-    if (!next.extent || !last.extent || next.kind != last.kind || before.redo_groups ||
-        next.receipt < last.receipt || next.receipt - last.receipt > EDIT_BURST_NS) return false;
+    if (!next.extent || !last.extent || next.kind != last.kind || next.receipt < last.receipt ||
+        next.receipt - last.receipt > EDIT_BURST_NS) return false;
     switch (next.kind) {
     case EDIT_TYPE: return next.off == last.off + last.extent;
     case EDIT_DELETE_FORWARD: return next.off == last.off;
@@ -663,7 +654,10 @@ static edit_result edit_forward(edit_buffer *b, const edit_splice *s, size_t n,
     edit_result reserve = edit_reserve_ops(p);
     if (reserve != EDIT_OK) return edit_abort(b, p, reserve);
     undo_state start = edit_encode_selection(b->published.selection.active);
-    undo_err e = undo_begin(b->undo, &start, edit_join(b, burst, before));
+    bool join = edit_join(b, burst);
+    /* A capture seals the burst, so a join never replaces a bookmark's endpoint (A38). */
+    ASSERT(!join || !edit_replay_id(b, edit_position(before)));
+    undo_err e = undo_begin(b->undo, &start, join);
     if (e != UNDO_OK) return edit_abort(b, p, edit_undo_result(e));
     edit_op *out = edit_ops(p);
     for (size_t i = 0; i < n; i++) {

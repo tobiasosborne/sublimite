@@ -42,7 +42,7 @@ writer enters the branch, and there is nothing to delete.
    `JOURNAL_SOURCE` for an embargoed key. The command was begun for a reference
    of 60 bytes, so the same member goes by value only if the literal fits what
    is left of that claim. Otherwise the caller aborts and begins again with a
-   claim for the literal; both ways are in `t_refused_member_by_value`.
+   claim for the literal; both ways are in `t_refused_member_by_value`. (A38: edit no longer uses this and always begins again.)
 9. **A seal is written once.** After a full pool or a torn PAD, the barrier is
    resubmitted for the end already sealed. A second PAD would need credit that
    nobody reserved (found in self-review; `t_sealed_once`).

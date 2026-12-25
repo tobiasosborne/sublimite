@@ -462,8 +462,10 @@ piece_err __wrap_piece_replenish(piece_tree *t)
     return refuse_topup ? PIECE_ERR_NOMEM : __real_piece_replenish(t);
 }
 
+static undo_log *maintained; /* the log of the last maintained buffer */
 size_t __wrap_undo_maintain(undo_log *u, size_t n)
 {
+    maintained = u;
     ECHECK(maintenance_window && maintenance_step++ == 3);
     return __real_undo_maintain(u, n);
 }
@@ -653,9 +655,9 @@ static void t_embargo(void)
         bool waits = when == STRIKE_REFERRED && !single;
         bool struck = when != STRIKE_NEVER && !waits;
         if (when != STRIKE_NEVER) ECHECK(ej_embargo(f.j) == (waits ? JOURNAL_WAIT : JOURNAL_OK));
-        /* A group begun by reference is sent again unless each literal
-         * fills its claim exactly. */
-        bool again = struck && !single && when != STRIKE_PREPARED && first != exact;
+        /* A38: a group begun by reference is sent again, also when each
+         * literal would have filled its claim exactly. */
+        bool again = struck && !single && when != STRIKE_PREPARED;
         if (refuse && again) {
             /* The second begin may be refused; then nothing has changed. */
             r = edit_continue(f.edit, 0);
@@ -691,6 +693,93 @@ static void t_embargo(void)
         replay(f.edit, UNDO_REPLAY_REDO);
         replay(f.edit, UNDO_REPLAY_UNDO);
         ef_text(f.edit, bytes, sizeof bytes);
+        close_mapped(&f, &m);
+    }
+}
+
+/* A38: the group that begins again by value may not fit, or one of its
+ * members may be refused. The buffer is then as it was before the undo. */
+static void t_embargo_limit(void)
+{
+    enum { exact = JOURNAL_RESTORE_BASE_RANGE_BYTES - JOURNAL_HEADER_BYTES - 8,
+           pages = 4, /* as small_journal */
+           full = 0, fits = 1, members = 2 };
+    uint8_t bytes[128];
+    for (size_t i = 0; i < sizeof bytes; i++) bytes[i] = (uint8_t)i;
+    for (size_t len = exact - 1; len <= exact + 1; len++)
+    for (size_t at = full; at <= fits + members; at++) { /* past fits: the member refused */
+        edit_fixture f;
+        map_owner m;
+        open_mapped(&f, &m, bytes, sizeof bytes, 7, small_journal());
+        ej_original(f.j, 7, bytes, sizeof bytes);
+        const edit_splice cut[] = {{60, exact, NULL, 0}, {10, len, NULL, 0}};
+        edit_selection_state sel = {.active = {3, 4}, .mark = {12, 70}, .mark_kind = EDIT_MARK_SET};
+        ECHECK(edit_select(f.edit, sel) == EDIT_OK);
+        ECHECK(ef_finish(f.edit, edit_apply_plan(f.edit, cut, 2, (edit_selection){5, 2})) == EDIT_OK);
+        ef_submit(f.edit);
+        /* Something to redo as well. */
+        ECHECK(edit_replace(f.edit, EDIT_TYPE, (edit_splice){0, 0, key, 1}, 0) == EDIT_OK);
+        ef_submit(f.edit);
+        replay(f.edit, UNDO_REPLAY_UNDO);
+        ECHECK(maintain(f.edit, SIZE_MAX, SIZE_MAX, SIZE_MAX) == EDIT_OK);
+        edit_boundary old = boundary(f.edit, EDIT_IDLE);
+        ECHECK(old.selection.active.cursor == 5 && old.selection.active.anchor == 2);
+        undo_history history = undo_get_history(maintained);
+        undo_stats stats = edit_test_undo_stats(f.edit);
+        ECHECK(history.undo_groups == 1 && history.redo_groups == 1);
+        uint64_t add = piece_add_length(f.tree);
+        uint8_t cut_text[sizeof bytes];
+        size_t cut_len = sizeof bytes - exact - len;
+        memcpy(cut_text, bytes, 10);
+        memcpy(cut_text + 10, bytes + 10 + len, 50 - len);
+        memcpy(cut_text + 60 - len, bytes + 60 + exact, sizeof bytes - 60 - exact);
+        ef_text(f.edit, cut_text, cut_len);
+
+        edit_result r = edit_replay(f.edit, UNDO_REPLAY_UNDO, 0);
+        while (r == EDIT_MORE && !ej_info(f.j).open) r = edit_continue(f.edit, 0);
+        ECHECK(r == EDIT_MORE && ej_embargo(f.j) == JOURNAL_OK);
+        /* A peer's paste is promised the rest, but for what the group by
+         * value needs beyond the claim that its abort gives back. */
+        size_t refund = JOURNAL_HEADER_BYTES + 2 * JOURNAL_RESTORE_BASE_RANGE_BYTES;
+        size_t value = 4 * JOURNAL_HEADER_BYTES + 2 * 8 + exact + len;
+        edit_journal_info info = ej_info(f.j);
+        size_t room = pages * JOURNAL_PAGE_BYTES - info.bytes - info.reserved_bytes;
+        size_t rest = room - 2 * JOURNAL_HEADER_BYTES - (value - refund - (at == full));
+        journal_command *peer;
+        ECHECK(journal_command_begin(f.j, EDIT_TEST_PEER,
+                   (journal_member_claim){(rest + JOURNAL_PAGE_BYTES - 1) / JOURNAL_PAGE_BYTES, rest, JOURNAL_PAGE_BYTES},
+                   JOURNAL_REC_COMMAND_COMMIT, 0, &peer) == JOURNAL_OK);
+        if (at > fits) {
+            while (ej_info(f.j).aborts == info.aborts || ej_info(f.j).open < 2 ||
+                   ej_info(f.j).inserts < info.inserts + at - fits - 1)
+                r = edit_continue(f.edit, 0);
+            ECHECK(r == EDIT_MORE);
+            ej_refuse_member(f.j, JOURNAL_LIMIT);
+        }
+        r = ef_finish(f.edit, r);
+        ECHECK(r == (at == fits ? EDIT_OK : EDIT_LIMIT));
+        journal_command_abort(peer);
+        if (at != fits) {
+            unchanged(f.edit, old, EDIT_IDLE);
+            ef_text(f.edit, cut_text, cut_len);
+            journal_text(f.j, bytes, sizeof bytes, cut_text, cut_len);
+            quiescent(f.j);
+            undo_history h = undo_get_history(maintained);
+            undo_stats now = edit_test_undo_stats(f.edit);
+            ECHECK(h.undo_groups == history.undo_groups && h.redo_groups == history.redo_groups &&
+                   h.evicted_groups == history.evicted_groups && h.group_serial == history.group_serial);
+            ECHECK(now.records == stats.records && now.history_bytes == stats.history_bytes);
+            ECHECK(piece_add_length(f.tree) == add);
+            /* With room again, the redo and the undo it kept both work. */
+            replay(f.edit, UNDO_REPLAY_REDO);
+            replay(f.edit, UNDO_REPLAY_UNDO);
+            ef_text(f.edit, cut_text, cut_len);
+            r = ef_finish(f.edit, edit_replay(f.edit, UNDO_REPLAY_UNDO, 0));
+        }
+        ECHECK(r == EDIT_OK);
+        ef_submit(f.edit);
+        ef_text(f.edit, bytes, sizeof bytes);
+        journal_text(f.j, bytes, sizeof bytes, bytes, sizeof bytes);
         close_mapped(&f, &m);
     }
 }
@@ -955,6 +1044,25 @@ static void t_bookmarks(void)
     replay(f.edit, UNDO_REPLAY_REDO);
     replay(f.edit, UNDO_REPLAY_UNDO);
     ECHECK(boundary(f.edit, EDIT_IDLE).content_id == cutoff);
+    /* While the save is in flight, replay to its boundary restores its ID,
+     * not saved's. Once released, the boundary has no ID to restore. */
+    replay(f.edit, UNDO_REPLAY_REDO);
+    uint64_t flying = boundary(f.edit, EDIT_IDLE).content_id;
+    ECHECK(flying != cutoff);
+    edit_save_boundary(f.edit, EDIT_SAVE_CAPTURED);
+    replay(f.edit, UNDO_REPLAY_UNDO);
+    ECHECK(boundary(f.edit, EDIT_IDLE).content_id == cutoff);
+    replay(f.edit, UNDO_REPLAY_REDO);
+    ECHECK(boundary(f.edit, EDIT_IDLE).content_id == flying);
+    type(f.edit, 2, 0);
+    replay(f.edit, UNDO_REPLAY_UNDO);
+    ECHECK(boundary(f.edit, EDIT_IDLE).content_id == flying);
+    edit_save_boundary(f.edit, EDIT_SAVE_RELEASED);
+    replay(f.edit, UNDO_REPLAY_UNDO);
+    ECHECK(boundary(f.edit, EDIT_IDLE).content_id == cutoff);
+    replay(f.edit, UNDO_REPLAY_REDO);
+    ECHECK(boundary(f.edit, EDIT_IDLE).content_id != flying);
+    replay(f.edit, UNDO_REPLAY_UNDO);
     /* A released cutoff leaves the saved bookmark where it was. */
     replay(f.edit, UNDO_REPLAY_REDO);
     uint64_t other = boundary(f.edit, EDIT_IDLE).content_id;
@@ -1079,7 +1187,8 @@ int main(int argc, char **argv)
         {"replay-refusal", t_replay_refusal}, {"stream-conflict", t_stream_conflict_and_repair},
         {"selection-branch", t_selection_and_branch}, {"eviction", t_eviction},
         {"MUST-FIX-2", t_trace}, {"fence", t_fence}, {"bookmarks-burst", t_bookmarks},
-        {"bursts", t_bursts}, {"more", t_more}, {"one-record", t_one_record}, {"embargo", t_embargo}, {"embargo-external", t_embargo_external}, {"lost", t_lost},
+        {"bursts", t_bursts}, {"more", t_more}, {"one-record", t_one_record}, {"embargo", t_embargo}, {"embargo-limit", t_embargo_limit},
+        {"embargo-external", t_embargo_external}, {"lost", t_lost},
         {"abort-order", t_abort_order}, {"source-coordinates", t_source_coordinates}
     };
     ECHECK(argc <= 2);

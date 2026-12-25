@@ -1,4 +1,5 @@
 #include "plat_fixture.h"
+#include "ipc/ipc.h"
 #include <float.h>
 #include <stdio.h>
 
@@ -145,6 +146,9 @@ static void pressure(void)
     REQUIRE(e.kind == PLAT_EV_CLOSE && e.seq == ++seq);
     f_sync();
     REQUIRE(f_quiet(p));
+    f_close_message();      /* the client refused the first: this one is new */
+    e = f_next(p);
+    REQUIRE(e.kind == PLAT_EV_CLOSE && e.seq == ++seq);
     f_close(&p);
     f_fini();
 }
@@ -190,6 +194,15 @@ static void pointer_activation(void)
     f_command(p, (plat_window_cmd){.op = PLAT_ACTIVATE, .u.activation = {NULL, "repeat_TIME235"}});
     f_active(235);
     REQUIRE(atomic_load(&f_cursor_requests) == before + 1);
+    char name[] = "caf\xc3\xa9";
+    f_command(p, (plat_window_cmd){.op = PLAT_TITLE, .u.title = name});
+    memset(name, '0', sizeof name - 1);
+    f_title("caf\xc3\xa9");
+    char longest[IPC_ACTIVATION_CAP + 1];
+    memset(longest, 'x', sizeof longest - 1);
+    longest[sizeof longest - 1] = 0;
+    REQUIRE(plat_window(p, &(plat_window_cmd){.op = PLAT_TITLE, .u.title = longest}).code == PLAT_CAPACITY);
+    REQUIRE(plat_window(p, &(plat_window_cmd){.op = PLAT_TITLE}).code == PLAT_INVALID);
     f_close(&p);
     f_fini();
 }

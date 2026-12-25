@@ -1136,6 +1136,12 @@ static void test_operand_policy(void)
     size_t redeclaration = img_len;
     IMG_PAYLOAD(JOURNAL_REC_GENERATION, 0,
                 journal_generation_encode(pay_, sizeof pay_, &pn_, &gen));
+    /* An active declaration is never replaced, whatever its flags. */
+    gen.flags = JOURNAL_GENERATION_VALUE_ONLY;
+    gen.identity.ctime_ns++;
+    size_t conflicting = img_len;
+    IMG_PAYLOAD(JOURNAL_REC_GENERATION, 0,
+                journal_generation_encode(pay_, sizeof pay_, &pn_, &gen));
     size_t after_embargo = img_len;
     IMG_PAYLOAD(JOURNAL_REC_RESTORE_BASE_RANGE, 9,
                 journal_restore_encode(pay_, sizeof pay_, &pn_, &restore));
@@ -1158,6 +1164,8 @@ static void test_operand_policy(void)
           op->frames->declaration == declaration, "COMMIT honors intervening embargo");
     op = operation_at(&plan, redeclaration);
     CHECK(op && op->use == JOURNAL_UNRESOLVED, "redeclaration cannot remove embargo");
+    op = operation_at(&plan, conflicting);
+    CHECK(op && op->use == JOURNAL_UNRESOLVED && !op->declaration, "an active declaration is not replaced");
     op = operation_at(&plan, after_embargo);
     CHECK(op && op->use == JOURNAL_UNRESOLVED, "standalone restore still embargoed");
     CHECK(plan.generation_high_water == 99 && plan.buffer_high_water == 77,
@@ -1206,6 +1214,37 @@ static void test_cancelled_save(void)
     CHECK(op && op->use == JOURNAL_UNRESOLVED, "BASE cannot use a staged declaration");
     op = operation_at(&plan, after);
     CHECK(op && op->use == JOURNAL_UNRESOLVED, "CANCELLED cannot activate a declaration");
+}
+
+/* FINISHED activates the newest declaration of its own staged key. */
+static void test_staged_again(void)
+{
+    img_base_only();
+    journal_save save = { .phase = JOURNAL_SAVE_PREPARED, .token = 1,
+        .prepared = { .new_key = 1, .snapshot_sequence = 1, .saved_content_id = 1,
+            .witness = {1, 2, 0, 0, 0}, .path = (const uint8_t *)"/a",
+            .path_len = sizeof "/a" - 1 } };
+    IMG_PAYLOAD(JOURNAL_REC_SAVE, 9, journal_save_encode(pay_, sizeof pay_, &pn_, &save));
+    journal_generation gen = { .key = 1, .identity = {1, 2, 0, 0, 0, 5},
+        .location = save.prepared.path, .location_len = save.prepared.path_len };
+    size_t at[3];
+    for (int i = 0; i < 3; i++) { /* first, the same again, and with a later ctime */
+        if (i == 2) gen.identity.ctime_ns++;
+        at[i] = img_len;
+        IMG_PAYLOAD(JOURNAL_REC_GENERATION, 0, journal_generation_encode(pay_, sizeof pay_, &pn_, &gen));
+    }
+    journal_save finish = { .phase = JOURNAL_SAVE_FINISHED, .token = 1,
+        .finished = { .installed_key = 1, .snapshot_sequence = 1, .saved_content_id = 1,
+            .path = save.prepared.path, .path_len = save.prepared.path_len } };
+    size_t finished = img_len;
+    IMG_PAYLOAD(JOURNAL_REC_SAVE, 9, journal_save_encode(pay_, sizeof pay_, &pn_, &finish));
+    journal_logical_plan plan = read_plan(img_len, JOURNAL_CODEC_OK);
+    const journal_operation *op = operation_at(&plan, at[1]);
+    CHECK(op && op->use == JOURNAL_STAGED && op->declaration == at[0], "the same declaration again changes nothing");
+    op = operation_at(&plan, at[2]);
+    CHECK(op && op->use == JOURNAL_STAGED && !op->declaration, "a staged declaration is replaced by a newer one");
+    op = operation_at(&plan, finished);
+    CHECK(op && op->use == JOURNAL_ELIGIBLE && op->declaration == at[2], "FINISHED activates the newest one");
 }
 
 static void test_checkpoint_metadata(void)
@@ -1470,6 +1509,7 @@ int main(void)
     test_flat_oracle();
     test_operand_policy();
     test_cancelled_save();
+    test_staged_again();
     test_checkpoint_metadata();
     test_astra_n2();
     test_workspace();

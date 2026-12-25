@@ -329,6 +329,19 @@ static void wrap_and_relabel(void)
     ap_close(&f);
 }
 
+/* The painter hands over final colours: a flag the presenter also honours
+ * would turn an undecodable byte's marker back, and hide the caret on it. */
+static void markers_stand_out(void)
+{
+    ap_fixture f;
+    ap_open(&f, COLS, ROWS, 2, "\xff\xff");
+    (void)ap_submit(&f);
+    render_cell caret = picture[1][5], other = picture[1][6];
+    assert(caret.bg == 0x226bc0u && caret.fg == 0xfbfbffu && !(caret.attrs & RENDER_ATTR_INVERSE));
+    assert(other.bg == 0x1d1d20u && other.fg == 0xfbfbffu && !(other.attrs & RENDER_ATTR_INVERSE));
+    ap_close(&f);
+}
+
 static void pressure_and_chrome_keys(void)
 {
     ap_fixture f;
@@ -660,6 +673,7 @@ int main(int argc, char **argv)
     if (argc == 1 || !strcmp(argv[1], "chrome-scroll")) chrome_scroll();
     if (argc == 1 || !strcmp(argv[1], "status-fields")) status_fields();
     if (argc == 1 || !strcmp(argv[1], "wrap-relabel")) wrap_and_relabel();
+    if (argc == 1 || !strcmp(argv[1], "markers")) markers_stand_out();
     if (argc == 1 || !strcmp(argv[1], "pressure")) pressure_and_chrome_keys();
     if (argc == 1 || !strcmp(argv[1], "settlement")) settled_damage();
     if (argc == 1 || !strcmp(argv[1], "over-capacity")) over_capacity();
