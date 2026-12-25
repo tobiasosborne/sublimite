@@ -61,6 +61,16 @@ os_err __wrap_os_file_pwrite_once(os_file *f, const void *buf, size_t n, uint64_
     return __real_os_file_pwrite_once(f, buf, n, offset, done);
 }
 
+os_err __real_os_file_write(os_file *f, const void *buf, size_t n, size_t *done);
+os_err __wrap_os_file_write(os_file *f, const void *buf, size_t n, size_t *done);
+os_err __wrap_os_file_write(os_file *f, const void *buf, size_t n, size_t *done)
+{
+    if (!atomic_load(&app_script_shared->full_files)) return __real_os_file_write(f, buf, n, done);
+    if (n > 1u) return __real_os_file_write(f, buf, n / 2u, done);     /* what still fits */
+    *done = 0;
+    return OS_E_NOSPC;
+}
+
 os_err __real_os_file_sync(os_file *f);
 os_err __wrap_os_file_sync(os_file *f);
 os_err __wrap_os_file_sync(os_file *f)

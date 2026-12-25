@@ -1,5 +1,6 @@
 /* Saving from the command stream, through savectl on the real journal and
  * real files (docs/decisions/v2-0fv.34.md, Saving). The disk is the oracle. */
+#include <dirent.h>
 #include "journal/journal.h"
 #include "support/app_client.h"
 
@@ -281,13 +282,15 @@ static void lost_writes(void)
     client_start(&c);
     uint64_t o = open_path(&c, a);
     quiet();
+    uint64_t tried = atomic_load(&script->repairs);
     gate(&script->fail_sync, 1);
     type(&c, "b");
-    until(&script->repairs, 1);
+    until(&script->repairs, tried + 1);
     refused(&c, ask(&c, "TYPE %s", "x"), "JOURNAL", "IO");
     (void)hear(&c, ask(&c, "SAVE"), "SAVED");
     CHECK(file_is(a, "ba", 2) && !dirty(&c, o));
-    uint64_t turns = atomic_load(&script->turns), tried = atomic_load(&script->repairs);
+    uint64_t turns = atomic_load(&script->turns);
+    tried = atomic_load(&script->repairs);
     until(&script->repairs, tried + 1);
     CHECK(atomic_load(&script->turns) <= turns + 3 && atomic_load(&script->repairs) <= tried + 2);
     /* The end cannot vouch for the image either: it stays. */
@@ -299,6 +302,44 @@ static void lost_writes(void)
     text_is(&c, o, "ba");
     CHECK(file_is(a, "ba", 2) && dirty(&c, o));
     (void)hear(&c, ask(&c, "CLOSE_DISCARD"), "CLOSED");
+    client_quit(&c);
+}
+
+static size_t temps(const client *c)
+{
+    size_t n = 0;
+    DIR *d = opendir(c->dir);
+    CHECK(d);
+    for (const struct dirent *e; (e = readdir(d));) n += strncmp(e->d_name, ".a.txt", 6) == 0;
+    CHECK(closedir(d) == 0);
+    return n;
+}
+
+/* The disk of the user's file is full, the journal's is not: the old file
+ * stays whole, the text stays unsaved, and there is a save once there is room. */
+static void full_disk(void)
+{
+    client c;
+    client_paths(&c, "full-disk");
+    const char *a = client_file(&c, "a.txt");
+    file_put(a, "old text", 8);
+    client_start(&c);
+    uint64_t o = open_path(&c, a);
+    type(&c, "new and ");
+    gate(&script->full_files, 1);
+    for (int i = 0; i < 2; i++) {
+        uint64_t id = ask(&c, "SAVE");
+        (void)hear(&c, id, "ADMITTED");
+        const reply *r = hear(&c, id, "SAVE_FAILED");
+        CHECK(!strcmp(r->field[4], "FILE") && !strcmp(r->field[5], "ERR_IO") && !strcmp(r->field[6], "E_NOSPC"));
+        CHECK(file_is(a, "old text", 8) && dirty(&c, o));
+        CHECK(temps(&c) == 0);
+    }
+    type(&c, "more ");
+    text_is(&c, o, "new and more old text");
+    gate(&script->full_files, 0);
+    saves(&c, o);
+    CHECK(file_is(a, "new and more old text", 21) && !dirty(&c, o));
     client_quit(&c);
 }
 
@@ -438,7 +479,7 @@ int main(int argc, char **argv)
         { "saved", saved }, { "typed_past", typed_past }, { "foreign", foreign },
         { "changed_behind", changed_behind }, { "protected_file", protected_file },
         { "without_journal", without_journal }, { "typed_without_journal", typed_without_journal }, { "journal_breaks", journal_breaks },
-        { "lost_writes", lost_writes }, { "directory_sync", directory_sync }, { "mapped", mapped }, { "hard_link", hard_link },
+        { "full_disk", full_disk }, { "lost_writes", lost_writes }, { "directory_sync", directory_sync }, { "mapped", mapped }, { "hard_link", hard_link },
         { "closes_after_save", closes_after_save },
     };
     app_script_map();

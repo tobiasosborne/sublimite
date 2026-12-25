@@ -17,6 +17,7 @@ typedef struct app_script {
     _Atomic int hold_canonical; /* file acquisition waits while set */
     _Atomic int hold_rename;    /* a save waits before its rename while set */
     _Atomic int hold_temp;      /* a save's written text waits before its sync */
+    _Atomic int full_files;     /* no room for a saved text while set; the journal has its own */
     _Atomic int fail_dir_sync;  /* that many */
     _Atomic uint64_t map_from;  /* smallest mapped original, 0 for the policy's */
     _Atomic uint64_t die_at;    /* the disk step that the process does not survive */
