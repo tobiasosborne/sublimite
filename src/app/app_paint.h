@@ -54,6 +54,7 @@ typedef struct app_paint_hit {
     uint64_t tab; /* stable tab owner */
     uint64_t byte, lo, hi; /* raw boundary and cluster interval; absent gutter byte is UINT64_MAX */
     bool trailing; /* row-seam affinity for viewport */
+    viewport_anchor top; /* of the picture it was found in */
 } app_paint_hit;
 
 /* Prepay the largest configured grid, including both chrome rows and
@@ -92,7 +93,10 @@ app_paint_result app_paint_step(app_paint *, size_t credit);
 bool app_paint_step_all(app_paint *const *, size_t count, size_t credit, app_paint_result *);
 /* Release pending work before closing layout. Keep owed input for a new begin. */
 void app_paint_cancel(app_paint *);
-/* Q8 physical window pixel coordinates against the last accepted frame. */
+/* Q8 physical window pixel coordinates against the picture on the screen:
+ * the last accepted frame once the renderer reports it shown, until then
+ * the one before. Text, gutter and key are that picture's, which the caller
+ * brings to the present text; tabs are the accepted frame's. */
 app_paint_hit app_paint_hit_at(const app_paint *, int64_t x_q8, int64_t y_q8);
 
 #endif

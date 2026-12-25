@@ -281,6 +281,84 @@ static void chrome_scroll(void)
     expected_key = (font_key){0};
 }
 
+typedef struct seen { app_paint_hit at[ROWS][COLS][4]; } seen; /* by quarters of a cell */
+
+static void see(ap_fixture *f, seen *s)
+{
+    for (uint32_t row = 0; row < ROWS; ++row)
+        for (uint32_t col = 0; col < COLS; ++col)
+            for (uint32_t q = 0; q < 4; ++q) s->at[row][col][q] = point(f, col, row, q * RENDER_Q8_ONE / 4);
+}
+
+static size_t unlike(const seen *a, const seen *b)
+{
+    size_t n = 0;
+    for (uint32_t row = 1; row < ROWS; ++row)
+        for (uint32_t col = 0; col < COLS; ++col)
+            for (uint32_t q = 0; q < 4; ++q) {
+                app_paint_hit x = a->at[row][col][q], y = b->at[row][col][q];
+                n += x.kind != y.kind || x.byte != y.byte || x.lo != y.lo || x.hi != y.hi ||
+                    x.trailing != y.trailing || x.key.text != y.key.text || x.top.byte != y.top.byte ||
+                    x.top.hscroll_cols != y.top.hscroll_cols || x.top.subrow_q8 != y.top.subrow_q8;
+            }
+    return n;
+}
+
+/* A point means the picture that is on the screen: the frame before, until
+ * the accepted one is shown (v2-dvw). */
+static void seen_picture(void)
+{
+    for (int wrap = 0; wrap < 2; ++wrap) {
+        ap_fixture f;
+        ap_open(&f, COLS, ROWS, 8, "one\n\ttwo 界 two\n\nthree and four and five and six and seven\n"
+                                   "é\nsix\nseven\neight\nnine\nten\neleven\ntwelve\nthirteen\n");
+        f.frame.intent.origin.wrap = wrap != 0;
+        static seen before, now;
+        ap_submit(&f);
+        see(&f, &before);
+        for (unsigned i = 0; i < 9; ++i) {
+            switch (i % 3) {
+            case 0: ap_replace(&f, 1, 0, i ? "z" : "ab\n", 2); break;   /* a row, or all below it */
+            case 1:
+                ++f.frame.intent.serial;
+                f.frame.intent.action = VIEWPORT_SEEK_BYTE;
+                f.frame.intent.target = i < 3 ? 4 : 0;
+                if (!wrap) f.frame.intent.origin.top.hscroll_cols = i % 5;
+                break;
+            case 2: ap_replace(&f, 6, 2, "", 6); break;
+            default: assert(false);
+            }
+            assert(app_paint_begin(f.paint, &f.frame) == LAYOUT_READY);
+            app_paint_result r = ap_step(&f);
+            assert(r.layout == LAYOUT_READY && r.render == RENDER_OK);
+            f.frame.intent.origin.top = r.answer.top;
+            f.frame.intent.action = VIEWPORT_RESTORE;
+            see(&f, &now);
+            assert(unlike(&before, &now) == 0);
+            /* nor does laying the next one out change what is seen */
+            app_paint_frame next = f.frame;
+            next.intent.serial += 100;
+            next.intent.action = VIEWPORT_SEEK_BYTE;
+            next.intent.target = 30;
+            viewport_answer answer;
+            layout_result laid;
+            assert(app_paint_begin(f.paint, &next) == LAYOUT_READY);
+            do laid = app_paint_layout(f.paint, UTF8_GRAPHEME_BUDGET, &answer); while (laid == LAYOUT_MORE);
+            assert(laid == LAYOUT_READY);
+            see(&f, &now);
+            assert(unlike(&before, &now) == 0);
+            app_paint_cancel(f.paint);
+            ap_retire(&f);
+            see(&f, &now);
+            assert((i % 3 == 1 || unlike(&before, &now)) &&
+                   now.at[1][6][0].key.text == f.frame.intent.key.text &&
+                   now.at[1][6][0].top.byte == r.answer.top.byte);
+            before = now;
+        }
+        ap_close(&f);
+    }
+}
+
 static bool status_has(const char *text)
 {
     char status[COLS + 1] = {0};
@@ -719,6 +797,7 @@ int main(int argc, char **argv)
     if (argc == 1 || !strcmp(argv[1], "sequence")) sequence();
     if (argc == 1 || !strcmp(argv[1], "unpainted-moves")) unpainted_moves();
     if (argc == 1 || !strcmp(argv[1], "chrome-scroll")) chrome_scroll();
+    if (argc == 1 || !strcmp(argv[1], "seen-picture")) seen_picture();
     if (argc == 1 || !strcmp(argv[1], "status-fields")) status_fields();
     if (argc == 1 || !strcmp(argv[1], "wrap-relabel")) wrap_and_relabel();
     if (argc == 1 || !strcmp(argv[1], "markers")) markers_stand_out();

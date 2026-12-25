@@ -30,6 +30,7 @@
 #define PATIENCE_MS 20000
 #define SCREEN_W 1920
 #define SCREEN_H 1200
+#define BUILT_IN_CELL_H 15     /* (P) src/font/atlas_ascii_15.h */
 
 static pid_t xvfb, editor;
 static char root[512], display[16];
@@ -442,7 +443,10 @@ static bool calibrated(void)
     int status;
     CHECK(alive(&status));
     picture p = look();
-    return calibrate(&p);
+    /* The first frames may still have the built-in font, whose cells are
+     * smaller than those of any size a case asks for (P: 11 pt at 120 dpi
+     * are 18 px). */
+    return calibrate(&p) && cell.h > BUILT_IN_CELL_H;
 }
 
 /* argv after the binary; the editor sees only directories of its own. */
@@ -1329,6 +1333,50 @@ static void pointing(void)
     quit(0);
 }
 
+/* A click means what was on the screen when it came, whatever the keys before
+ * it do to the text or the view meanwhile, and none is dropped. */
+static void quick_click(void)
+{
+    enum { ROWS = 100 };
+    static char text[ROWS * 16], want[ROWS * 16 + 64];
+    const char *path = in_root("quick.txt"), *const args[] = { path, NULL };
+    int n = 0;
+    for (int i = 0; i < ROWS; i++) n += snprintf(text + n, sizeof text - (size_t)n, "line %03d end\n", i);
+    put_text(path, text);
+    start(args);
+#define QUEUED(...) do { linger(); hold_loop(); __VA_ARGS__; free_loop(); } while (0)
+    QUEUED(key('a'), click(5, 3, 1), key('b'));
+    WAIT_FOR(shows_caret(5, 4));
+    QUEUED(key(ENTER), click(9, 4, 1), key('c'));       /* its line went down by one */
+    WAIT_FOR(shows_caret(10, 5));
+    QUEUED(key(PAGE_DOWN), click(2, 1, 1), key('d'));   /* the view comes back to it */
+    WAIT_FOR(shows_caret(2, 2));
+    chord(CTRL, 0, HOME);
+    WAIT_FOR(shows_caret(0, 0));
+    key(END);
+    WAIT_FOR(shows_caret(0, 13));
+    QUEUED(key('e'), click(0, 20, 1), key('f'));        /* the end of the line, not of what it was */
+    WAIT_FOR(shows_caret(0, 15));
+    QUEUED(key(ENTER), click(0, 20, 1), key('g'));      /* and not the next line */
+    WAIT_FOR(shows_caret(0, 16));
+    QUEUED(key('h'), pointer(4, 0, 1, true), pointer(4, 2, 0, false), pointer(4, 5, 0, false),
+           pointer(4, 5, 1, false), key('i'));
+    WAIT_FOR(shows_caret(4, 1));
+    QUEUED(key(BACK), click(7, 6, 1), click(7, 6, 1), key('j'));    /* the word */
+#undef QUEUED
+    WAIT_FOR(shows_caret(7, 7));
+    chord(CTRL, 0, 's');
+    n = snprintf(want, sizeof want, "aline 000 endefgh\n\nline 001 end\nldine 002 end\n003 end\nline 004 end\n"
+                 "linb\ne 005 j\n");
+    for (int i = 6; i < ROWS; i++)
+        n += snprintf(want + n, sizeof want - (size_t)n, i == 9 ? "linec %03d end\n" : "line %03d end\n", i);
+    WAIT_FOR(!holds_text(path, text));
+    linger();
+    if (!holds_text(path, want)) (void)fprintf(stderr, "wanted\n%.200s\n", want);
+    CHECK(holds_text(path, want));
+    quit(0);
+}
+
 /* Nor for being seen: the keys were sent before the window went away. */
 static void unseen(void)
 {
@@ -1686,7 +1734,7 @@ int main(int argc, char **argv)
         CASE(edit_save_quit), CASE(wrong_bytes), CASE(failed_sync), CASE(crash), CASE(server_hangs),
         CASE(early_resize), CASE(small_sizes), CASE(unseen), CASE(waiting), CASE(full_disk),
         CASE(replace_asks), CASE(write_protected), CASE(font_sizes), CASE(discard_asks), CASE(new_file), CASE(save_behind), CASE(slow_quit),
-        CASE(pointing), CASE(queued_moves), CASE(hidden_indent), CASE(failed_says), CASE(saved_twice), CASE(changed_twice), CASE(failed_twice),
+        CASE(pointing), CASE(quick_click), CASE(queued_moves), CASE(hidden_indent), CASE(failed_says), CASE(saved_twice), CASE(changed_twice), CASE(failed_twice),
         CASE(saved_then_closed), CASE(failed_not_closed), CASE(cut_short),
         ALONE(typing), ALONE(large), ALONE(idle) };
     unsigned from, to;

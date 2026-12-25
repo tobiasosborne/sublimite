@@ -99,6 +99,11 @@ Parts 1 and 2 are complete at commit `b0f70603`. Parts 3 to 5 (recovery, compact
 * **A frame draws the lines that changed.** The scene tags pixel lines as it tags rows, from the rows and from up to five
   areas that change whatever the rows do (layers, old and new clip, old and new region). XShm draws and sends runs of
   tagged lines; the bounding rectangle stays for a backend that wants one. Presenting still copies the whole pixmap.
+* **A click means the text that was on the screen when it came.** Its place is looked up on receipt, in the last accepted
+  picture once the renderer reports it shown, until then in the one before, of which the painter keeps the rows that
+  changed. The event then waits its turn like a key and is never dropped. Edits made before that turn carry the place along
+  (`app_trail`): the character that was hit, or the end of the line that was. When the view has moved meanwhile, it
+  scrolls just far enough to show the place. Moves in a row count as the last one.
 * **`--trace PATH`** records every key's receipt and submit and counts allocations between them, in the shipped binary.
   `check-run` uses it for Law 2 and G1. Without the option nothing is recorded or counted.
 * **Small changes in lower layers**, each with its test: `os_dir_create` (nothing else makes the data directory),
