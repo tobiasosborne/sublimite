@@ -41,6 +41,7 @@ from Xlib.ext import damage, xtest  # noqa: E402
 from PIL import Image  # noqa: E402
 
 import sandbox as contract_sandbox  # noqa: E402
+from runner import CAP, GONE, Job, Runner, descendants, tasks, written  # noqa: E402
 from xserver import READY_S, STOP_S, available, cookie, read_display, stop  # noqa: E402
 
 
@@ -56,7 +57,6 @@ def displays(text):
 # Clear of the contract's :120-:199 and the workers' :2xx. The landing run (lane.py) has its own range.
 DISPLAYS = displays(os.environ.get("DRIVE_DISPLAYS", ":300-:359"))
 SCRATCH = Path(os.environ.get("DRIVE_SCRATCH", "/dev/shm/gui-fuzz"))    # memory, not the disk
-SERVED = "xvfb-bytes"   # in the landing run's SCRATCH: what each Xvfb wrote, pictures and answers to us
 START_S = 60        # (E) a window and its picture; 5 s was the longest (M, 95 MiB, load 33)
 STILL_S = .15       # an idle editor and its Xvfb do not run at all for 5 s; while either has work left the
                     # longest pause is 66 ms (M, 150 arrow keys, one a picture, load 22)
@@ -91,20 +91,17 @@ def die_with_parent():
 resource.setrlimit(resource.RLIMIT_CORE, (1, resource.getrlimit(resource.RLIMIT_CORE)[1]))
 
 
-def written(pid="self"):
-    """Bytes this process and the children it has reaped gave to write(2) and its kin."""
-    return int(re.search(r"wchar: (\d+)", Path(f"/proc/{pid}/io").read_text())[1])
-
-
 def runs(pid):
-    """(nanoseconds all threads have run, whether one of them runs, waits for a CPU or for a disk)."""
+    """(nanoseconds all threads have run, whether one of them runs, waits for a CPU or for a disk). A
+    process that it has started counts too: a sanitizer reports through one, and stops the threads for it."""
     total, busy = 0, False
-    for task in Path(f"/proc/{pid}/task").glob("*"):
-        try:
-            total += int((task / "schedstat").read_text().split()[0])
-            busy |= (task / "stat").read_text().rsplit(")", 1)[1].split()[0] in "RD"
-        except (FileNotFoundError, ProcessLookupError):     # that thread has ended
-            pass
+    for each in (pid, *descendants(pid)):
+        for task in tasks(each):
+            try:
+                total += int((task / "schedstat").read_text().split()[0])
+                busy |= (task / "stat").read_text().rsplit(")", 1)[1].split()[0] in "RDt"
+            except GONE:
+                pass
     return total, busy
 
 
@@ -117,12 +114,31 @@ class NumberTaken(DriveError):
 
 
 def reported(main):
-    """main()'s exit status. What the machine lacks is one line and status 2, never a verdict."""
+    """main()'s exit status. What the machine lacks is one line and status 2, never a verdict. Outside
+    the landing run the program runs once more under a Runner, which stops it at the cap."""
+    if "DRIVE_SERVED" not in os.environ:
+        return watched()
     try:
         return main()
     except DriveError as error:
         print(f"environment: {error}", file=sys.stderr)
         return 2
+
+
+def watched():
+    SCRATCH.mkdir(mode=0o700, parents=True, exist_ok=True)
+    served, status = SCRATCH / f"xvfb-bytes-{os.getpid()}", []
+    os.environ["DRIVE_SERVED"] = str(served)
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(3))
+    cap = int(os.environ.get("DRIVE_CAP_MIB", CAP >> 20)) << 20     # a longer run by hand states its own
+    runner = Runner(parallel=1, cap=cap, served=served)
+    try:
+        runner.run([Job(Path(sys.argv[0]).name, [], [sys.executable, *sys.orig_argv[1:]])],
+                   lambda job, code: status.append(code))
+    finally:
+        served.unlink(missing_ok=True)
+        print(f"{runner.bytes >> 20} MiB of {cap >> 20} written", *runner.problems, sep="; ", file=sys.stderr)
+    return 2 if runner.problems else status[0]
 
 
 class Server:
@@ -223,8 +239,8 @@ class Server:
             self.x.close()
         except Exception:  # the server may be gone already
             pass
-        if "DRIVE_SCRATCH" in os.environ and self.process.poll() is None:
-            with (SCRATCH / SERVED).open("a") as ledger:
+        if "DRIVE_SERVED" in os.environ and self.process.poll() is None:    # its pictures and answers to us
+            with open(os.environ["DRIVE_SERVED"], "a") as ledger:
                 ledger.write(f"{written(self.process.pid)}\n")
         stop(self.process, STOP_S * 4)
         for name in ("Xauthority", "Xvfb.log"):
@@ -549,7 +565,8 @@ class Editor:
 
     def comes(self, true, limit=BUSY_S):
         """True as soon as `true()` is. False when the editor has worked off everything sent so far
-        and it still is not. TimeoutError if the editor is at work for `limit` seconds."""
+        and it still is not. TimeoutError if the editor is at work for `limit` seconds. One whose window
+        is gone is at work until its process ends, for a sanitizer looks for leaks after that."""
         self.server.x.sync()        # the server has passed on what was sent
         begun = quiet = time.monotonic()
         before = None
@@ -567,7 +584,7 @@ class Editor:
             now, (served, serving) = time.monotonic(), runs(self.server.process.pid)
             if editor != before or editor[1] or serving or served != server:
                 before, quiet = editor, now
-            elif now - quiet > STILL_S:
+            elif now - quiet > STILL_S and not self._closed():
                 return bool(true())
             if now - begun > limit:
                 raise TimeoutError(f"still at work {limit} s after the last input")
@@ -582,6 +599,13 @@ class Editor:
         """The exit status once the editor ends, or None if it has nothing left to do and stays."""
         self.comes(lambda: not self.alive())
         return self.process.poll()
+
+    def _closed(self):
+        try:
+            self.window.get_geometry()
+            return False
+        except (xerror.BadDrawable, xerror.BadWindow):
+            return True
 
     def reports(self):
         """Sanitizer output and failed assertions, from the log files and stderr."""

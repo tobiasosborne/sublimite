@@ -3,6 +3,8 @@
     env -u DISPLAY -u WAYLAND_DISPLAY python3 -B tests/drive/test_lane.py
 """
 
+import errno
+import io
 import json
 import os
 from pathlib import Path
@@ -11,8 +13,11 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
+import drive
 import lane
+import runner
 
 EXPECTED = {"arrow": ("v2-abc", "a picture a key")}
 FAULT = ("fault", "300 pictures: a picture a key")
@@ -58,6 +63,20 @@ class Verdict(unittest.TestCase):
             path.write_text("def played(editor):\n    return None, []\n\ndef gone(editor):\n    return None, []\n\n"
                             "def helper(editor):\n    editor.key('a')\n")
             self.assertEqual(lane.unlisted(path, ["played"]), ["gone"])
+
+    def test_scenarios_played_by_hand_are_named_and_exist(self):
+        self.assertEqual(lane.chosen(["arrow", "race"], {"race": "long"}), (["arrow"], []))
+        scenarios, wrong = lane.chosen(["arrow"], {"race": "long"})
+        self.red(wrong, "race", "no such scenario")
+        self.assertEqual(scenarios, ["arrow"])
+
+    def test_a_known_fault_has_to_be_played(self):
+        self.red(lane.verdict({}, lane.chosen(["arrow"], {"arrow": "long"})[0], [], EXPECTED)[0], "arrow", "no such")
+
+    def test_no_two_sessions_share_a_seed(self):
+        jobs = lane.plan("exe", Path("out"), [])
+        seeds = [seed for job in jobs for seed in job.wants]
+        self.assertEqual(sorted(seeds), sorted({*lane.SEEDS, *lane.ASKS}))
 
     def test_pictures_have_to_be_read(self):
         self.assertEqual(lane.legible([{"looks": 10, "read": 4}]), [])
@@ -134,6 +153,66 @@ class Run(unittest.TestCase):
         runner, statuses, _ = self.play("sleep 60 & exit 0")
         self.assertEqual((runner.problems, statuses), (["job0 left behind: sleep"], {"job0": 0}))
         self.assertEqual(lane.descendants(os.getpid()), [])
+
+
+class ByHand(unittest.TestCase):
+    """edge.py, attack.py and the others outside the lane: drive.reported watches over them."""
+
+    def begin(self, body, **env):
+        code = f"import os, subprocess, sys, drive\ndef main():\n    {body}\nsys.exit(drive.reported(main))"
+        begun = time.monotonic()
+        ran = subprocess.run([sys.executable, "-B", "-c", code], cwd=Path(lane.__file__).parent, text=True,
+                             env={**os.environ, **env}, capture_output=True)
+        return ran.returncode, ran.stdout + ran.stderr, time.monotonic() - begun
+
+    def test_the_status_and_the_bytes(self):
+        for status in (0, 1):
+            code, said, _ = self.begin(f"return {status}")
+            self.assertEqual(code, status, said)
+            self.assertIn("MiB of 1024 written", said)
+
+    def test_the_cap_holds_there_too(self):
+        for body in ("subprocess.run('head -c 1G /dev/zero > /dev/null; sleep 60', shell=True)",
+                     "[os.write(1, bytes(1 << 20)) for _ in range(2000)]"):
+            code, said, took = self.begin(body, DRIVE_CAP_MIB="64")
+            self.assertEqual(code, 2, said)
+            self.assertIn("the cap is 64 MiB", said)
+            self.assertLess(took, 20)
+
+    def test_what_the_machine_lacks(self):
+        code, said, _ = self.begin("raise drive.DriveError('no such thing')")
+        self.assertEqual(code, 2)
+        self.assertIn("environment: no such thing", said)
+
+
+class Ending(unittest.TestCase):
+    """A process may end while /proc is being read. That is no error, and nothing else is hidden."""
+
+    def reading(self, read, error, below):
+        """read(own pid), where every look at a path of /proc/PID that ends in `below` gives `error`."""
+        def failing(real):
+            def look(path, *args, **more):
+                if str(path).startswith(f"/proc/{os.getpid()}/task") and str(path).endswith(below):
+                    raise error
+                return real(path, *args, **more)
+            return look
+
+        with mock.patch("os.stat", failing(os.stat)), mock.patch("os.scandir", failing(os.scandir)), \
+                mock.patch("os.listdir", failing(os.listdir)), mock.patch("io.open", failing(io.open)):
+            return read(os.getpid())
+
+    def test_a_process_that_has_ended(self):
+        for error in (ProcessLookupError(errno.ESRCH, "ended"), FileNotFoundError(errno.ENOENT, "ended")):
+            for below in ("task", "children", "schedstat"):
+                self.assertEqual(self.reading(runner.descendants, error, below), [])
+                total, busy = self.reading(drive.runs, error, below)
+                self.assertEqual((total, busy) == (0, False), below != "children")
+
+    def test_other_errors_stay_errors(self):
+        for read, below in ((runner.descendants, ("task", "children")), (drive.runs, ("task", "children", "schedstat"))):
+            for each in below:
+                with self.assertRaises(OSError, msg=f"{read.__name__} {each}"):
+                    self.reading(read, OSError(errno.EMFILE, "too many open files"), each)
 
 
 class Environment(unittest.TestCase):

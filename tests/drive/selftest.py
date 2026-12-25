@@ -18,6 +18,7 @@ import socket
 import subprocess
 import sys
 
+import answers
 import attack
 from attack import GROWTH, calibrate, play, shrink
 from drive import SCRATCH, DriveError, Editor, Server, X, die_with_parent, reported, target_for
@@ -38,7 +39,8 @@ def stand_in(code):
 def broken(server, source, build):
     """The real sanitizer path: compile the misbehaving window and press one key in it."""
     build.mkdir(parents=True, exist_ok=True)
-    for flag, mark in (("OVERFLOW", "heap-buffer-overflow"), ("UNDEFINED", "signed integer overflow")):
+    for flag, want, mark in (("OVERFLOW", 99, "heap-buffer-overflow"), ("UNDEFINED", 99, "signed integer overflow"),
+                             ("LINGER=1", 0, ""), ("LINGER=600", "never", "")):
         exe = build / f"broken-{flag.lower()}"
         subprocess.run(["clang-18", "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
                         f"-D{flag}", "-o", exe, source, "-lxcb"], check=True)
@@ -48,9 +50,13 @@ def broken(server, source, build):
             path.write_bytes(b"")
             editor.start(path, paints=False)
             editor.key("a")
-            code = editor.process.wait(timeout=20)
+            try:
+                editor.comes(lambda: not editor.alive(), limit=15)
+                code = editor.process.poll()
+            except TimeoutError:
+                code = "never"
             reports = editor.reports()
-            yield f"sanitizer/{flag.lower()}", code == 99 and any(mark in r for r in reports), \
+            yield f"sanitizer/{flag.lower()}", code == want and (any(mark in r for r in reports) if mark else not reports), \
                 f"exit {code}, {len(reports)} report(s)"
         finally:
             editor.forget()
@@ -87,6 +93,23 @@ def plants(server, target, which=PLANTS[6:]):
                 child.kill()
                 child.wait()
         yield name, failure is not None and failure.kind == want, failure or "not noticed"
+
+
+def asking(server, target):
+    """The model of the question that stands: with a key that never arrives it must contradict the editor."""
+    asked = [["type", "one"], ["other", "replace"], ["ask", "save"]]
+    for name, want, steps in (("a lost Escape", "overwrote", [["key", "Escape", 1], ["answer"], ["check"]]),
+                              ("a lost answer", "no-answer", [["answer"], ["check"]])):
+        case = {**CASE, "mode": "ask", "steps": asked + steps}
+        clean, (failure, _) = play(case, server, target)[0], play(case, server, target, plant={"kind": "drop", "at": 3})
+        yield name, clean is None and failure is not None and failure.kind == want, clean or failure or "not noticed"
+    try:
+        answers.fill(SCRATCH / f"filler{os.getpid()}")
+        yield "a full disk for all", False, "it filled the machine's own"
+    except DriveError as error:
+        yield "a full disk for all", True, error
+    finally:
+        (SCRATCH / f"filler{os.getpid()}").unlink()
 
 
 def cutting(server, target):
@@ -154,7 +177,8 @@ def deaf(server, target):
         return prepare
 
     for name, key in (("held_arrow", "Down"), ("hidden_indent", "End"), ("big_file", "Next"),
-                      ("fast_saves", "x"), ("write_protected", "s")):
+                      ("fast_saves", "x"), ("write_protected", "s"), ("news", "Return"), ("links", "s"),
+                      ("mapping_cut", "s"), ("right_behind", "Return"), ("unseen_question", "Return")):
         kind, wrong, _, _ = scenario(server, target, name, without(key))
         known = name in edge.EXPECTED and edge.EXPECTED[name][1] in wrong
         yield f"{name} without {key}", kind != "ok" and not known, wrong or "passes"
@@ -201,8 +225,9 @@ def guards(server, target):
         editor.forget()
 
 
-PARTS = {"simple": simple, "plants": plants, "cutting": cutting, "guards": guards, "slow": slow, "deaf": deaf}
-COUNT = len(PLANTS) + 21    # a part that ends early must not look like success
+PARTS = {"simple": simple, "plants": plants, "cutting": cutting, "guards": guards, "slow": slow, "deaf": deaf,
+         "asking": asking}
+COUNT = len(PLANTS) + 31    # a part that ends early must not look like success
 
 
 def part(job):
@@ -228,10 +253,10 @@ def main():
     parser.add_argument("--exe", default="build/sublimite-v2")
     parser.add_argument("--role", default="v2", choices=["v1", "v2"])
     args = parser.parse_args()
-    names = [n for n in PARTS if args.role == "v2" or n not in ("slow", "deaf")]    # v1 is never still
+    names = [n for n in PARTS if args.role == "v2" or n not in ("slow", "deaf", "asking")]    # v1 is never still
     with multiprocessing.get_context("spawn").Pool(4) as pool:
         results = sum(pool.map(part, [(n, args.role, args.exe) for n in names], chunksize=1), [])
-    count = COUNT if args.role == "v2" else COUNT - 9
+    count = COUNT if args.role == "v2" else COUNT - 16
     print(f"{sum(results)} of {count} as expected")
     return int(not all(results) or len(results) != count)
 

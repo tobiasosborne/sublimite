@@ -1,7 +1,9 @@
-/* A window that commits one memory error or one undefined operation at its first key press.
- * tests/drive/selftest.py uses it to show that a real sanitizer report is caught. */
+/* A window that commits one memory error or one undefined operation at its first key press, or goes
+ * LINGER seconds before its process ends. tests/drive/selftest.py uses it to show that a real sanitizer
+ * report is caught, and that a slow end is an end. */
 #include <limits.h>
 #include <stdlib.h>
+#include <time.h>
 #include <xcb/xcb.h>
 
 int main(int argc, char **argv)
@@ -18,7 +20,10 @@ int main(int argc, char **argv)
     xcb_flush(x);
     for (xcb_generic_event_t *e; (e = xcb_wait_for_event(x)); free(e))
         if ((e->response_type & 0x7f) == XCB_KEY_PRESS) break;
-#ifdef OVERFLOW
+#ifdef LINGER
+    xcb_disconnect(x);
+    _Exit(nanosleep(&(struct timespec){.tv_sec = LINGER}, NULL));     /* without the leak report */
+#elif defined(OVERFLOW)
     char *bytes = malloc((size_t)argc);
     return bytes[argc + 1];
 #else

@@ -2,25 +2,26 @@
 
     env -u DISPLAY -u WAYLAND_DISPLAY python3 -B tests/drive/lane.py --exe build/sublimite-v2
 
-Plays every scenario of edge.py and questions.py and the random sessions SEEDS, several at a time,
-each in a process of its own. The known faults in edge.EXPECTED have to fail, and in their own way:
-one that passes makes the lane red, since its line, and its bead, are then out of date. A scenario or
-session without a result is an error, and so are a process left behind and too many bytes written.
+Plays the scenarios of edge.py, questions.py and answers.py but those in BY_HAND, and the random
+sessions SEEDS and ASKS, several at a time, each in a process of its own. The known faults in
+edge.EXPECTED have to fail, and in their own way: one that passes makes the lane red, since its line,
+and its bead, are then out of date. A scenario or session without a result is an error, and so are a
+process left behind and too many bytes written.
 Exit status: 0, 1 for a verdict, 2 if the machine lacks something.
 """
 
 import argparse
 import ast
-import ctypes
 import importlib
 import json
 import os
 from pathlib import Path
 import shutil
 import signal
-import subprocess
 import sys
 import time
+
+from runner import CAP, Job, Runner, descendants  # noqa: F401 (test_lane.py)
 
 HERE = Path(__file__).resolve().parent
 NEEDS = {"Xlib": "python3-xlib", "numpy": "numpy", "PIL": "PIL"}
@@ -28,140 +29,20 @@ NEEDS = {"Xlib": "python3-xlib", "numpy": "numpy", "PIL": "PIL"}
 # time: 64 s together (M, load 6). Every kind of file but many-lines.
 SEEDS = [115, 96, 85, 89, 177, 134, 175, 114, 110, 105, 118, 117, 183, 152, 165, 98, 196, 151, 181, 185]
 RANDOM_JOBS = 2
-FIRST = ["again_changed", "start_resize", "tiny_saving", "double_save", "withdrawn"]     # the longest, 54 to 21 s (M)
-CAP = 1 << 30           # (G) the coordinator's cap on bytes written in one landing run
+# The same with --mode ask, from 1000:1040: every kind of request and of change by another program, and most of what
+# can come between a question and its answer. 34 s together (M, load 10).
+ASKS = [1036, 1010, 1009, 1002, 1004]
+BY_HAND = {             # scenario: why it is not in the lane
+    "right_behind": "v2-34a: a race that fails in most runs, not in all, so EXPECTED cannot hold it. Its repair "
+                    "takes this line out",
+    "link_race": "two minutes, and it measures the known gap N1 of docs/decisions/L2-1-file.md",
+    "mixed_requests": "a minute, for what the ASKS do against a model",
+}
+# The longest, 60 to 23 s (M, load 12).
+FIRST = ["again_changed", "start_resize", "tiny_saving", "news", "withdrawn", "full_disk", "double_save"]
 JOB_S = 600             # (E) ten times the longest job
-STOP_S = 20             # (E) to clean up after SIGTERM
 READ = 1 / 5            # (E) of the pictures judged, the share whose rows were read; 38 % (M, 200 sessions).
                         # Far fewer mean that the pixel check no longer finds the text.
-
-
-class Job:
-    def __init__(self, name, wants, argv):
-        self.name, self.wants, self.argv = name, wants, argv
-        self.process = self.begun = None
-
-
-class Runner:
-    """Runs jobs side by side, counts what they write and stops all that they leave."""
-
-    def __init__(self, *, parallel, cap=CAP, limit=JOB_S, patience=STOP_S, served=None):
-        self.parallel, self.cap, self.limit, self.served = parallel, cap, limit, served
-        self.patience = patience
-        self.running, self.problems = [], []
-        self.base = written()
-        self.bytes = 0
-        ctypes.CDLL(None).prctl(36, 1, 0, 0, 0)     # PR_SET_CHILD_SUBREAPER: orphans come to us
-
-    def run(self, jobs, ended):
-        """Calls ended(job, exit status) for each job that ends by itself."""
-        waiting = list(jobs)
-        try:
-            while waiting or self.running:
-                while waiting and len(self.running) < self.parallel:
-                    job = waiting.pop(0)
-                    job.begun = time.monotonic()
-                    job.process = subprocess.Popen(job.argv, stdin=subprocess.DEVNULL, start_new_session=True)
-                    self.running.append(job)
-                time.sleep(.05)
-                self.count()
-                if self.bytes > self.cap:
-                    self.problems.append(f"stopped: {self.bytes >> 20} MiB were written, the cap is {self.cap >> 20} MiB; "
-                                         f"at work were {', '.join(j.name for j in self.running)}")
-                    return
-                for job in list(self.running):
-                    if job.process.poll() is not None:
-                        self.running.remove(job)
-                        ended(job, job.process.returncode)
-                        self.sweep(job)
-                    elif time.monotonic() - job.begun > self.limit:
-                        self.running.remove(job)
-                        self.problems.append(f"{job.name}: stopped after {self.limit} s")
-                        self.stop(job)
-        finally:
-            for job in self.running:
-                self.stop(job)
-            self.count()
-
-    def stop(self, job):
-        """SIGTERM, so that it can clean up, then SIGKILL, for the job and all it started."""
-        for sig in (signal.SIGTERM, signal.SIGKILL):
-            if job.process.poll() is None:
-                job.process.send_signal(sig)
-            try:
-                job.process.wait(self.patience)
-                break
-            except subprocess.TimeoutExpired:
-                pass
-        self.sweep(job)
-
-    def sweep(self, job):
-        """Nothing of a job that has ended may still run. An orphan is our child and in the job's session."""
-        end = time.monotonic() + 1      # (E) an Xvfb or an editor that is on its way out
-        while left := self.left(job):
-            if time.monotonic() > end:
-                self.problems.append(f"{job.name} left behind: {', '.join(name for _, name in left)}")
-                for pid, _ in left:
-                    os.kill(pid, signal.SIGKILL)
-                    try:
-                        os.waitpid(pid, 0)
-                    except ChildProcessError:   # its own parent reaps it
-                        pass
-                return
-            time.sleep(.02)
-
-    def left(self, job):
-        found = []
-        for pid in descendants(os.getpid()):
-            try:
-                if os.getsid(pid) != job.process.pid or os.waitpid(pid, os.WNOHANG)[0]:
-                    continue
-            except ProcessLookupError:
-                continue
-            except ChildProcessError:
-                pass
-            found.append((pid, command(pid)))
-        return found
-
-    def count(self):
-        """What the jobs gave to write(2) and its kin, on any file system, without what Xvfb sent us: the
-        kernel adds a child's sum to its parent when it is reaped, and an Xvfb notes its own at its end."""
-        total = written() - self.base
-        for pid in descendants(os.getpid()):
-            if command(pid) != "Xvfb":
-                try:
-                    total += written(pid)
-                except OSError:         # it has just ended
-                    pass
-        if self.served and self.served.exists():
-            total -= sum(map(int, self.served.read_text().split()))
-        self.bytes = max(self.bytes, total)
-
-
-def written(pid="self"):
-    for line in Path(f"/proc/{pid}/io").read_text().splitlines():
-        if line.startswith("wchar: "):
-            return int(line[7:])
-    raise OSError(f"no count of the bytes process {pid} wrote")
-
-
-def descendants(pid):
-    out = []
-    for listing in Path(f"/proc/{pid}/task").glob("*/children"):
-        try:
-            children = [int(child) for child in listing.read_text().split()]
-        except OSError:
-            continue
-        for child in children:
-            out += [child, *descendants(child)]
-    return out
-
-
-def command(pid):
-    try:
-        return Path(f"/proc/{pid}/comm").read_text().strip()
-    except OSError:
-        return "?"
 
 
 # -- judging --------------------------------------------------------------------------------------
@@ -190,6 +71,12 @@ def verdict(results, scenarios, seeds, expected):
         elif kind != "ok":
             wrong.append(f"{label}: {kind}: {text}")
     return wrong, known
+
+
+def chosen(names, by_hand):
+    """(the scenarios to play, what is wrong with the list of the others)."""
+    return [name for name in names if name not in by_hand], [
+        f"{name}: to be played by hand, but there is no such scenario" for name in by_hand.keys() - set(names)]
 
 
 def unlisted(path, listed):
@@ -240,11 +127,12 @@ def plan(exe, out, scenarios):
     jobs = [Job(name, [name], [*tool, str(HERE / "edge.py"), "--exe", exe, "--out", str(out), "--json",
                                str(out / f"{name}.json"), name])
             for name in sorted(scenarios, key=lambda n: FIRST.index(n) if n in FIRST else len(FIRST))]
-    for i in range(RANDOM_JOBS):
-        seeds = SEEDS[i::RANDOM_JOBS]
-        jobs.insert(2, Job(f"random-{i}", seeds, [
-            *tool, str(HERE / "attack.py"), "run", "--exe", exe, "--seeds", ",".join(map(str, seeds)), "--jobs", "1",
-            "--shrink", "0", "--seconds", str(JOB_S), "--out", str(out), "--json", str(out / f"random-{i}.json")]))
+    sessions = {f"random-{i}": (SEEDS[i::RANDOM_JOBS], []) for i in range(RANDOM_JOBS)}
+    sessions["random-ask"] = (ASKS, ["--mode", "ask"])
+    for name, (seeds, mode) in sessions.items():
+        jobs.insert(2, Job(name, seeds, [
+            *tool, str(HERE / "attack.py"), "run", "--exe", exe, "--seeds", ",".join(map(str, seeds)), *mode, "--jobs", "1",
+            "--shrink", "0", "--seconds", str(JOB_S), "--out", str(out), "--json", str(out / f"{name}.json")]))
     return jobs
 
 
@@ -267,21 +155,24 @@ def main():
         return 2
     root = Path("/dev/shm/gui-fuzz")
     scratch = root / f"lane-{os.getpid()}"
-    os.environ.update(DRIVE_DISPLAYS=args.displays, DRIVE_SCRATCH=str(scratch))
+    served = scratch / "xvfb-bytes"
+    os.environ.update(DRIVE_DISPLAYS=args.displays, DRIVE_SCRATCH=str(scratch), DRIVE_SERVED=str(served))
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(3))
-    import drive        # refuses a person's DISPLAY and a range that is not private
+    import answers      # drive.py refuses a person's DISPLAY and a range that is not private
     import edge
     import questions
-    scenarios = [f.__name__ for f in edge.ALL]
-    results, stats, wrong = {}, [], [f"{name}: a scenario that no list names" for f in (edge, questions)
-                                     for name in unlisted(Path(f.__file__), scenarios)]
+    names = [f.__name__ for f in edge.ALL]
+    scenarios, wrong = chosen(names, BY_HAND)
+    results, stats = {}, []
+    wrong += [f"{name}: a scenario that no list names" for f in (edge, questions, answers)
+              for name in unlisted(Path(f.__file__), names)]
     out = args.out.resolve()
     shutil.rmtree(out, ignore_errors=True)      # an old result must not stand for a new one
     out.mkdir(parents=True)
     tidy(root)
     scratch.mkdir(mode=0o700, parents=True)
     begun, load = time.monotonic(), os.getloadavg()[0]
-    runner = Runner(parallel=args.jobs, served=scratch / drive.SERVED)
+    runner = Runner(parallel=args.jobs, cap=CAP, limit=JOB_S, served=served)
 
     def ended(job, status):
         found, more, bad = collect(job, status, out / f"{job.name}.json")
@@ -295,11 +186,11 @@ def main():
         shutil.rmtree(scratch, ignore_errors=True)
         if root.exists() and not any(root.iterdir()):
             root.rmdir()
-    faults, known = verdict(results, scenarios, SEEDS, edge.EXPECTED)
+    faults, known = verdict(results, scenarios, SEEDS + ASKS, edge.EXPECTED)
     wrong += runner.problems + faults + legible(stats)
-    print(f"check-drive: {len(scenarios)} scenarios and {len(SEEDS)} random sessions in {time.monotonic() - begun:.0f} s "
-          f"at load {load:.1f} to {os.getloadavg()[0]:.1f}, {runner.bytes >> 20} of {CAP >> 20} MiB written; "
-          f"known faults: {', '.join(known) or 'none'}")
+    print(f"check-drive: {len(scenarios)} scenarios and {len(SEEDS + ASKS)} random sessions "
+          f"in {time.monotonic() - begun:.0f} s at load {load:.1f} to {os.getloadavg()[0]:.1f}, {runner.bytes >> 20} of {CAP >> 20} MiB written; "
+          f"known faults: {', '.join(known) or 'none'}; not played: {', '.join(BY_HAND)}")
     for line in wrong:
         print(f"check-drive: FAIL {line[:1500]}")
     if wrong:
