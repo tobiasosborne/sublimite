@@ -30,12 +30,10 @@ has a brief in `docs/briefs/`. `bd list --status in_progress` names what is runn
 
 | Branch | What it is |
 |---|---|
-| `t3/implement-v2-layout` 5ee58b5 | Layout after its send-back round. All lanes exit 0 merged with v2. Awaits the reviewer's re-check. |
-| `t3/implement-font` ceb533d | Font, first version, under review. Process spawning must move behind `os` before it lands. |
+| `t3/implement-font` ceb533d | Font. First review: DO NOT LAND, four small items; the send-back brief is `docs/briefs/W2-font-sendback.md`. |
 | `t3/implement-edit-core` dd58ba7 | edit-core, to be finished after 2b-1. Only `tests/lanes.mk` conflicts. |
 | `t3/journal-runtime` a94af15 | Journal runtime from before A28. A source of parts, not a base. |
 | `t3/wip-2b1-append-bench` c0a571e | Append latency bench. **Its default run writes over 1 TB. Do not run or land it as it is.** |
-| `t3/wip-layout-draft` 02feddd | Layout draft and the N10 logs, under `docs/drafts/layout/`. Delete it when layout lands. |
 
 Savectl's brief must carry: remove the file module's own async save pipeline (`file_save_begin` and its job slot);
 WRITING checks custody's `file_temp.source` again (v2-4xk, F5); spec errata 1, 3, 5 and 8; the custody hand-over gap.
