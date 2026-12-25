@@ -12,7 +12,7 @@
 /* Flat oracle: walk from BOF, know every preceding LF, decode from the
  * actual text and take one real wrap at a time. No production tables. */
 typedef struct oracle_row {
-    uint64_t byte, end, next, line, col, endcol, indent, rank;
+    uint64_t byte, end, next, line, col, endcol, lastcol, indent, rank;
     bool soft, synthetic, newline;
 } oracle_row;
 
@@ -73,7 +73,7 @@ static size_t flat_find(const uint8_t *s, size_t n, size_t top, uint32_t width,
             indent = width > 2 ? width / 2 : 0;
         do {
             size_t begin = i, last = i;
-            uint64_t startcol = logical, breakcol = logical;
+            uint64_t startcol = logical, breakcol = logical, lastcol = logical;
             uint64_t inset = begin == line ? 0 : indent;
             while (i < end) {
                 utf8_cseg c = {0};
@@ -94,6 +94,7 @@ static size_t flat_find(const uint8_t *s, size_t n, size_t top, uint32_t width,
                     break;
                 }
                 i += bytes;
+                lastcol = logical;
                 logical += advance;
                 if (blank && i > leading) {
                     last = i;
@@ -101,7 +102,7 @@ static size_t flat_find(const uint8_t *s, size_t n, size_t top, uint32_t width,
                 }
             }
             uint64_t successor = i < end ? i : fold || newline ? next : UINT64_MAX;
-            oracle_row r = {begin, i, successor, line, startcol, logical, inset, rank,
+            oracle_row r = {begin, i, successor, line, startcol, logical, lastcol, inset, rank,
                             begin != line, synthetic, newline && i == end};
             if (top < successor || used)
                 rows[used++] = r;
@@ -165,7 +166,7 @@ static void compare_flat(layout *l, piece_reserve *reserve, const uint8_t *bytes
         assert(c.col == r.col && c.indent == r.indent && c.ordinal == i);
         assert(c.continuation == r.soft && c.approximate == r.synthetic && c.newline == r.newline);
         assert(c.has_exact_line && c.exact_line == r.rank);
-        if (wrap || r.endcol <= in.geometry.cols)
+        if (wrap || r.byte == r.end || r.lastcol < in.geometry.cols)
             assert(c.end_column == r.endcol);
         else
             assert(c.end_column == UINT64_MAX);
@@ -813,6 +814,39 @@ static void motion_matrix(layout *l, piece_reserve *reserve)
     piece_snapshot_release(snapshot);
 }
 
+static void clip_prefix_determinism(layout *l, piece_reserve *reserve)
+{
+    /* The tab ends at column eight and forces a break before the
+     * standalone zero-width mark. Relative scroll projects the mark's
+     * interior byte before clamping at BOF. */
+    const uint8_t bytes[] = "abcd\t\xcc\x81\nb\nc\n";
+    piece_tree *tree;
+    piece_snapshot *snapshot;
+    assert(piece_open_copy(reserve, bytes, sizeof bytes - 1, &tree) == PIECE_OK);
+    assert(piece_snapshot_take(tree, &snapshot) == PIECE_OK);
+    piece_close(tree);
+    layout_input in = input_for(snapshot, 0, 0);
+    in.intent.key.buffer = 15;
+    in.geometry.height_px = 1;
+    viewport_answer answer;
+    layout_view view;
+    assert(layout_begin(l, &in) == LAYOUT_READY);
+    finish(l, 1, &answer, &view);
+    layout_row cold;
+    assert(layout_row_at(&view, 0, &cold) && cold.cert.end_column == UINT64_MAX);
+    layout_cancel(l);
+    in.intent.action = VIEWPORT_SCROLL_Q8;
+    in.intent.origin.top.byte = 6;
+    in.intent.pixels_q8 = -(int64_t)RENDER_Q8_ONE;
+    assert(layout_begin(l, &in) == LAYOUT_READY);
+    finish(l, 1, &answer, &view);
+    layout_row projected;
+    assert(answer.top.byte == 0 && layout_row_at(&view, 0, &projected));
+    assert(projected.cert.end_column == cold.cert.end_column);
+    layout_cancel(l);
+    piece_snapshot_release(snapshot);
+}
+
 int main(void)
 {
     base_arena arena;
@@ -852,6 +886,7 @@ int main(void)
     return_at_bottom(l, reserve, 2);
     return_at_bottom(l, reserve, 8);
     cold_page_and_partial_hit(l, reserve);
+    clip_prefix_determinism(l, reserve);
     partial_eof(l, reserve);
     late_rank(l, reserve);
     cancel_reader(l, reserve, &reader);
