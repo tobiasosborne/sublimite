@@ -48,6 +48,7 @@ tests/config_settings_test.c := san
 tests/config_toml_test.c := san
 tests/dnd_test.c := san
 tests/edit_double_test.c := san tsan
+tests/edit_integration_test.c := san tsan
 tests/edit_kill_test.c := san
 tests/edit_real_test.c := san tsan
 tests/edit_test.c := san tsan

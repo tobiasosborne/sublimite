@@ -86,11 +86,11 @@ static inline void named_do(session *s, named *b, edit_result r)
 }
 
 /* A save of another buffer over the same file, given up; the embargo stays. */
-static inline journal_err named_embargo(session *s, uint64_t other, uint64_t source)
+static inline journal_err named_embargo(session *s, uint64_t other, uint64_t key)
 {
     journal_capture_info info;
     journal_cutoff *c;
-    journal_err e = journal_capture(s->r.j, other, source, 2, &info, &c);
+    journal_err e = journal_capture(s->r.j, other, key, 2, &info, &c);
     if (e == JOURNAL_OK) journal_cutoff_release(c);
     return e;
 }
