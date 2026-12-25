@@ -19,7 +19,7 @@ import socket
 import sys
 import time
 
-from drive import Editor, Server, target_for
+from drive import DriveError, Editor, Server, target_for
 
 SCRATCH = Path("/dev/shm/gui-fuzz")
 
@@ -97,7 +97,10 @@ def serve(args, address):
                             answers.append(f"the editor has ended, status {editor.process.returncode}")
                             if step.split()[0] not in ("file", "logs", "wait"):
                                 continue
-                        answers.append(act(editor, path, step))
+                        try:
+                            answers.append(act(editor, path, step))
+                        except DriveError as error:
+                            answers.append(f"{step!r}: {error}")
                     stream.write(json.dumps(answers) + "\n")
                     stream.flush()
                     if "close" in steps:

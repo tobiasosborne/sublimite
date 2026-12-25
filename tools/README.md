@@ -38,5 +38,6 @@
 | `tests/drive/attack.py` | Random attack on the running editor through its X11 window, against a reference model, with replay and shrinking ([guide](../tests/drive/README.md)). | `python3 -B tests/drive/attack.py run --exe build/sublimite-v2 --seeds 0:200 --jobs 4` | none (run by hand) |
 | `tests/drive/hand.py` | Keeps one editor open on a private Xvfb and drives it step by step, with pictures. | `python3 -B tests/drive/hand.py open --exe build/sublimite-v2 FILE &`, then `… do 'type hello' 'shot /tmp/a.png'` | none (run by hand) |
 | `tests/drive/selftest.py` | Plants a fault of each kind and requires the attack's checks to report it. | `python3 -B tests/drive/selftest.py --exe build/sublimite-v2` | none (run by hand) |
+| `tests/drive/edge.py` | scripted scenarios the random attack does not reach: 95 MiB file, 10 MB line, key storm, long undo runs, resize and save while typing, early resize, too small a window, held arrow; prints ok or FAIL for each |
 
 `make check-lints` runs `tests/lint/run.py` for compiler-dependency fixtures and `tests/lanes/run.py` for suite, registry and lint inventory fixtures.

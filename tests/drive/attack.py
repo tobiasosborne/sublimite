@@ -60,8 +60,7 @@ class Run:
         self.case, self.target, self.plant, self.trace = case, target, plant or {}, trace
         self.v1 = target.role == "v1"
         self.sanitized = sanitized
-        args = ["--new-instance"] if self.v1 else []
-        self.editor = Editor(server, target, base, args=args, sanitized=sanitized, size=case["size"])
+        self.editor = Editor(server, target, base, sanitized=sanitized, size=case["size"])
         name, _ = files.FILES[case["file"]]
         self.path = self.editor.work / name
         self.stats = {"events": 0, "checks": 0, "slowest": 0.0, "slow": 0, "odd": 0, "rss": 0,
@@ -290,7 +289,7 @@ class Run:
         """Another window passes over this one. What it hid must come back."""
         if min(self.size) < 100:
             return
-        before = self.editor.settle()
+        before = self.editor.settle(quiet=.3)   # letters of a fallback font come late
         root = self.editor.server.root
         other = root.create_window(20, 20, 500, 400, 0, self.editor.server.x.screen().root_depth,
                                    background_pixel=0xff00ff, override_redirect=True)
@@ -304,9 +303,9 @@ class Run:
 
     def do_repaint(self):
         """A full repaint must give the picture that small updates have built up."""
-        if min(self.size) < 100:
-            return
-        before = self.editor.settle()
+        if min(self.size) < 100 or self.model.wraps:
+            return      # a wrapped text may rightly come back with another top row
+        before = self.editor.settle(quiet=.3)
         width, height = self.size
         self.editor.resize(width + 40, height + 40)
         self.editor.settle()
@@ -329,6 +328,7 @@ class Run:
             else:
                 box = now.shape
             time.sleep(.1)
+        self.before = before        # kept as evidence beside the last picture
         raise Failure("stale-pixels", f"the picture differs {what}, in {tuple(map(int, box))}")
 
     def do_idle(self):
@@ -624,6 +624,8 @@ def play(case, server, target, *, sanitized=False, keep=None, plant=None):
             (keep / "failure.txt").write_text(f"step {failure.step}: {failure}\n")
             try:
                 run.editor.screenshot(keep / "screen.png")
+                if getattr(run, "before", None) is not None:
+                    Image.fromarray(run.before).save(keep / "before.png")
             except Exception:
                 pass  # the window is gone
             for path in run.editor.logs.iterdir():

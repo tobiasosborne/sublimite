@@ -10,6 +10,7 @@ import ctypes
 import hashlib
 import os
 from pathlib import Path
+import resource
 import signal
 import subprocess
 import sys
@@ -52,6 +53,11 @@ _KEYSYMS = {"ctrl": XK.XK_Control_L, "shift": XK.XK_Shift_L, "alt": XK.XK_Alt_L,
 def die_with_parent():
     """In a child: the kernel stops it if this process is killed before it can clean up."""
     ctypes.CDLL(None).prctl(1, signal.SIGTERM, 0, 0, 0)  # PR_SET_PDEATHSIG
+
+
+# 1 makes the kernel skip a core dump that goes to a program (core(5)): writing one keeps a
+# crashed editor's window up for 7 s (M), and it would write to the disk.
+resource.setrlimit(resource.RLIMIT_CORE, (1, resource.getrlimit(resource.RLIMIT_CORE)[1]))
 
 
 class DriveError(RuntimeError):
@@ -169,11 +175,16 @@ SANITIZER = {
 }
 
 
+# What the editors are started with: v1 as itself, v2 as the preview is to be started.
+ARGS = {"v1": ["--new-instance"], "v2": ["--font-size", "11"]}
+
+
 class Editor:
     """One editor process, its window and its files."""
 
-    def __init__(self, server, target, base, *, args=(), sanitized=False, size=(1200, 800)):
-        self.server, self.target, self.args = server, target, list(args)
+    def __init__(self, server, target, base, *, args=None, sanitized=False, size=(1200, 800)):
+        self.server, self.target = server, target
+        self.args = list(ARGS[target.role] if args is None else args)
         extra = {}
         self.sandbox = Sandbox(base, target, display=server.name, extra={})
         self.logs = self.sandbox.root.parent / (self.sandbox.root.name + "-logs")
@@ -193,7 +204,7 @@ class Editor:
 
     # -- life ---------------------------------------------------------------------------
 
-    def start(self, path, *, timeout=20.0):
+    def start(self, path, *, timeout=20.0, paints=True):
         log = (self.logs / f"stderr-{self.launches}").open("wb")
         self.launches += 1
         begun = time.monotonic()
@@ -210,6 +221,13 @@ class Editor:
             if self.window is None:
                 time.sleep(0.005)
         self.damage = self.window.damage_create(damage.DamageReportRawRectangles)
+        # A resize before the first picture is a scenario of its own (edge.py, early-resize).
+        while paints and not self._painted():
+            if self.process.poll() is not None:
+                return None
+            if time.monotonic() - begun > timeout:
+                raise TimeoutError(f"no picture within {timeout} s")
+            time.sleep(0.005)
         self.resize(*self.size)
         self.focus(True)
         return time.monotonic() - begun
@@ -364,6 +382,13 @@ class Editor:
         flat = np.frombuffer(raw.data, np.uint8).reshape(bottom - top, right - left, 4)
         return flat[:, :, 2::-1].copy()
 
+    def _painted(self):
+        try:
+            shown = self.picture()
+        except (xerror.BadDrawable, xerror.BadWindow, xerror.BadMatch):
+            return False
+        return shown.size and bool((shown != shown[0, 0]).any())
+
     def screenshot(self, path):
         Image.fromarray(self.picture()).save(path)
         return path
@@ -419,7 +444,7 @@ class Editor:
 
 
 @contextmanager
-def session(target, base, *, args=(), sanitized=False, size=(1200, 800), offset=0, server=None):
+def session(target, base, *, args=None, sanitized=False, size=(1200, 800), offset=0, server=None):
     """An editor (not started yet) on a server of its own, or on the one given."""
     own = server is None
     if own:

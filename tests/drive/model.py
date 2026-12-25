@@ -19,6 +19,7 @@ MAX_WIDTH = 16         # indent.h INDENT_MAX_WIDTH
 DEFAULT_WIDTH = 4      # indent.h INDENT_DEFAULT_WIDTH
 PREFIX = 64 * 1024     # indent.h INDENT_PREFIX_BYTES
 TAB_COLS = 4
+EDIT_BYTES, CLUSTER_BYTES = 16384, 4096     # cmd.h: a longer selection is refused, with a message
 SAME = -1              # a mark that is wherever the unknown caret is
 
 
@@ -302,17 +303,12 @@ class Profile:
     """Where v1, the calibration target, differs from v2."""
     v1: bool = False
 
-    @property
-    def clamp_ends(self):
-        """Up on the first row and Down on the last go to the text's ends."""
-        return self.v1
-
 
 class Model:
     def __init__(self, text, *, profile=Profile(), wraps=False, limit=600):
         self.profile, self.wraps, self.limit = profile, wraps, limit
         self.style = detect(text)
-        self.tab_cols = None if profile.v1 else TAB_COLS     # v1 guesses it from the file
+        self.tab_cols = None if profile.v1 else self.style.width     # v1 guesses it from the file
         self.states = [State(text)]
         self.seen = {text}      # every text since the last confirmed save
 
@@ -431,16 +427,21 @@ class Model:
     def tab(self, when):
         def step(s):
             lo, hi = self._range(s)
+            start = line_start(s.text, lo)
+            whole = hi - start <= EDIT_BYTES
+            if not self.profile.v1 and hi - lo > EDIT_BYTES:
+                yield s
+                return
             if b"\n" in s.text[lo:hi] and not self.profile.v1:
-                yield self._shift(s, lo, hi, True, when)
+                yield self._shift(s, lo, hi, True, when) if whole else s
                 return
             new = b"\t"
             if not self.style.tabs and not self.profile.v1:
-                column = column_of(s.text, line_start(s.text, lo), lo)
+                column = column_of(s.text, start, lo) if whole and lo - start <= CLUSTER_BYTES else 0
                 if column is None:
                     raise Unmodelled("Tab after a character of unknown width")
                 new = b" " * (self.style.width - column % self.style.width)
-            yield self._splice(s, lo, hi - lo, new, "type", when)
+            yield self._splice(s, lo, hi - lo, new, "type" if self.profile.v1 else "other", when)
         self._each(step)
 
     def unindent(self, when):
@@ -449,6 +450,8 @@ class Model:
     def _shift(self, s, lo, hi, deeper, when):
         """One level more or less at the start of every line of the selection."""
         start = at = line_start(s.text, lo)
+        if hi - start > EDIT_BYTES and not self.profile.v1:
+            return s
         out, caret, mark, change = b"", s.caret, s.mark, 0
         while True:
             end = s.text.find(b"\n", at)
@@ -471,7 +474,8 @@ class Model:
             at = stop
             if end < 0 or stop >= hi:
                 break
-        if out == s.text[start:at]:
+        if out == s.text[start:at] or len(out) - (len(s.text[start:at]) - len(line)) > EDIT_BYTES \
+                and not self.profile.v1:
             return s
         # One splice over whole lines: what matters outside is the text and one undo step.
         node = Node(s.node, start, s.text[start:at], out, (s.caret, s.mark), (caret, mark),
@@ -487,7 +491,7 @@ class Model:
                     hi = (word_right if word else next_edge)(s.text, lo)
                 else:
                     lo = (word_left if word else prev_edge)(s.text, lo)
-            kind = "delete" if forward else "backspace"
+            kind = "other" if word and not self.profile.v1 else "delete" if forward else "backspace"
             yield self._splice(s, lo, hi - lo, b"", kind, when)
         self._each(step)
 
@@ -584,12 +588,12 @@ class Model:
         column = "unknown" if column is None else column
         if way < 0:
             if start == 0:
-                return (0 if self.profile.clamp_ends else s.caret), column
+                return 0, column
             to = line_start(s.text, start - 1)
         else:
             end = s.text.find(b"\n", s.caret)
             if end < 0:
-                return (len(s.text) if self.profile.clamp_ends else s.caret), column
+                return len(s.text), column
             to = end + 1
         return (None if column == "unknown" else at_column(s.text, to, column, self.tab_cols)), column
 
@@ -611,7 +615,9 @@ class Model:
         self._each(step)
 
     def escape(self):
-        """May let go of the selection, or keep it: no contract says."""
+        """In v2 it changes nothing; v1 may let go of the selection."""
+        if not self.profile.v1:
+            return
         self._each(lambda s: [replace(s, sealed=True), replace(s, mark=s.caret, sealed=True)])
 
     def seal(self):

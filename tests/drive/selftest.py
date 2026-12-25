@@ -42,7 +42,7 @@ def broken(server, source, build):
         try:
             path = editor.work / "x"
             path.write_bytes(b"")
-            editor.start(path)
+            editor.start(path, paints=False)
             editor.key("a")
             code = editor.process.wait(timeout=20)
             reports = editor.reports()

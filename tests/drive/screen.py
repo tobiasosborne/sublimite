@@ -16,7 +16,8 @@ CARET = {"v1": (112, 173, 234), "v2": (0x22, 0x6b, 0xc0)}
 RIGHT = {"v1": 100, "v2": 0}      # v1's minimap, not text
 WAIT_S = 2.5        # (E) the picture may lag the keys this long under load; a blink is 1 s
 INK = 28            # (E) grey levels: less contrast than this inside a cell is no ink
-APART = .16         # (E) mean difference (0..1) from the expected letter that counts as wrong
+APART = .5          # (E) difference from the expected letter that counts as wrong, as a share of
+                    # the ink of the fuller of the two: a missing letter is 1, any colour is 0
 CHARS = "".join(map(chr, range(33, 127)))
 
 
@@ -111,7 +112,8 @@ class Screen:
         out, end = [], line_end(text, start)
         while start < end and len(out) < most:
             width = cell_width(text, start, len(out), tab)
-            if width is None or text[start] >= 0x7f:
+            if width is None or text[start] >= 0x7f or \
+                    next_edge(text, start) > start + 1 and text[start] != 13:    # a combined letter
                 return out + [None]
             out += " " * width if text[start] == 9 else chr(text[start])
             start = next_edge(text, start)
@@ -126,6 +128,8 @@ class Screen:
         column = column_of(text, start, state.caret, tab)
         left = None if column is None else x - column * w
         digits = max(1, len(str(text.count(b"\n") + 1)))
+        if self.role == "v2":
+            digits = max(3, digits) - 2     # its gutter has room for three digits at least
         if left != letters.x + (digits - 1) * w:
             return None     # scrolled sideways, or a character of unknown width
         self.read += 1
@@ -160,7 +164,9 @@ class Screen:
         if not cells:
             return None
         found = shapes_of(np.stack(cells))
-        away = np.abs(found - letters.table[wanted]).mean(axis=(1, 2))
+        want = letters.table[wanted]
+        ink = np.maximum(want.mean(axis=(1, 2)), found.mean(axis=(1, 2)))
+        away = np.abs(found - want).mean(axis=(1, 2)) / np.maximum(ink, .02)
         bad = np.flatnonzero(away > APART)
         if not len(bad):
             return None
