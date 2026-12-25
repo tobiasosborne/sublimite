@@ -16,4 +16,16 @@ The implementation uses the signed [Wave 2 contract](wave2-viewport-layout-spec.
 ## Evidence
 
 - Release Law 2 uses the active malloc interposer from piece Return through render submit and layout presentation. This worktree still has the edit-core stub and awaits the integrated L5 typing gate.
-- The S6 geometry of 360 columns by 300 rows was measured with top-row edits and a 101-sample order statistic, including layout through presentation. The fixture uses plain ASCII and synthetic paint inputs. The battery reported Not charging, with load1 1.81 to 1.74. The clip p50/p99 were 2.343/3.818 ms and wrap p50/p99 were 2.933/3.003 ms (M). These measurements are layout-only.
+- The S6 geometry of 360 columns by 300 rows was measured with top-row edits and a 101-sample order statistic, including layout through presentation. The fixture uses plain ASCII and synthetic paint inputs. The battery reported Not charging, with load1 4.76 at both endpoints. The clip p50/p99 were 2.138/2.422 ms and wrap p50/p99 were 3.153/5.137 ms (M). These measurements are layout-only.
+
+
+| Brief part | Red receipt | Green coverage |
+|---|---|---|
+| 1. Constructor and staging | The first flat fixture failed to link the missing layout entry points. | Scalar shifts, malformed continuation runs, LF/CRLF, EOF on a grid, wrapped whitespace and tiny grants. |
+| 2. Viewport port | SEEK_LINE hit the unwired provider. Fractional EOF backfill and cold Return fixtures failed their top assertions. | The viewport action matrix, cold PageUp, late rank with stale observations, and minimum-reveal Return across hard and soft rows. |
+| 3. Publication | A fault after READY passed presentation. | Closing fault poll, forged picture, old directory through MORE and refused submit, cancellation with the ordinary bulk worker held, and physical snapshot retirement. |
+| 4. Edit repair | Consecutive edits replaced an unaffected prefix slot, including when a caret move was outside the prefix. | Prefix slot sharing, closed proof edges, changed-slot isolation and incremental versus fresh publication after two edit envelopes. |
+| 5. Paint | The first hit fixture failed to link the missing hit entry point. | Style runs, direct ASCII, a combining-mark glyph, wide and tab halves, invalid fallback, partial scroll and stale hit rejection. |
+| 6. Gates | Registration caught missing lane sources and seeds. The counter fixture failed to link the missing test meter. | Both 10 GiB fixtures, work counters, the seeded differential fuzzer, release Law 2 through render submit and the p50/p99 bench. |
+
+The local tests exercise the layout boundary using the piece and render modules. End-to-end external navigation and the integrated G1 lane depend on L5. Each brief part has a red receipt. Some individual witnesses were added after their implementation, and the cost tests cover selected counters rather than an exhaustive assertion of every S2/S4 bound.

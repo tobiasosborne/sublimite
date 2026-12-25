@@ -56,7 +56,7 @@ typedef struct row_plan {
 
 typedef struct row_slot {
     viewport_row_cert cert;
-    uint64_t lo, hi, draw;
+    uint64_t lo, hi, prefix_hi, draw;
     uint32_t slot;
 } row_slot;
 
@@ -145,7 +145,7 @@ struct layout {
     layout_hit *hits;
     row_plan *band;
     band_phase band_phase;
-    uint32_t middle, first, last, top, fill, margin, prefix;
+    uint32_t middle, first, last, top, fill;
     uint32_t group_index, group_at, group_end;
     bool group_active;
     bool band_follow, exact, share_prefix, relabel_only, decorate_only;
@@ -865,6 +865,7 @@ static viewport_progress row_query(layout *l, const viewport_request *q, size_t 
             break;
         }
     }
+    q = &p->request;
     while (*credit) {
         switch (p->phase) {
         case PORT_LOCATE: case PORT_BOUNDARY: {
@@ -1124,6 +1125,33 @@ static uint32_t find_band(const layout *l, uint64_t point)
     return lo == l->first ? lo : lo - 1;
 }
 
+/* A prefix proof from the accepted picture can connect the earliest
+ * retained candidate to the origin without planning extra rows above it. */
+static uint64_t accepted_distance(const layout *l)
+{
+    const picture *p = &l->pictures[l->active];
+    viewport_key key = l->input.intent.key;
+    if (!p->view.serial || p->view.key.buffer != key.buffer || p->view.key.geometry != key.geometry ||
+        p->answer.top.byte != l->answer.top.byte)
+        return UINT64_MAX;
+    uint64_t byte = l->band[l->first].cert.byte;
+    uint32_t lo = 0, hi = p->real;
+    while (lo < hi) {
+        uint32_t i = lo + (hi - lo) / 2;
+        uint64_t prior = p->directory[i].cert.byte;
+        if (prior == byte) {
+            if (i && p->directory[i - 1].prefix_hi < l->input.change.off)
+                return (uint64_t)i + l->middle - l->first;
+            break;
+        }
+        if (prior < byte)
+            lo = i + 1;
+        else
+            hi = i;
+    }
+    return UINT64_MAX;
+}
+
 static void place(layout *l)
 {
     uint32_t rows = l->frame.layout_rows;
@@ -1147,8 +1175,10 @@ static void place(layout *l)
              * the old bottom. Remaining-row counts prove this distance
              * even when the origin itself is outside the retained band. */
             uint64_t near_edit = full ? (uint64_t)2 * (full - 1) : 0;
-            top = l->wrap && l->input.update == LAYOUT_EDIT && l->origin_distance > near_edit
-                ? last : first;
+            top = first;
+            if (l->wrap && l->input.update == LAYOUT_EDIT && l->origin_distance > near_edit &&
+                accepted_distance(l) > near_edit)
+                top = last;
         } else if (original < first) {
             top = first;
         } else {
@@ -1595,7 +1625,9 @@ static bool emit_row(layout *l, picture *p, size_t *credit)
     l->rank += r.cert.newline;
     if (!share)
         METER(l, rows, 1);
-    p->directory[i] = (row_slot){r.cert, share ? prior->lo : r.lo, share ? prior->hi : r.hi,
+    uint64_t hi = share ? prior->hi : r.hi;
+    uint64_t prefix = i && p->directory[i - 1].prefix_hi > hi ? p->directory[i - 1].prefix_hi : hi;
+    p->directory[i] = (row_slot){r.cert, share ? prior->lo : r.lo, hi, prefix,
                                  share ? prior->draw : r.draw, slot};
     l->row_started = false;
     l->cell = 0;
@@ -1721,8 +1753,9 @@ layout_result layout_step(layout *l, size_t credit, viewport_answer *answer, lay
                 goto yield;
             }
             seal_picture(l);
-            break;
+            goto ready;
         case PH_CANDIDATE:
+        ready:
             *answer = l->answer;
             *view = p->view;
             return LAYOUT_READY;

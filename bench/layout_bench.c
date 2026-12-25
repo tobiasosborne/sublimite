@@ -43,7 +43,7 @@ static void measure(layout *l, piece_tree *tree, bool wrap)
     }
     qsort(ns, SAMPLES, sizeof ns[0], compare_time);
     printf("%s %ux%u top edit p50=%" PRIu64 " ns p99=%" PRIu64 " ns\n",
-           wrap ? "wrap" : "clip", COLS, ROWS, ns[SAMPLES / 2], ns[SAMPLES * 99 / 100 - 1]);
+           wrap ? "wrap" : "clip", COLS, ROWS, ns[SAMPLES / 2], ns[(SAMPLES * 99 + 99) / 100 - 1]);
 }
 
 int main(void)

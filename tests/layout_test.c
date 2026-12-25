@@ -264,8 +264,15 @@ static void publication_cases(layout *l, piece_reserve *reserve, work_pool *read
     assert(atomic_load(&map.owners) == 2);
 
     assert(layout_begin(l, &in) == LAYOUT_READY);
-    finish(l, 4, &answer, &wrong);
     layout_row row;
+    wrong = view;
+    ++wrong.serial;
+    layout_result result;
+    while ((result = layout_step(l, 1, &answer, &wrong)) == LAYOUT_MORE) {
+        assert(layout_row_at(&view, 0, &row) && row.cert.byte == 0);
+        assert(!layout_row_at(&wrong, 0, &row));
+    }
+    assert(result == LAYOUT_READY);
     assert(layout_row_at(&view, 0, &row) && row.cert.byte == 0);
     assert(layout_row_at(&wrong, 1, &row) && row.cert.byte == 4);
     layout_cancel(l);
@@ -655,19 +662,20 @@ static void dense_eof(layout *l, piece_reserve *reserve)
     piece_snapshot_release(snapshot);
 }
 
-static void return_at_bottom(layout *l, piece_reserve *reserve, bool wrapped)
+static void return_at_bottom(layout *l, piece_reserve *reserve, uint32_t wrap)
 {
     static const uint8_t hard[] = "a\nb\nc\nd\ne\n";
     static const uint8_t soft[] = "abcdefghij\nk\n";
-    const uint8_t *bytes = wrapped ? soft : hard;
-    size_t n = wrapped ? sizeof soft - 1 : sizeof hard - 1;
-    uint64_t caret = wrapped ? 6 : 5;
+    bool soft_rows = wrap == 2;
+    const uint8_t *bytes = soft_rows ? soft : hard;
+    size_t n = soft_rows ? sizeof soft - 1 : sizeof hard - 1;
+    uint64_t caret = soft_rows ? 6 : 5;
     piece_tree *tree;
     piece_snapshot *snapshot;
     assert(piece_open_copy(reserve, bytes, n, &tree) == PIECE_OK);
     assert(piece_snapshot_take(tree, &snapshot) == PIECE_OK);
-    layout_input in = input_for(snapshot, wrapped ? 2 : 0, 0);
-    in.intent.key.buffer = wrapped ? 11 : 12;
+    layout_input in = input_for(snapshot, wrap, 0);
+    in.intent.key.buffer = 11 + wrap;
     in.intent.selection.caret = in.intent.selection.mark = 5;
     viewport_answer answer;
     layout_view view;
@@ -694,6 +702,115 @@ static void return_at_bottom(layout *l, piece_reserve *reserve, bool wrapped)
     assert(layout_present(l, &view));
     piece_snapshot_release(snapshot);
     piece_close(tree);
+}
+
+static void cold_page_and_partial_hit(layout *l, piece_reserve *reserve)
+{
+    static const uint8_t bytes[] = "abcdefghijklmnop";
+    piece_tree *tree;
+    piece_snapshot *snapshot;
+    assert(piece_open_copy(reserve, bytes, sizeof bytes - 1, &tree) == PIECE_OK);
+    assert(piece_snapshot_take(tree, &snapshot) == PIECE_OK);
+    piece_close(tree);
+    layout_input in = input_for(snapshot, 1, 8);
+    in.intent.key.buffer = 13;
+    in.intent.action = VIEWPORT_PAGE_UP;
+    in.intent.selection.caret = in.intent.selection.mark = 8;
+    viewport_answer answer;
+    layout_view view;
+    assert(layout_begin(l, &in) == LAYOUT_READY);
+    finish(l, 1, &answer, &view);
+    layout_meter m = layout_test_meter(l);
+    layout_row row;
+    assert(answer.top.byte == 5 && answer.selection.caret == 5);
+    assert(layout_row_at(&view, 0, &row) && row.cert.byte == 5 && row.cert.end == 6);
+    /* One staged line, an initial successor table, and at most one row
+     * per kept interval on each side of the caret (S4). */
+    assert(m.line_stages == 1 && m.staged_bytes == sizeof bytes - 1);
+    assert(m.probes <= m.staged_bytes + 1 && m.intervals <= 2 * view.rows - 1);
+    assert(layout_present(l, &view));
+
+    in.intent.action = VIEWPORT_RESTORE;
+    in.intent.origin.top = answer.top;
+    in.intent.origin.top.subrow_q8 = RENDER_Q8_ONE / 2;
+    in.geometry.height_px = 2;
+    ++in.intent.key.geometry;
+    ++in.intent.serial;
+    assert(layout_begin(l, &in) == LAYOUT_READY);
+    finish(l, 1, &answer, &view);
+    assert(view.rows == 3 && layout_present(l, &view));
+    uint64_t byte;
+    bool trailing;
+    assert(layout_hit_at(&view, view.key, 0, 0, &byte, &trailing) && byte == 5 && !trailing);
+    assert(layout_hit_at(&view, view.key, RENDER_Q8_ONE / 2, RENDER_Q8_ONE / 2, &byte, &trailing) &&
+           byte == 7 && trailing);
+    assert(layout_hit_at(&view, view.key, 0, 2 * RENDER_Q8_ONE - 1, &byte, &trailing) && byte == 7 &&
+           !trailing);
+    piece_snapshot_release(snapshot);
+}
+
+static void motion_matrix(layout *l, piece_reserve *reserve)
+{
+    /* The landed viewport action fixture, driven through piece and layout
+     * instead of viewport's flat evidence adapter. */
+    const uint8_t bytes[] = "  foo.bar \r\n12345\nxy\nfinal\n";
+    const struct {
+        viewport_action action;
+        uint64_t caret, mark, expected_caret, expected_mark;
+    } cases[] = {
+        {VIEWPORT_LEFT, 12, 12, 10, 10}, {VIEWPORT_RIGHT, 10, 10, 12, 12},
+        {VIEWPORT_WORD_LEFT, 10, 10, 6, 6}, {VIEWPORT_WORD_RIGHT, 0, 0, 5, 5},
+        {VIEWPORT_HOME, 4, 4, 2, 2}, {VIEWPORT_END, 4, 4, 10, 10},
+        {VIEWPORT_DOC_HOME, 10, 10, 0, 0}, {VIEWPORT_DOC_END, 4, 4, 27, 27},
+        {VIEWPORT_UP, 16, 16, 4, 4}, {VIEWPORT_DOWN, 4, 4, 16, 16},
+        {VIEWPORT_PAGE_DOWN, 4, 4, 25, 25}, {VIEWPORT_PAGE_UP, 25, 25, 4, 4},
+        {VIEWPORT_SELECT_WORD, 4, 4, 5, 2}, {VIEWPORT_SELECT_ALL, 4, 4, 27, 0},
+        {VIEWPORT_SELECT_LINE, 12, 3, 12, 0}, {VIEWPORT_SELECT_LINE, 12, 0, 18, 0}
+    };
+    piece_tree *tree;
+    piece_snapshot *snapshot;
+    assert(piece_open_copy(reserve, bytes, sizeof bytes - 1, &tree) == PIECE_OK);
+    assert(piece_snapshot_take(tree, &snapshot) == PIECE_OK);
+    piece_close(tree);
+    layout_input in = input_for(snapshot, 0, 0);
+    in.intent.key.buffer = 14;
+    viewport_answer answer;
+    layout_view view;
+    for (size_t i = 0; i < sizeof cases / sizeof *cases; ++i) {
+        in.intent.serial++;
+        in.intent.action = cases[i].action;
+        in.intent.origin.top.byte = cases[i].caret;
+        in.intent.selection = (viewport_selection){cases[i].caret, cases[i].mark, UINT64_MAX};
+        assert(layout_begin(l, &in) == LAYOUT_READY);
+        finish(l, 1, &answer, &view);
+        assert(answer.selection.caret == cases[i].expected_caret &&
+               answer.selection.mark == cases[i].expected_mark && !answer.top.visual_end);
+        layout_cancel(l);
+    }
+
+    in.geometry.height_px = 2;
+    in.intent.target = 14;
+    in.intent.origin.top = (viewport_anchor){0};
+    in.intent.selection = (viewport_selection){4, 2, 7};
+    in.intent.action = VIEWPORT_SEEK_BYTE;
+    assert(layout_begin(l, &in) == LAYOUT_READY);
+    finish(l, 1, &answer, &view);
+    assert(answer.top.byte == 12 && answer.top.subrow_q8 == 0);
+    assert(answer.selection.caret == 4 && answer.selection.mark == 2);
+    in.intent.action = VIEWPORT_REFLOW;
+    in.intent.origin.top.subrow_q8 = 3 * RENDER_Q8_ONE / 2;
+    assert(layout_begin(l, &in) == LAYOUT_READY);
+    finish(l, 1, &answer, &view);
+    assert(answer.top.byte == 12 && answer.top.subrow_q8 == RENDER_Q8_ONE / 2 &&
+           answer.selection.preferred_col == 7);
+    in.intent.action = VIEWPORT_SCROLL_Q8;
+    in.intent.origin.top.subrow_q8 = 0;
+    in.intent.pixels_q8 = 3 * RENDER_Q8_ONE / 2;
+    assert(layout_begin(l, &in) == LAYOUT_READY);
+    finish(l, 1, &answer, &view);
+    assert(answer.top.byte == 12 && answer.top.subrow_q8 == RENDER_Q8_ONE / 2);
+    layout_cancel(l);
+    piece_snapshot_release(snapshot);
 }
 
 int main(void)
@@ -728,10 +845,13 @@ int main(void)
     compare_flat(l, reserve, text, g, 0, g, 17); /* EOF on a grid. */
     free(text);
     motion_cases(l, reserve);
+    motion_matrix(l, reserve);
     repair_cases(l, reserve);
     paint_cases(l, reserve);
-    return_at_bottom(l, reserve, false);
-    return_at_bottom(l, reserve, true);
+    return_at_bottom(l, reserve, 0);
+    return_at_bottom(l, reserve, 2);
+    return_at_bottom(l, reserve, 8);
+    cold_page_and_partial_hit(l, reserve);
     partial_eof(l, reserve);
     late_rank(l, reserve);
     cancel_reader(l, reserve, &reader);

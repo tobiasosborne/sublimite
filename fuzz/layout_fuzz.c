@@ -30,7 +30,10 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         return 0;
     uint32_t cols = 1u + data[0] % 8u, rows = 1u + data[1] % 4u;
     size_t n = size - 6;
-    uint64_t off = data[2] % (n + 1), delete = data[3] % (n - off + 1);
+    uint64_t off = data[2] % (n + 1);
+    if (data[4] & 0x80)
+        off = n - off;
+    uint64_t delete = data[3] % (n - off + 1);
     bool wrap = (data[4] & 1) != 0;
     base_arena arena;
     work_pool reader;
@@ -61,20 +64,26 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     ASSERT(layout_present(incremental, &before));
     piece_snapshot_release(snapshot);
 
-    ASSERT(piece_replace(tree, off, delete, data + 5, 1) == PIECE_OK);
-    ASSERT(piece_snapshot_take(tree, &snapshot) == PIECE_OK);
-    in.source.snapshot = snapshot;
-    in.intent.key.text++;
-    in.intent.serial++;
-    in.intent.origin.top = a.top;
-    in.intent.origin.top.byte = viewport_rebase(a.top.byte, off, delete, 1, false);
-    in.intent.selection = (viewport_selection){off + 1, off + 1, UINT64_MAX};
-    in.intent.action = VIEWPORT_FOLLOW;
-    in.update = LAYOUT_EDIT;
-    in.change = (edit_change){off, delete, 1, 1};
-    ASSERT(layout_begin(incremental, &in) == LAYOUT_READY);
-    finish(incremental, 1 + data[4], &a, &one);
-    ASSERT(layout_present(incremental, &one));
+    for (uint64_t revision = 1; revision <= 2; ++revision) {
+        ASSERT(piece_replace(tree, off, delete, data + 5, 1) == PIECE_OK);
+        ASSERT(piece_snapshot_take(tree, &snapshot) == PIECE_OK);
+        in.source.snapshot = snapshot;
+        in.intent.key.text++;
+        in.intent.serial++;
+        in.intent.origin.top = a.top;
+        in.intent.origin.top.byte = viewport_rebase(a.top.byte, off, delete, 1, false);
+        in.intent.selection = (viewport_selection){off + 1, off + 1, UINT64_MAX};
+        in.intent.action = VIEWPORT_FOLLOW;
+        in.update = LAYOUT_EDIT;
+        in.change = (edit_change){off, delete, 1, revision};
+        ASSERT(layout_begin(incremental, &in) == LAYOUT_READY);
+        finish(incremental, 1 + data[4], &a, &one);
+        ASSERT(layout_present(incremental, &one));
+        if (revision == 1)
+            piece_snapshot_release(snapshot);
+        ++off;
+        delete = 0;
+    }
 
     /* Freeze the actual placement, then independently restore it. */
     in.intent.action = VIEWPORT_RESTORE;
