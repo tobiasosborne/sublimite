@@ -25,7 +25,18 @@ def back(l, first=b"", held=False):
     es, _ = l.listing(); print("   ", es)
     if es[0][1] == "UNRESOLVED": raise Bad("unsaved text is a draft for good: " + str(l.ask("STATUS", es[0][0])))
     if l.read(es[0][0]) != b"x" + first + b"alpha\n": raise Bad("wrong text")
-tests = {"quit_clean": lambda l: quits(l, typed=b""), "quit_typed": quits, "quit_edited_before": lambda l: quits(l, b"1"),
+def giving_up(l, shut):
+    """The controller cannot tidy up behind the direct save, because its directory is shut for a while."""
+    k, rest = l.ask("OPEN", l.f); l.o = int(rest[0]); time.sleep(.1); l.full.touch(); print("   SAVE", l.ask("SAVE"))
+    d = l.f.parent
+    if shut: d.chmod(0)
+    l.full.unlink()
+    for _ in range(12): k, st = l.ask("STATUS", l.o); time.sleep(.05)
+    print("   shut:", st); d.chmod(0o700); print("   ", l.ask("REPLACE", 0, 0, b"x")); time.sleep(1.5); print("   open:", l.ask("STATUS", l.o)[1])
+    restart(l); es, _ = l.listing(); print("   ", es)
+    if es[0][1] == "UNRESOLVED": raise Bad("unsaved text is a draft for good: " + str(l.ask("STATUS", es[0][0])))
+    if b"xalpha\n" not in [l.read(e[0]) for e in es if e[1] != "UNRESOLVED"]: raise Bad("text lost")
+tests = {"shut": lambda l: giving_up(l, True), "not_shut": lambda l: giving_up(l, False), "quit_clean": lambda l: quits(l, typed=b""), "quit_typed": quits, "quit_edited_before": lambda l: quits(l, b"1"),
          "quit_held": lambda l: quits(l, held=True), "quit_held_edited": lambda l: quits(l, b"1", held=True),
          "back": back, "back_edited_before": lambda l: back(l, b"1"), "back_held": lambda l: back(l, held=True)}
 bad = 0

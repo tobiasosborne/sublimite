@@ -177,6 +177,7 @@ class Life:
             if ts: n = f.with_name("new"); self.put(n, ts[0]["text"]); n.rename(f)
 
     def step(self):
+        if os.environ.get("REVIEW_FLAP") and self.r.random() < .06: self.flap()
         r = self.r.random(); t = self.texts.get(self.active)
         if self.full.exists() and (r < .05 or .65 <= r < .74 or not t): r = .87    # their answers wait for the disk
         if r < .05 or (not t and not self.full.exists()):
@@ -229,6 +230,8 @@ class Life:
             if self.r.random() < .4: self.outside()
             for _ in range(self.r.choice((0, 0, 1, 2))):
                 self.start(); self.id += 1; self.s.sendall(net(net(b"1") + net(b"LIST"))); time.sleep(self.r.random() * .02); self.p.kill(); self.p.wait(); self.s.close(); self.say("killed in the start")
+            if os.environ.get("REVIEW_FULL_START") and self.r.random() < .7:
+                if self.full_start(): return
             self.full.unlink(missing_ok=True)
             self.start(); self.back("a kill")
         else:
@@ -242,6 +245,73 @@ class Life:
             self.s.close(); self.full.unlink(missing_ok=True)
             if how == "a quit" and not any(t["dirty"] for t in self.texts.values()) and not self.drafts and self.journal.exists(): self.say("journal stays")
             self.start(); self.back(how)
+    def flap(self):
+        """The disk is full for a save, and then full and not full in turn, with a key at each."""
+        if not self.texts.get(self.active) or self.pending or self.full.exists(): return
+        self.full.touch(); self.say("flap"); self.save()
+        for i in range(self.r.choice((0, 1, 4, 9, 14))):
+            if self.full.exists(): self.full.unlink()
+            else: self.full.touch()
+            time.sleep(self.r.choice((0, 0, .001, .01, .04)))
+            if self.pending or self.r.random() < .3: self.ask("STATUS", self.active); continue
+            t = self.texts[self.active]; self.edit("REPLACE", b"." + t["text"], 0, 0, b".")
+        self.full.unlink(missing_ok=True)
+        for _ in range(400):
+            if not self.pending: break
+            self.ask("STATUS", self.active); time.sleep(.005)
+        else: raise Bad("an edit held by a flapping disk does not end with it")
+        for o, x in self.texts.items():
+            if x.pop("reread", False): x["text"] = self.read(o)
+        t = self.texts[self.active]
+        self.edit("REPLACE", b"after" + t["text"], 0, 0, b"after"); time.sleep(.08)     # an idle moment for the copy
+
+    def full_start(self):
+        """A start while the journal's disk is full, some keys and saves there, and an end or room again. True: it goes on."""
+        self.full.touch(); self.start(); self.say("a start on a full disk"); time.sleep(self.r.choice((0, .002, .02, .1)))
+        self.s.settimeout(.6)
+        try: self.ask("STATUS", 1); hears = True
+        except Bad as e:        # the stream answers nobody before every file that was reopened has its record
+            if "no answer" not in str(e): raise
+            hears = False; self.waits = getattr(self, "waits", 0) + 1; self.say("  the stream waits")
+        self.s.settimeout(20)
+        for _ in range(self.r.randrange(5) if hears else 0):
+            if self.r.random() < .6:
+                before = {f: (self.version(f), f.read_bytes()) for f in (self.root / "work").iterdir()}
+                k, rest = self.ask("SAVE"); self.say("  SAVE", k, rest[:4])
+                after = {f: (self.version(f), f.read_bytes()) for f in (self.root / "work").iterdir()}
+                changed = [f for f in after if before.get(f, (None,))[0] != after[f][0]]
+                if k != "SAVED":
+                    if changed: raise Bad(f"{k}, and {changed} changed")
+                    if rest[1] in (b"ERR_CHANGED", b"OTHER_DEPENDENT"):     # it told of every version there is
+                        for t in self.texts.values(): t["known"] = self.version(t["path"]) if t["path"] else None
+                    continue
+                t = self.texts.get(int(rest[0]))
+                if len(changed) != 1: raise Bad(f"SAVED, and {changed} changed")
+                f = changed[0]
+                if not t: raise Bad(f"SAVED a text that nobody had: {rest}")
+                if after[f][1] not in (t["text"], t["maybe"]) and not t.get("blind"): raise Bad(f"SAVED, but {f} has {after[f][1][:60]!r} and not {t['text'][:60]!r}")
+                if f in before and str(f) == t["path"] and before[f][0] != t["known"] and before[f][1] != t["text"] and not t.get("mid"):
+                    raise Bad(f"{f}: replaced a version it had not told of: {before[f][0]} {t['known']}")
+                t["dirty"], t["known"], t["origin"] = False, after[f][0], after[f][0]
+            else:
+                k, rest = self.ask("REPLACE", 0, 0, b"@"); self.say("  REPLACE", k, rest[:3])
+                if k == "APPLY": raise Bad("an edit applied while the journal takes nothing")
+        how = self.r.choice(("kill", "kill", "quit", "hang up", "room") if hears else ("kill", "room")); self.say("  then", how)
+        if how == "room":
+            self.full.unlink()
+            for _ in range(3): self.ask("STATUS", 1); time.sleep(.02)
+            self.back("room after a start on a full disk")
+            if self.texts: self.active = 0; self.switch()   # LIST may name another one than keys go to: standin.py
+            return True
+        if how == "quit":
+            k, _ = self.ask("QUIT"); self.say("  QUIT", k)
+            if k == "CLOSED_SESSION":
+                self.p.wait(20); self.s.close(); return False
+        if how == "hang up":
+            self.s.close()
+            try: self.p.wait(5)
+            except subprocess.TimeoutExpired: self.say("  it stays")
+        self.p.kill(); self.p.wait(); self.s.close(); return False
     def switch(self):
         o = self.r.choice(list(self.texts)); k, rest = self.ask("SWITCH", o); self.say("SWITCH", o, k)
         if k == "SELECTED" or k == "SUSPENDED": self.active = o
