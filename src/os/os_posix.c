@@ -125,6 +125,13 @@ void os_sleep_ns(uint64_t ns)
 static void *thread_main(void *arg)
 {
     os_thread *t = arg;
+    sigset_t pipe_signal;
+    int rc = sigemptyset(&pipe_signal);
+    ASSERT(rc == 0);
+    rc = sigaddset(&pipe_signal, SIGPIPE);
+    ASSERT(rc == 0);
+    rc = pthread_sigmask(SIG_BLOCK, &pipe_signal, NULL);
+    ASSERT(rc == 0);
     t->fn(t->arg);
     return NULL;
 }
@@ -642,7 +649,11 @@ static int capture_spawn(const char *const argv[], int stdout_fd, pid_t *pid)
         err = posix_spawnattr_init(&attrs);
         if (!err) {
             err = posix_spawnattr_setpgroup(&attrs, 0);
-            if (!err) err = posix_spawnattr_setflags(&attrs, POSIX_SPAWN_SETPGROUP);
+            /* os threads block SIGPIPE. The child starts with nothing blocked. */
+            sigset_t none;
+            sigemptyset(&none);
+            if (!err) err = posix_spawnattr_setsigmask(&attrs, &none);
+            if (!err) err = posix_spawnattr_setflags(&attrs, POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGMASK);
             if (!err) {
                 struct sigaction action = {.sa_handler = SIG_DFL};
                 sigemptyset(&action.sa_mask);
@@ -1345,6 +1356,14 @@ os_err os_stream_peer_uid(const os_stream *s, uint32_t *uid)
     *uid = (uint32_t)cred.uid;
     return OS_OK;
 }
+void os_socket_abort(int fd)
+{
+    int saved = errno;
+    int rc;
+    RETRY(rc, shutdown(fd, SHUT_RDWR));
+    errno = saved;
+}
+
 void os_stream_close(os_stream *s)
 {
     if (s->fd >= 0) close_quiet(s->fd);

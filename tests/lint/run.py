@@ -27,6 +27,8 @@ CASES = (
     ('app-transitive', (1, L5_X11), (0,)),
     ('intra-layer', (1, 'src/x11/probe.c: error: [intra-layer] x11 (L3) reaches "src/wayland/wayland.h" '
                         '(wayland, L3): wayland is not below x11 in INTRA_RULES'), (0,)),
+    ('l5-factory', (1, 'src/app/probe.c: error: [forbidden] app (L5) reaches '
+                       '"src/plat_factory/private.h" (plat_factory, L3): L5 may not reach backend headers'), (0,)),
     ('c-shim', (0,), (1, C_FILE.format('tests/probe_test.c', 'tests/../bench/../src/os/probe.c'))),
     ('fuzz-shim', (0,), (1, C_FILE.format('fuzz/probe_fuzz.c', 'fuzz/../src/os/probe.c'))),
     ('missing-dep', (1, 'src/os/probe.c: error: missing dependency file build/rel/src/os/probe.d'), (0,)),
@@ -92,10 +94,41 @@ def run_case(name, verdicts):
         return passed
 
 
+def factory_symbols():
+    with tempfile.TemporaryDirectory(prefix='factory-symbols-') as tmp:
+        root = Path(tmp)
+        layers = subprocess.check_output(
+            ['make', '-s', '-j1', 'print-layer-map'], cwd=ROOT, text=True,
+            env={k: v for k, v in os.environ.items() if k not in ('MAKEFLAGS', 'MFLAGS', 'MAKEOVERRIDES')}
+        ).split()
+        if 'L3:plat_factory' not in layers:
+            layers.append('L3:plat_factory')
+        archive = root / 'factory.a'
+        obj = root / 'probe.o'
+        for symbol, module, expected in (('plat_open', 'plat_factory', 0),
+                                         ('plat_window', 'plat_factory', 1),
+                                         ('plat_open', 'x11', 1)):
+            subprocess.run(['cc', '-xc', '-c', '-o', obj, '-'],
+                           input=f'void {symbol}(void) {{}}\n', text=True, check=True)
+            subprocess.run(['ar', 'rcs', archive, obj], check=True)
+            result = subprocess.run(
+                [sys.executable, ROOT / 'tools/check_symbols.py', '--module-map', *layers,
+                 '--layer-libs', 'libgfx_plat.a', '--archive', '3', archive, f'src/{module}/probe.o'],
+                cwd=ROOT, capture_output=True, text=True, check=False)
+            diag = (f'{archive}(src/{module}/probe.o): error: [prefix] {module} defines '
+                    f'{symbol} without its own prefix')
+            if result.returncode != expected or diagnostics(result.stdout + result.stderr) != ((diag,) if expected else ()):
+                print(f'factory-symbols: FAIL {module}/{symbol}, expected exit {expected}, got {result.returncode}')
+                print(result.stdout + result.stderr, end='')
+                return False
+    print('factory-symbols: only plat_factory owns plat_open and its other symbols require the module prefix')
+    return True
+
+
 def main():
     passed = sum(run_case(name, (dag, no_c)) for name, dag, no_c in CASES)
     print(f'lint fixtures: {passed}/{len(CASES)} passed')
-    return int(passed != len(CASES))
+    return int(not factory_symbols() or passed != len(CASES))
 
 
 if __name__ == '__main__':

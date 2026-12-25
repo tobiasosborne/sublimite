@@ -9,6 +9,7 @@ L0_MODS := os base trace work ipc
 L1_MODS := scan utf8 indent piece undo find
 L2_MODS := file journal savectl edit
 L3_MODS := plat x11 wayland render raster gl font
+L3_MODS += plat_factory
 L4_MODS := viewport layout tabs minimap findui fif hl cmd config dnd
 L5_MODS := app
 

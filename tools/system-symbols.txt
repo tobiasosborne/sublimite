@@ -128,6 +128,7 @@ posix_spawnattr_destroy os # release child process-group attributes
 posix_spawnattr_init   os # initialize child process-group attributes
 posix_spawnattr_setflags os # request isolated process-group creation
 posix_spawnattr_setpgroup os # isolate the child helper from the editor's group
+posix_spawnattr_setsigmask os # start the child with no signal blocked
 waitid                 os # observe child exit without releasing its PID
 waitpid                os # reap the reserved child before returning
 
@@ -163,6 +164,120 @@ __libc_malloc base # glibc allocation beneath the Law-2 interposer
 __libc_realloc base # glibc allocation beneath the Law-2 interposer
 __cpu_indicator_init base # compiler runtime CPU capability initialization (process-global)
 __cpu_model base # compiler runtime CPU feature bits (process-global)
+
+strstr                 * # find a substring in a caller-owned string
+
+# os: interruptible native socket ownership and worker signal masks.
+pthread_sigmask os # block SIGPIPE on os-created threads before the entry point
+shutdown os # interrupt a pinned socket without releasing the descriptor
+sigaddset os # select SIGPIPE for the worker mask
+
+# x11: window owner and its XCB/XKB protocol boundary.
+free x11 # release C heap replies, errors and events allocated by XCB
+hypot x11 # norm of the donor physical-size DPI calculation
+strtod x11 # parse bounded Xft.dpi resource values
+xcb_change_property x11 # XCB window owner protocol request, event or reply
+xcb_change_window_attributes x11 # XCB window owner protocol request, event or reply
+xcb_close_font x11 # XCB window owner protocol request, event or reply
+xcb_connect x11 # XCB window owner protocol request, event or reply
+xcb_connection_has_error x11 # XCB window owner protocol request, event or reply
+xcb_create_colormap_checked x11 # XCB window owner protocol request, event or reply
+xcb_create_gc_checked x11 # XCB window owner protocol request, event or reply
+xcb_create_glyph_cursor_checked x11 # XCB window owner protocol request, event or reply
+xcb_create_pixmap_checked x11 # XCB window owner protocol request, event or reply
+xcb_create_window_checked x11 # XCB window owner protocol request, event or reply
+xcb_delete_property x11 # XCB window owner protocol request, event or reply
+xcb_discard_reply x11 # XCB window owner protocol request, event or reply
+xcb_disconnect x11 # XCB window owner protocol request, event or reply
+xcb_flush x11 # XCB window owner protocol request, event or reply
+xcb_free_gc x11 # XCB window owner protocol request, event or reply
+xcb_free_pixmap x11 # XCB window owner protocol request, event or reply
+xcb_generate_id x11 # XCB window owner protocol request, event or reply
+xcb_get_extension_data x11 # XCB window owner protocol request, event or reply
+xcb_get_file_descriptor x11 # XCB window owner protocol request, event or reply
+xcb_get_maximum_request_length x11 # XCB window owner protocol request, event or reply
+xcb_get_property x11 # XCB window owner protocol request, event or reply
+xcb_get_property_reply x11 # XCB window owner protocol request, event or reply
+xcb_get_property_value x11 # XCB window owner protocol request, event or reply
+xcb_get_property_value_length x11 # XCB window owner protocol request, event or reply
+xcb_get_setup x11 # XCB window owner protocol request, event or reply
+xcb_intern_atom x11 # XCB window owner protocol request, event or reply
+xcb_intern_atom_reply x11 # XCB window owner protocol request, event or reply
+xcb_map_window x11 # XCB window owner protocol request, event or reply
+xcb_open_font_checked x11 # XCB window owner protocol request, event or reply
+xcb_poll_for_event x11 # XCB window owner protocol request, event or reply
+xcb_poll_for_reply x11 # XCB window owner protocol request, event or reply
+xcb_put_image_checked x11 # XCB window owner protocol request, event or reply
+xcb_query_extension x11 # XCB window owner protocol request, event or reply
+xcb_query_extension_reply x11 # XCB window owner protocol request, event or reply
+xcb_randr_get_crtc_info x11 # RandR output dimensions, modes and surface notifications
+xcb_randr_get_crtc_info_reply x11 # RandR output dimensions, modes and surface notifications
+xcb_randr_get_output_info x11 # RandR output dimensions, modes and surface notifications
+xcb_randr_get_output_info_reply x11 # RandR output dimensions, modes and surface notifications
+xcb_randr_get_output_primary x11 # RandR output dimensions, modes and surface notifications
+xcb_randr_get_output_primary_reply x11 # RandR output dimensions, modes and surface notifications
+xcb_randr_get_screen_resources_current x11 # RandR output dimensions, modes and surface notifications
+xcb_randr_get_screen_resources_current_modes x11 # RandR output dimensions, modes and surface notifications
+xcb_randr_get_screen_resources_current_modes_length x11 # RandR output dimensions, modes and surface notifications
+xcb_randr_get_screen_resources_current_outputs x11 # RandR output dimensions, modes and surface notifications
+xcb_randr_get_screen_resources_current_outputs_length x11 # RandR output dimensions, modes and surface notifications
+xcb_randr_get_screen_resources_current_reply x11 # RandR output dimensions, modes and surface notifications
+xcb_randr_id x11 # RandR output dimensions, modes and surface notifications
+xcb_randr_query_version x11 # RandR output dimensions, modes and surface notifications
+xcb_randr_query_version_reply x11 # RandR output dimensions, modes and surface notifications
+xcb_randr_select_input x11 # RandR output dimensions, modes and surface notifications
+xcb_render_create_cursor_checked x11 # Render cursor picture and ARGB format
+xcb_render_create_picture_checked x11 # Render cursor picture and ARGB format
+xcb_render_free_picture x11 # Render cursor picture and ARGB format
+xcb_render_id x11 # Render cursor picture and ARGB format
+xcb_render_pictdepth_next x11 # inspect matching Render visuals by screen
+xcb_render_pictdepth_visuals_iterator x11 # locate the window visual for the ARGB format
+xcb_render_pictforminfo_next x11 # Render cursor picture and ARGB format
+xcb_render_pictscreen_depths_iterator x11 # inspect matching Render visuals by screen
+xcb_render_pictscreen_next x11 # select the configured X screen's Render formats
+xcb_render_pictvisual_next x11 # locate the window visual for the ARGB format
+xcb_render_query_pict_formats x11 # Render cursor picture and ARGB format
+xcb_render_query_pict_formats_formats_iterator x11 # Render cursor picture and ARGB format
+xcb_render_query_pict_formats_reply x11 # Render cursor picture and ARGB format
+xcb_render_query_pict_formats_screens_iterator x11 # select the configured X screen's Render formats
+xcb_render_query_version x11 # Render cursor picture and ARGB format
+xcb_render_query_version_reply x11 # Render cursor picture and ARGB format
+xcb_request_check x11 # XCB window owner protocol request, event or reply
+xcb_screen_next x11 # XCB window owner protocol request, event or reply
+xcb_send_event x11 # XCB window owner protocol request, event or reply
+xcb_send_request x11 # XCB window owner protocol request, event or reply
+xcb_setup_roots_iterator x11 # XCB window owner protocol request, event or reply
+xcb_wait_for_reply x11 # XCB window owner protocol request, event or reply
+xcb_xkb_per_client_flags x11 # subscribe to core keyboard changes and select detectable repeat
+xcb_xkb_per_client_flags_reply x11 # subscribe to core keyboard changes and select detectable repeat
+xcb_xkb_select_events_checked x11 # subscribe to core keyboard changes and select detectable repeat
+xkb_compose_state_feed x11 # XKB core keyboard protocol, key translation or local compose
+xkb_compose_state_get_one_sym x11 # XKB core keyboard protocol, key translation or local compose
+xkb_compose_state_get_status x11 # XKB core keyboard protocol, key translation or local compose
+xkb_compose_state_get_utf8 x11 # XKB core keyboard protocol, key translation or local compose
+xkb_compose_state_new x11 # XKB core keyboard protocol, key translation or local compose
+xkb_compose_state_reset x11 # XKB core keyboard protocol, key translation or local compose
+xkb_compose_state_unref x11 # XKB core keyboard protocol, key translation or local compose
+xkb_compose_table_new_from_locale x11 # XKB core keyboard protocol, key translation or local compose
+xkb_compose_table_unref x11 # XKB core keyboard protocol, key translation or local compose
+xkb_context_new x11 # XKB core keyboard protocol, key translation or local compose
+xkb_context_unref x11 # XKB core keyboard protocol, key translation or local compose
+xkb_keymap_key_repeats x11 # XKB core keyboard protocol, key translation or local compose
+xkb_keymap_mod_get_index x11 # XKB core keyboard protocol, key translation or local compose
+xkb_keymap_unref x11 # XKB core keyboard protocol, key translation or local compose
+xkb_state_key_get_one_sym x11 # XKB core keyboard protocol, key translation or local compose
+xkb_state_key_get_utf8 x11 # XKB core keyboard protocol, key translation or local compose
+xkb_state_mod_index_is_active x11 # XKB core keyboard protocol, key translation or local compose
+xkb_state_new x11 # XKB core keyboard protocol, key translation or local compose
+xkb_state_serialize_layout x11 # XKB core keyboard protocol, key translation or local compose
+xkb_state_serialize_mods x11 # XKB core keyboard protocol, key translation or local compose
+xkb_state_unref x11 # XKB core keyboard protocol, key translation or local compose
+xkb_state_update_key x11 # XKB core keyboard protocol, key translation or local compose
+xkb_state_update_mask x11 # XKB core keyboard protocol, key translation or local compose
+xkb_x11_get_core_keyboard_device_id x11 # XKB core keyboard protocol, key translation or local compose
+xkb_x11_keymap_new_from_device x11 # XKB core keyboard protocol, key translation or local compose
+xkb_x11_setup_xkb_extension x11 # XKB core keyboard protocol, key translation or local compose
+
 # font: bounded donor outline unwinding and ordinary math/string operations.
 __longjmp_chk font # fortified unwind to the current thread's outline boundary
 __memmove_chk font # fortified GSUB lookup and glyph-array shifts
