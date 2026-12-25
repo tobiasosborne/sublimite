@@ -151,3 +151,6 @@ From the root of the tree, after `make all` and with `build/preview_run_fault.so
 
 `REVIEW_SHOTS` names a directory for the pictures, `REVIEW_EXE` another binary. They use Xvfb on :160 to :164 and
 `/dev/shm`, and belong to no lane.
+
+Since the fix round `full_start.py` and `brief_full.py` are cases of `check-run` (`full_start`, `full_start_left`,
+`full_start_file`, `full_once`) and of `app_session_test` (`full_start`, `full_for_one_save`), and the scripts are gone.

@@ -26,6 +26,60 @@ journal_err __wrap_journal_recover(journal **out, const char *path, work_pool *p
     return journal_recover_within(out, path, pool, reserve, limit, recovery);
 }
 
+/* How often a text is asked for by value, and when the journal's worker reads
+ * it: in the order of the requests, each when it is let. */
+static bool texts_asked;
+journal_err __real_journal_checkpoint_request(journal *j, uint64_t id, piece_snapshot *text, journal_checkpoint_goal goal,
+                                              const journal_target *target, piece_validate_fn validate, void *ctx,
+                                              journal_request **out);
+journal_err __wrap_journal_checkpoint_request(journal *j, uint64_t id, piece_snapshot *text, journal_checkpoint_goal goal,
+                                              const journal_target *target, piece_validate_fn validate, void *ctx,
+                                              journal_request **out);
+journal_err __wrap_journal_checkpoint_request(journal *j, uint64_t id, piece_snapshot *text, journal_checkpoint_goal goal,
+                                              const journal_target *target, piece_validate_fn validate, void *ctx,
+                                              journal_request **out)
+{
+    texts_asked = true;
+    journal_err e = __real_journal_checkpoint_request(j, id, text, goal, target, validate, ctx, out);
+    if (e == JOURNAL_OK) atomic_fetch_add(&app_script_shared->checkpoints, 1);
+    return e;
+}
+
+/* The writer has two kinds of jobs, barriers and reads. Before the first
+ * request for a text there are only barriers, which tells the two apart; a
+ * scenario that holds the reads has had a barrier by then. A read that has to
+ * wait goes behind the other jobs: the only worker is not held. */
+#define JOURNAL_JOB UINT32_C(0x4a524e4c)    /* writer.c's own mark on them */
+static void (*journal_barrier)(work_ctx *);
+static struct { void *arg; void (*fn)(work_ctx *); _Atomic uint64_t at; } journal_reads[256];
+static void in_turn(work_ctx *w)
+{
+    size_t i = 0;
+    while (journal_reads[i].arg != w->arg) i++;
+    if (atomic_load(&app_script_shared->hold_reads) &&
+        atomic_load(&app_script_shared->reads_free) < atomic_load(&journal_reads[i].at)) {
+        (void)usleep(200);
+        if (work_continue(w)) return;
+    }
+    journal_reads[i].fn(w);
+}
+work_handle __real_work_submit(work_pool *p, work_job job);
+work_handle __wrap_work_submit(work_pool *p, work_job job);
+work_handle __wrap_work_submit(work_pool *p, work_job job)
+{
+    if (job.generation != JOURNAL_JOB) return __real_work_submit(p, job);
+    if (!texts_asked) journal_barrier = job.fn;
+    if (!atomic_load(&app_script_shared->hold_reads) || job.fn == journal_barrier) return __real_work_submit(p, job);
+    size_t i = 0;
+    while (journal_reads[i].arg && journal_reads[i].arg != job.arg) i++;
+    if (!journal_barrier || i + 1u >= sizeof journal_reads / sizeof *journal_reads) _exit(97);
+    journal_reads[i].arg = job.arg;
+    journal_reads[i].fn = job.fn;
+    atomic_store(&journal_reads[i].at, atomic_fetch_add(&app_script_shared->reads, 1) + 1);
+    job.fn = in_turn;
+    return __real_work_submit(p, job);
+}
+
 journal_err __real_journal_reconcile(journal *j);
 journal_err __wrap_journal_reconcile(journal *j);
 journal_err __wrap_journal_reconcile(journal *j)

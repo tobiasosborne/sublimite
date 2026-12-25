@@ -164,7 +164,7 @@ static void control(app_buffer *b)
     if (m.saved_id != b->ctl_saved) {
         b->ctl_saved = m.saved_id;
         a->moved = true;
-        if (b->apart) return;
+        if (b->apart) return;   /* its news is about the file before ours */
         b->saved_id = m.saved_id;
         if (!m.saved_id && b->edit) edit_save_boundary(b->edit, EDIT_SAVE_FORGOTTEN);
     }

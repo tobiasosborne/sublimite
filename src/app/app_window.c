@@ -95,9 +95,12 @@ typedef enum window_shows {
     SHOWS_NOTHING,      /* yet: a file is being opened */
     SHOWS_TEXT,
     SHOWS_DRAFT,        /* an empty page: unsaved text that cannot be rebuilt */
-    SHOWS_CHECK         /* an empty page: recovery reads a file */
+    SHOWS_CHECK,        /* an empty page: recovery reads a file */
+    SHOWS_STUCK         /* an empty page: no text is there, and the journal lets none open */
 } window_shows;
-#define CHECK_OWNER UINT64_MAX      /* the page's of SHOWS_CHECK; the journal gives no such one */
+/* The pages' of SHOWS_CHECK and SHOWS_STUCK; the journal gives no such ones. */
+#define CHECK_OWNER UINT64_MAX
+#define STUCK_OWNER (UINT64_MAX - 1u)
 
 typedef enum window_quit {
     QUIT_NONE,
@@ -359,7 +362,8 @@ static window_shows shows(const app_window *w)
     journal_checking c;
     if (a->session == SESSION_RECOVERING) return app_session_checking(a, &c) ? SHOWS_CHECK : SHOWS_NOTHING;
     if (live(w)) return SHOWS_TEXT;
-    return a->active_state == ACTIVE_BUFFER && app_buffer_draft(a->active) ? SHOWS_DRAFT : SHOWS_NOTHING;
+    if (a->active_state == ACTIVE_BUFFER && app_buffer_draft(a->active)) return SHOWS_DRAFT;
+    return a->session == SESSION_SERVING && app_journal_down(a) ? SHOWS_STUCK : SHOWS_NOTHING;
 }
 
 static uint64_t shown_owner(const app_window *w)
@@ -369,15 +373,21 @@ static uint64_t shown_owner(const app_window *w)
     case SHOWS_TEXT:
     case SHOWS_DRAFT: return w->a->active->owner;
     case SHOWS_CHECK: return CHECK_OWNER;
+    case SHOWS_STUCK: return STUCK_OWNER;
     }
     return 0;
 }
+
+/* An empty page that stands for no text of the user's. */
+static bool blank(const app_window *w) { return w->owner == CHECK_OWNER || w->owner == STUCK_OWNER; }
 
 static const char *status_message(const app_window *w)
 {
     if (w->message) return w->message;
     const app_buffer *b = live(w);
-    if (!b) return w->owner == CHECK_OWNER ? w->progress : draft_message(w->a->active);
+    if (!b && w->owner == CHECK_OWNER) return w->progress;
+    if (!b && w->owner == STUCK_OWNER) return "The crash journal cannot be written, so no file can be opened now";
+    if (!b) return draft_message(w->a->active);
     if (journal_state(w->a->log) != JOURNAL_HEALTHY)
         return "The crash journal cannot be written: typing is refused, saving still works";
     if (b->save == APP_SAVE_RUNNING) return "Saving";
@@ -688,7 +698,7 @@ static void greet(app_window *w, const app_buffer *b)
 {
     if (b->beside) say(w, SAYS_BESIDE);
     else if (b->next && b->next->beside && strcmp(b->next->binding.path, b->binding.path) == 0) say(w, SAYS_BEHIND);
-    else if (b->kept && !b->looked_at) say(w, SAYS_BACK);
+    else if (b->kept && !b->looked_at && !app_journal_down(w->a)) say(w, SAYS_BACK);   /* else the row says that */
 }
 
 /* The window turns to another text, or to a page. */
@@ -697,7 +707,8 @@ static void adopt(app_window *w)
     uint64_t owner = shown_owner(w);
     if (!owner || w->owner == owner) return;
     app_buffer *b = live(w), *old = app_buffer_find(w->a, w->owner);
-    if (old && w->owner != CHECK_OWNER) {
+    if (w->owner == STUCK_OWNER && w->message) say(w, NULL);
+    if (old && !blank(w)) {
         old->scrolled = w->view;
         old->preferred = w->preferred;
         old->looked_at = true;
@@ -705,7 +716,8 @@ static void adopt(app_window *w)
     edit_boundary at = { .snapshot = w->page_text };
     if (b) edit_read(b->edit, &at);
     const piece_view *v = piece_snapshot_view(at.snapshot);
-    const char *path = owner == CHECK_OWNER ? w->path : w->a->active->binding.path;
+    const char *path = owner == CHECK_OWNER || (owner == STUCK_OWNER && !w->a->active) ? w->path
+                     : owner == STUCK_OWNER ? w->a->active->open_path : w->a->active->binding.path;
     tabs_view unused;
     if (tabs_count(w->tabs)) (void)tabs_close(w->tabs, 0, &unused);
     (void)tabs_open(w->tabs, owner, NULL, 0, false, (tabs_view){ 0 }, &unused);
@@ -859,7 +871,7 @@ static void quit(app_window *w, bool discard)
             (void)join(w->text, sizeof w->text, (const char *const[]){ "Unsaved changes in ", decimal(left, n),
                        " texts. Ctrl+Enter discards them and closes" }, 3);
             question = w->text;
-        } else if (b && app_buffer_unsaved(b)) {
+        } else if (b && app_buffer_needs_image(b)) {
             question = "Unsaved changes. Ctrl+Enter discards them and closes, Ctrl+S saves";
         }
         w->asked_of = left;
@@ -988,14 +1000,12 @@ static app_buffer *ready(const app_window *w)
     return b;
 }
 
-/* What no ready() text means for an event: every wait there ends by itself,
- * but an open that the journal cannot record. A draft's page has no use for
- * it. */
+/* What no ready() text means for an event. An empty page that is up has no use
+ * for it; every other wait ends by itself. */
 static window_run waits(const app_window *w)
 {
-    journal_condition log = journal_state(w->a->log);
-    if (shows(w) == SHOWS_DRAFT && shown_owner(w) == w->owner) return RUN_DONE;
-    return live(w) || log == JOURNAL_HEALTHY || log == JOURNAL_RECOVERING ? RUN_AGAIN : RUN_DONE;
+    window_shows is = shows(w);
+    return (is == SHOWS_DRAFT || is == SHOWS_STUCK) && shown_owner(w) == w->owner ? RUN_DONE : RUN_AGAIN;
 }
 
 /* The keys that mean something on a draft's page. */
@@ -1060,7 +1070,11 @@ static window_run key(app_window *w, const plat_event *e)
     if (c.id == CMD_QUIT) return leave(w);
     if (shows(w) == SHOWS_DRAFT) return on_draft(w, c.id);
     app_buffer *b = ready(w);
-    if (!b) return waits(w);
+    if (!b) {
+        window_run r = waits(w);
+        if (r == RUN_DONE) say(w, "No text is open: that key did nothing");
+        return r;
+    }
     w->quit = QUIT_NONE;
     if (w->message) say(w, NULL);
     measure_key(w, e->t0_ns);
@@ -1282,7 +1296,7 @@ static layout_result begin(app_window *w, app_buffer *b)
 {
     edit_boundary at = { .snapshot = w->page_text };
     if (b) edit_read(b->edit, &at);
-    bool modified = b ? app_buffer_unsaved(b) : w->owner != CHECK_OWNER;
+    bool modified = b ? app_buffer_unsaved(b) : !blank(w);
     char of[DECIMAL], n[DECIMAL];
     (void)join(w->which, sizeof w->which, (const char *const[]){ decimal(w->places.at, of), "/",
                decimal(w->places.count, n) }, 3);
@@ -1496,7 +1510,7 @@ static void services(app_window *w)
 static void title(app_window *w)
 {
     const app_buffer *b = live(w);
-    bool marked = b ? app_buffer_unsaved(b) : w->owner != CHECK_OWNER;
+    bool marked = b ? app_buffer_unsaved(b) : !blank(w);
     window_title want = w->lost ? w->ask != ASK_NONE ? TITLE_ASKS : TITLE_LOST
                                 : marked ? TITLE_MARKED : TITLE_PLAIN;
     if (want == w->titled && (want != TITLE_ASKS || w->title_asks == w->asks)) return;

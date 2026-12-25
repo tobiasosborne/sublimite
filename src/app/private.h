@@ -143,7 +143,8 @@ struct app_buffer {
     bool marked;                /* edit holds the cutoff of ctl's save */
     bool settled;               /* ctl's save has ended; edit has not heard */
     unsigned resolves;          /* taken by the transaction being ended */
-    bool apart;                 /* saved without ctl, which knows an older file */
+    bool apart;                 /* saved without ctl: what it says of the saved text is about an
+                                 * older file, until a save of its own or another controller */
     bool emptied;               /* the text was given up and is gone */
     bool leans;                 /* recovery of the text needs its file as it was */
     cover_step cover;
@@ -411,6 +412,12 @@ app_buffer *app_buffer_new(app *a);     /* the last one; NULL at capacity */
 bool app_buffer_draft(const app_buffer *b);
 /* Text that is in no file. */
 bool app_buffer_unsaved(const app_buffer *b);
+/* The one rule for what only the image holds: text of the user's that is in
+ * no file and not given up. One that the last run left counts from the moment
+ * it is read, whatever step its open is at. The end of the session keeps the
+ * image for these texts and names no others in its last TABS; a quit asks
+ * about those of them that are open, and only its answer gives them up. */
+bool app_buffer_needs_image(const app_buffer *b);
 /* A second start's file. It opens behind the text shown, which stays usable,
  * and comes to the front when it is there. */
 app_result app_buffers_hand(app *a, const char *path);
@@ -419,7 +426,7 @@ app_result app_buffers_hand(app *a, const char *path);
 bool app_buffers_turn(app *a, bool back);
 typedef struct app_places {
     size_t at, count;           /* the active one, from 1, or 0; texts and drafts */
-    size_t unsaved, drafts;
+    size_t unsaved, drafts;     /* open ones that need the image, and drafts */
 } app_places;
 app_places app_buffers_places(const app *a);
 /* The recovered entries are in place; asked are this start's own. */

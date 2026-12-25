@@ -322,11 +322,15 @@ static bool inked(const picture *p, int row, int col)
 #define DAMAGED "The crash journal was damaged. A copy is kept: session.journal"
 #define NO_OPEN "secret.txt was not opened: "
 #define NEWS_NO_FILE "No longer a regular file, nothing replaced"
+#define NOT_WRITTEN "The crash journal cannot be written: typing is refused, saving still works"
+#define NOT_MADE "That change was not made: the crash journal cannot be written. Saving still works"
+#define NO_FILE "The crash journal cannot be written, so no file can be opened now"
+#define NO_KEY "No text is open: that key did nothing"
 static const char *const says_what[] = { "Saved", "Not saved: ", ASK_REPLACE, ASK_DISCARD, ASK_PROTECTED, ASK_BOTH,
                                          WIDEN, NEWS_AGAIN, NEWS_CHANGED, NEWS_PROTECTED, NEWS_DELETED, NEWS_NO_FILE,
                                          "Font size 12 pt", "Font size 11 pt", "font size 11 pt", BACK_AGAIN, HAS_BESIDE,
                                          IS_BESIDE, ASK_BOTH_TEXTS, ASK_CLOSE, HAS_DRAFT, LINKED, BLOCKED, BLOCKED_UNSAVED, DAMAGED,
-                                         NO_OPEN, "one.txt: Saved" };
+                                         NO_OPEN, "one.txt: Saved", NOT_WRITTEN, NOT_MADE, NO_FILE, NO_KEY };
 #define FIRST_SAID 1    /* the row of the first */
 static const char *const ask_replace = ASK_REPLACE, *const ask_protected = ASK_PROTECTED,
                   *const ask_both = ASK_BOTH, *const ask_discard = ASK_DISCARD;
@@ -390,7 +394,7 @@ static bool says(const char *message) { return says_row(said_in(message), (int)s
 /* first, a newline and the messages. */
 static const char *file_of(const char *first)
 {
-    static char text[4][2000];
+    static char text[4][4000];
     static int turn;
     char *t = text[turn++ % 4];
     int n = snprintf(t, sizeof text[0], "%s\n", first);
@@ -2678,6 +2682,201 @@ static void full_disk(void)
     (void)unlink(in_root("full-disk"));
 }
 
+static void full_flag(bool up)
+{
+    if (up) put(in_root("full-disk"), "", 0);
+    else CHECK(unlink(in_root("full-disk")) == 0);
+}
+
+/* A start with unsaved text to bring back while the journal takes nothing:
+ * the text is there, the row says why it takes no letter, and only the answer
+ * to the question gives it up. */
+static void full_start(void)
+{
+    const char *path = in_root("full-start.txt"), *const args[] = { path, NULL };
+    put_text(path, file_of(""));
+    start(args);
+    key('a');
+    WAIT_FOR(shows_caret(0, 1));
+    (void)usleep(1500000);      /* (P) the caret goes with the barrier, after 1 s */
+    killed();
+    full_flag(true);
+    start_at(args, 1);
+    WAIT_FOR(says(NOT_WRITTEN) && title_marked());
+    key('b');
+    WAIT_FOR(says(NOT_MADE));
+    linger();
+    CHECK(shows_caret(0, 1));
+    close_button();
+    WAIT_FOR(says(ASK_DISCARD));
+    linger();
+    killed();
+    full_flag(false);
+    start_at(args, 1);
+    WAIT_FOR(says(BACK_AGAIN));
+    chord(CTRL, 0, 's');
+    WAIT_FOR(holds_text(path, file_of("a")));
+    WAIT_FOR(!title_marked());
+    key('c');
+    WAIT_FOR(shows_caret(0, 2));
+    killed();
+    full_flag(true);
+    start_at(args, 2);
+    WAIT_FOR(says(NOT_WRITTEN));
+    quit_discard();
+    full_flag(false);
+    CHECK(holds_text(path, file_of("a")));
+}
+
+/* The same start, left at once whatever it shows: the text comes back. */
+static void full_start_left(void)
+{
+    const char *path = in_root("left.txt"), *const args[] = { path, NULL };
+    int status = 0;
+    put_text(path, file_of(""));
+    start(args);
+    key('a');
+    WAIT_FOR(shows_caret(0, 1));
+    (void)usleep(1500000);
+    killed();
+    full_flag(true);
+    launch(args);
+    (void)usleep(1000000);
+    key('z');
+    chord(CTRL, 0, 'q');
+    (void)usleep(1000000);
+    bool runs = alive(&status);
+    CHECK(journals() == 1);
+    if (runs) killed();
+    full_flag(false);
+    start_at(args, 1);
+    WAIT_FOR(says(BACK_AGAIN) && title_marked());
+    quit_discard();
+}
+
+/* What needs a record of its own cannot be opened then. A text that is there
+ * is shown in its place, and an empty page says why when there is none. */
+static void full_start_file(void)
+{
+    const char *path = in_root("needs.txt"), *lost = in_root("unsaved.txt"), *const args[] = { path, NULL },
+               *const first[] = { lost, NULL };
+    put_text(path, file_of(""));
+    put_text(lost, file_of(""));
+    start(args);
+    linger();
+    picture p = look();
+    learn(&p, said_in(NO_FILE), (int)strlen(NO_FILE));
+    killed();
+    full_flag(true);
+    launch(args);
+    WAIT_FOR((p = look(), says_learnt(&p, (int)strlen(NO_FILE))) && strstr(title(), "needs.txt") && !title_marked());
+    uint64_t row = status_hash();
+    key('x');
+    WAIT_FOR(status_hash() != row);
+    linger();
+    full_flag(false);
+    key('y');                   /* its turn finds the room: the file opens and takes it */
+    WAIT_FOR(shows_caret(0, 1) && title_marked());
+    quit_discard();
+
+    start(first);
+    key('a');
+    WAIT_FOR(shows_caret(0, 1));
+    (void)usleep(1500000);
+    killed();
+    full_flag(true);
+    start_at(args, 1);
+    WAIT_FOR(says(NOT_WRITTEN) && title_marked() && strstr(title(), "unsaved.txt"));
+    full_flag(false);
+    key(RIGHT);
+    linger();
+    chord(CTRL, 0, PAGE_DOWN);
+    WAIT_FOR(strstr(title(), "needs.txt") && !title_marked());
+    quit_discard();
+}
+
+static off_t journal_size(void)
+{
+    struct stat st;
+    CHECK(stat(in_root("data/sublimite-v2/session.journal"), &st) == 0);
+    return st.st_size;
+}
+
+/* The disk is full for one Ctrl+S and has room again. What is typed after it
+ * comes back after a kill, nothing is written while nobody types, and the
+ * editor ends. */
+static void full_once(void)
+{
+    const char *path = in_root("once.txt"), *const args[] = { path, NULL };
+    for (int before = 0; before < 2; before++) {
+        int at = before;
+        put_text(path, file_of(""));
+        start(args);
+        if (before) key('q');
+        WAIT_FOR(shows_caret(0, at));
+        (void)usleep(1500000);
+        full_flag(true);
+        chord(CTRL, 0, 's');
+        WAIT_FOR(says("Saved"));
+        full_flag(false);
+        key(RIGHT);
+        linger();
+        key(LEFT);
+        linger();
+        for (const char *k = "xyz"; *k; k++) key((uint32_t)*k);
+        WAIT_FOR(shows_caret(0, at + 3));
+        (void)usleep(1500000);
+        off_t size = journal_size();
+        (void)usleep(1000000);
+        CHECK(journal_size() == size);
+        killed();
+        start_at(args, at + 3);
+        WAIT_FOR(says(BACK_AGAIN) && title_marked());
+        if (before) quit_discard();
+        else {
+            chord(CTRL, 0, 's');
+            WAIT_FOR(holds_text(path, file_of("xyz")));
+            quit(0);
+        }
+    }
+}
+
+/* The last sync of the session waits for a slow disk: the window is gone, the
+ * program is not, and it neither spins nor gives the end up. A barrier that
+ * was due does not wake it. */
+static void last_sync(void)
+{
+    const char *path = in_root("last.txt"), *const args[] = { path, NULL };
+    for (int kept = 0; kept < 2; kept++) {
+        int status;
+        put(path, "text\n", 5);
+        start(args);
+        key('a');
+        WAIT_FOR(shows_caret(0, 1));
+        (void)usleep(1500000);          /* past the barrier behind the key */
+        put(in_root("hold-sync"), "", 0);
+        key('b');
+        WAIT_FOR(shows_caret(0, 2));
+        uint64_t row = status_hash();
+        chord(CTRL, 0, 'q');
+        WAIT_FOR(status_hash() != row);
+        linger();
+        answer(ENTER);
+        WAIT_FOR(!find());
+        (void)usleep(1200000);          /* the barrier of the b would be due */
+        CHECK(alive(&status) && journals() == 1);
+        uint64_t before = ticks();
+        (void)usleep(1000000);
+        uint64_t spent = ticks() - before;
+        (void)printf("the last sync on a slow disk: %llu ticks of 100 in 1 s\n", (unsigned long long)spent);
+        CHECK(spent <= 1 && alive(&status) && journals() == 1);     /* (P) as in idle */
+        if (kept) put(in_root("fail-sync"), "", 0);     /* and it fails: the end comes all the same */
+        CHECK(unlink(in_root("hold-sync")) == 0);
+        CHECK(ended() == 0 && journals() == 0 && holds(path, "text\n", 5));
+        if (kept) CHECK(unlink(in_root("fail-sync")) == 0);
+    }
+}
+
 /* Another program cuts a mapped file short: its text can neither be shown nor
  * saved. The title says so, nothing spins, and the window still closes. */
 static void cut_short(void)
@@ -3027,7 +3226,8 @@ int main(int argc, char **argv)
     static const struct { const char *name; void (*run)(void); bool alone; } cases[] = {
         CASE(private_display), CASE(edit_save_quit), CASE(wrong_bytes), CASE(failed_sync), CASE(crash), CASE(server_hangs),
         CASE(two_texts), CASE(close_one), CASE(newer_file), CASE(new_after_kill), CASE(blocked), CASE(saves_apart), CASE(damaged), CASE(draft), CASE(draft_question), CASE(checking), CASE(no_answer), CASE(hard_link),
-        CASE(early_resize), CASE(small_sizes), CASE(unseen), CASE(waiting), CASE(full_disk),
+        CASE(early_resize), CASE(small_sizes), CASE(unseen), CASE(waiting), CASE(full_disk), CASE(full_start), CASE(full_start_left),
+        CASE(full_start_file), CASE(full_once), CASE(last_sync),
         CASE(replace_asks), CASE(write_protected), CASE(font_sizes), CASE(discard_asks), CASE(double_quit), CASE(double_save),
         CASE(held_quit), CASE(held_save), CASE(questions), CASE(question_replaced), CASE(early_answer), CASE(narrow_question),
         CASE(unmapped_question), CASE(small_question),

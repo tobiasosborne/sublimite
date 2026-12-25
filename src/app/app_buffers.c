@@ -57,6 +57,21 @@ bool app_buffer_unsaved(const app_buffer *b)
     return app_buffer_editing(b) || (edit_read(b->edit, &at), at.content_id != b->saved_id);
 }
 
+bool app_buffer_needs_image(const app_buffer *b)
+{
+    edit_boundary at;
+    if (b->discarded) return false;
+    switch (b->state) {
+    case BUF_CLOSING: return false;
+    case BUF_OPENING: return b->kept;
+    case BUF_LIVE: break;
+    }
+    if (!app_buffer_unsaved(b)) return false;
+    /* An empty text without a file is nothing, unless a change of it is held. */
+    return b->binding.path[0] || app_buffer_editing(b) ||
+           (edit_read(b->edit, &at), piece_length(piece_snapshot_view(at.snapshot)) != 0);
+}
+
 /* An open that can still end well, or a text to be kept. */
 static bool open_stands(const app_buffer *b)
 {
@@ -121,6 +136,19 @@ app_result app_buffers_select(app *a, uint64_t owner)
 
 static bool reachable(const app_buffer *b) { return b->state == BUF_LIVE || app_buffer_draft(b); }
 
+/* An open needs records. While the journal takes none, a text or else a draft
+ * that is there stands in for the file; that one opens later, behind it. */
+static void stand_in(app *a)
+{
+    if (a->session != SESSION_SERVING || !app_journal_down(a) || a->active_state != ACTIVE_BUFFER ||
+        reachable(a->active)) return;
+    app_buffer *b = a->first;
+    while (b && b->state != BUF_LIVE) b = b->next;
+    if (!b)
+        for (b = a->first; b && !app_buffer_draft(b);) b = b->next;
+    if (b) activate(a, b);
+}
+
 bool app_buffers_turn(app *a, bool back)
 {
     app_buffer *from = a->active ? a->active : a->first, *b = from;
@@ -142,7 +170,7 @@ app_places app_buffers_places(const app *a)
         p.count++;
         if (b == a->active) p.at = p.count;
         p.drafts += b->state != BUF_LIVE;
-        p.unsaved += app_buffer_unsaved(b);
+        p.unsaved += b->state == BUF_LIVE && app_buffer_needs_image(b);
     }
     return p;
 }
@@ -822,8 +850,10 @@ static void open_service(app_buffer *b)
             b->why = why;
             b->open = OPEN_DRAFT;
         } else {
+            /* The journal has it already and TABS adds nothing, so that it is
+             * there also when no record can be written. */
             b->open = OPEN_LISTED;
-            b->listed = a->tabs_wanted;
+            b->listed = 0;
         }
         return;
     case OPEN_DRAFT: return;
@@ -1006,5 +1036,6 @@ void app_buffers_service(app *a)
         case BUF_CLOSING: close_service(b); break;
         }
     }
+    stand_in(a);
     if (!a->running) maintain(a);
 }

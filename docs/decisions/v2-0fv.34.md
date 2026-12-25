@@ -50,6 +50,10 @@ Compaction waits for rotation (v2-0fv.30). The preview (v2-g1m) is described at 
 * **Cover.** A text whose file no longer brings it back (another program changed it, or a direct save) is written into
   the journal by value before its file is replaced. Up to 64 KiB (G, `JOURNAL_SELF_CONTAINED_LIMIT`): an image cannot be
   rotated yet, so a larger one would only fill it. A larger text is saved without cover.
+  The cover waits until the controller rests, and brings a stopped one to rest. A controller between two rests asks for
+  checkpoints too, and in the journal the newer request revokes the older: after one Ctrl+S on a full disk the two
+  revoked each other without end, and nothing typed later was kept (landing review, finding 2). `full_for_one_save`
+  forces that order.
 * **Dependents are refused** (`OTHER_DEPENDENT`, naming the owner): a save whose rename takes the file that another text
   still reads. That file is the inode of the text's own mapping, because a recovered text has no `source` and a saved one
   is bound to a newer inode than it reads. Asked at admission, in the fence and before a direct save. A text being closed
@@ -66,7 +70,9 @@ Compaction waits for rotation (v2-0fv.30). The preview (v2-g1m) is described at 
   records are missing. The app proves the file by itself (`SAVE_PROVE`): the inode that the fence was told, the length
   and the CRC of the whole admitted text, through `file_temp_recover`. Without the proof the file is looked at anew.
 * **Without a journal a save still works**: `SAVE_DIRECT` is `file_save_write`, with the same look and answers. The
-  controller is then `apart` (it does not know the installed version) and is replaced at the next save.
+  controller is then `apart` (it does not know the installed version) and is replaced at the next save. The flag has one
+  meaning: what such a controller says of the saved text is about the older file. Its phase does not tell that, since it
+  comes to rest and only then may report the older text lost; without the flag a saved text turns unsaved.
   A kill before the journal works again loses nothing: the next start finds the file's bytes equal. Undo in such a text
   still names the replaced file; after more typing a kill can leave it a draft. The move into RAM ends that road.
 * **`app_save_controllers` runs before everything that waits**, once a turn: a controller that stops signals nobody.
@@ -92,7 +98,8 @@ Compaction waits for rotation (v2-0fv.30). The preview (v2-g1m) is described at 
   | unsaved, and its file holds another version now | the start rule, below |
   | cannot be rebuilt | a draft: in the journal and in TABS, with the reason, and it can only be discarded |
 
-  An empty text without a file has no end: it is dropped.
+  An empty text without a file has no end: it is dropped. A `kept` text is open as soon as it can be read: the journal
+  has it already, so that no new record has to come first, and a full disk cannot keep it from the user.
 * **The start rule** (advisor, 2026-12-25; it replaces section 3 of v2-savectl-without-journal.md). A text that is there,
   by value or begun empty, while the target is not the recorded version (inode, size, mtime): the bytes are compared on
   a worker. *Equal*: the text is in the file, which is read as a clean one. *Different*: the file itself is opened and
@@ -117,8 +124,10 @@ Compaction waits for rotation (v2-0fv.30). The preview (v2-g1m) is described at 
 * **Damage is told, not repaired.** `EVIDENCE DAMAGED name` on the stream. The copy that recovery made stays until the
   parent or the window has been told (`app_session_told`); a session that ends before it is ABANDONED, so the next
   start tells it again.
-* **The end keeps the image only for a draft or an unsaved, not discarded, non-empty text**, and the last TABS name only
-  those. Otherwise it is removed. This is narrower than the contract's QUIT, which keeps the order of all.
+* **One rule says which texts need the image**, `app_buffer_needs_image`: text of the user's that is in no file and not
+  given up. A text or draft that the last run left counts from the moment it is read, whatever step its open is at; when
+  in doubt the image stays. What the end keeps, what the last TABS names and what a quit asks about follow from it, and
+  nothing else decides about them. When no text needs it the image is removed. This is narrower than the contract's QUIT, which keeps the order of all.
 * **A full image** (`journal` refuses with LIMIT): the edit is refused and says so; saving and quitting work.
 * **Known remainder**: a kill between a save's temporary file and its rename leaves `.name.sublimite-v2-*.tmp` beside the
   user's file. No record names it, so no start may remove it.
@@ -152,11 +161,16 @@ Compaction waits for rotation (v2-0fv.30). The preview (v2-g1m) is described at 
   draft after its question. It never ends the program: after the last text comes an empty one.
 * **Quitting asks once, for all**, with the number of unsaved texts. The answer covers exactly that number: when it
   changes, the question is withdrawn. Drafts, and texts still on their way from the journal, are not asked about and stay
-  in the image; nobody has seen them, so nobody can have given them up.
+  in the image; nobody has seen them, so nobody can have given them up. An untitled text that is empty again needs no
+  image and is not asked about either.
 * **A page is an empty text of the window's own**, without caret and position: for a draft, whose reason the row gives, and
   while recovery reads a file ("Checking NAME for unsaved text: 120 of 500 MB"). Keys pressed on a draft's page do
   nothing, but switching, closing and quitting. Keys pressed while recovery reads wait for the text; Ctrl+Q ends at
   once and leaves the image as it was.
+* **A start while the journal takes nothing** shows what is there: a text of the last run, with the reason in the row
+  instead of "is back". A file needs records to open. Until it can, an open text or else a draft stands in for it, and
+  with neither an empty page says why (`SHOWS_STUCK`). A key there is refused in the row. A key whose own turn finds
+  room again waits for the file and goes into it.
 * **What the last run left is said once**: at the first look at a text that it is back, or stands beside its file; then,
   each as the row becomes free, that the journal was damaged (with the copy's name; recovery hears that it was told when
   a presented frame had it) and that there is a draft.

@@ -809,6 +809,113 @@ static void newer_after_save(void)
     }
 }
 
+/* ---- the journal's disk is full for a while ---- */
+
+/* A start with text to bring back and no room for a record of its own: the
+ * text is there, takes no change, and leaving does not cost it. */
+static void full_start(void)
+{
+    client c;
+    client_paths(&c, "full-start");
+    const char *a = client_file(&c, "a.txt");
+    file_put(a, "alpha\n", 6);
+    client_start(&c);
+    uint64_t o = open_path(&c, a);
+    type(&c, "1");
+    quiet();
+    client_kill(&c);
+    gate(&script->torn_appends, 1000000);
+    client_start(&c);
+    CHECK(dirty(&c, o));        /* LIST names what is written, and nothing is */
+    text_is(&c, o, "1alpha\n");
+    (void)hear(&c, ask(&c, "TYPE %s", "2"), "REFUSED");
+    text_is(&c, o, "1alpha\n");
+    (void)hear(&c, ask(&c, "QUIT"), "SUSPENDED");
+    client_kill(&c);
+    CHECK(there(&c));
+    gate(&script->torn_appends, 0);
+    client_start(&c);
+    CHECK(only(&c, a) == o && dirty(&c, o));
+    text_is(&c, o, "1alpha\n");
+    saves(&c);
+    CHECK(file_is(a, "1alpha\n", 7));
+    client_quit(&c);
+    CHECK(!there(&c));
+}
+
+/* The disk fills under a save, which goes to the file without the journal,
+ * and has room again. The controller then protects the text it knew, and the
+ * application covers the one it has: neither may revoke the other for good.
+ * The order is forced: the controller is stopped in the barrier of its record
+ * until the cover could ask, and the journal, which reads a text for each
+ * request, reads none before the controller has asked as well, and then one
+ * at a time, each when every answer to the last one is in. */
+static void full_for_one_save(void)
+{
+    enum { TURNS = 40 };
+    for (int typed = 0; typed < 2; typed++) {
+        client c;
+        client_paths(&c, typed ? "full-once-typed" : "full-once-clean");
+        const char *a = client_file(&c, "a.txt"), *want = typed ? "1alpha\n" : "alpha\n";
+        file_put(a, "alpha\n", 6);
+        client_start(&c);
+        uint64_t o = open_path(&c, a);
+        saves(&c);
+        if (typed) type(&c, "1");
+        quiet();
+        gate(&script->torn_appends, 1000000);
+        uint64_t id = ask(&c, "SAVE");
+        reply r;
+        bool ended;
+        do {
+            CHECK(hear_within(&c, &r, CLIENT_PATIENCE_MS) && r.id == id);
+            ended = strcmp(r.kind, "ADMITTED") != 0;
+            CHECK(!ended || !strcmp(r.kind, "SAVED"));
+            reply_free(&r);
+        } while (!ended);
+        CHECK(file_is(a, want, strlen(want)) && !dirty(&c, o));
+        atomic_store(&script->reads, 0);
+        atomic_store(&script->reads_free, 0);
+        gate(&script->hold_reads, 1);
+        uint64_t barriers = atomic_load(&script->sync_waiting), let = 0;
+        gate(&script->hold_sync, 1);
+        gate(&script->torn_appends, 0);
+        CHECK(!dirty(&c, o));   /* its turn finds the room */
+        until(&script->sync_waiting, barriers + 1);
+        quiet();
+        uint64_t asked = atomic_load(&script->checkpoints);
+        gate(&script->hold_sync, 0);
+        until(&script->checkpoints, asked + 1);
+        type(&c, "2");
+        for (quiet(); atomic_load(&script->reads) > let && let < TURNS; quiet()) atomic_store(&script->reads_free, ++let);
+        asked = atomic_load(&script->checkpoints) - asked;
+        (void)fprintf(stderr, "  %s: %llu reads, %llu more requests\n", typed ? "typed" : "clean", (unsigned long long)let,
+                      (unsigned long long)asked);
+        CHECK(let < TURNS);     /* (P) a request each, and what one retry adds, is far below */
+        gate(&script->hold_reads, 0);
+        /* The file has the text before the 2, whatever the controller says of the older one. Behind a letter the
+         * undo finds no mark of the save: the controller had it, and its own save failed. */
+        (void)hear(&c, ask(&c, "UNDO"), "APPLY");
+        CHECK(typed || !dirty(&c, o));
+        type(&c, "3");
+        /* Nobody types any more: one barrier, then nothing is written. */
+        (void)usleep(1500000);  /* (P) app_session's BARRIER_DELAY_NS is 1 s */
+        quiet();
+        uint64_t written = atomic_load(&script->appends);
+        (void)usleep(1500000);
+        CHECK(atomic_load(&script->appends) == written);
+        client_restart(&c);
+        char back[16];
+        (void)snprintf(back, sizeof back, "%salpha\n", typed ? "13" : "3");
+        o = only(&c, a);
+        CHECK(dirty(&c, o));
+        text_is(&c, o, back);
+        saves(&c);
+        client_quit(&c);
+        CHECK(!there(&c) && file_is(a, back, strlen(back)));
+    }
+}
+
 int main(int argc, char **argv)
 {
     static const struct { const char *name; void (*run)(void); } tests[] = {
@@ -818,7 +925,8 @@ int main(int argc, char **argv)
         { "refused_start", refused_start }, { "second_start", second_start },
         { "equal_bytes", equal_bytes }, { "newer_file", newer_file }, { "name_taken", name_taken },
         { "no_room_beside", no_room_beside }, { "beside_given_up", beside_given_up }, { "file_gone", file_gone },
-        { "newer_after_save", newer_after_save },
+        { "newer_after_save", newer_after_save }, { "full_start", full_start },
+        { "full_for_one_save", full_for_one_save },
     };
     app_script_map();
     for (size_t i = 0; i < sizeof tests / sizeof *tests; i++) {

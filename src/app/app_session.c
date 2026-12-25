@@ -244,15 +244,16 @@ static bool uncovered(const app_buffer *b)
     return !piece_view_backing(v) && piece_length(v) <= JOURNAL_SELF_CONTAINED_LIMIT;
 }
 
-/* The binding of a text whose save is under way is that save's. */
-static bool cover_may_start(const app_buffer *b)
+/* The binding of a text whose save is under way is that save's. A controller
+ * between two rests asks for checkpoints of its own, and the newer request
+ * revokes the older: with both at it neither is ever written. One that a
+ * failure stopped is brought to rest first. */
+static bool cover_may_start(app_buffer *b)
 {
     const app *a = b->a;
     if (journal_state(a->log) != JOURNAL_HEALTHY || app_buffer_editing(b)) return false;
     if (a->saving.b == b && a->saving.step != SAVE_COVER) return false;
-    if (b->apart || !b->ctl) return true;
-    savectl_phase p = savectl_get_model(b->ctl).phase;
-    return p == SAVECTL_IDLE_CLEAN || p == SAVECTL_IDLE_CHANGED;
+    return app_save_settle(b).status == APP_OK;
 }
 
 static void cover_end(app_buffer *b)
@@ -407,18 +408,11 @@ static bool settled(app *a)
     return true;
 }
 
-/* What the next start is to bring back: the drafts, and every text that is
- * neither in a file nor given up. */
 static void keep_or_omit(app *a)
 {
     for (app_buffer *b = a->first; b; b = b->next) {
-        edit_boundary at;
-        bool empty = !b->binding.path[0] && b->edit &&
-                     (edit_read(b->edit, &at), piece_length(piece_snapshot_view(at.snapshot)) == 0);
-        bool kept = app_buffer_draft(b) || (b->state != BUF_CLOSING && b->kept && !b->edit) ||
-                    (b->state == BUF_LIVE && app_buffer_unsaved(b) && !b->discarded && !empty);
-        b->omitted = !kept;
-        a->keep_image |= kept;
+        b->omitted = !app_buffer_needs_image(b);
+        a->keep_image |= !b->omitted;
     }
 }
 

@@ -18,6 +18,8 @@ typedef struct app_script {
     _Atomic int hold_turn;      /* the UI thread waits before its next turn while set */
     _Atomic int hold_rename;    /* a save waits before its rename while set */
     _Atomic int hold_temp;      /* a save's written text waits before its sync */
+    _Atomic int hold_reads;     /* the journal's reads of a text take turns while set: */
+    _Atomic uint64_t reads_free;    /* that many may go on */
     _Atomic int full_files;     /* no room for a saved text while set; the journal has its own */
     _Atomic int fail_dir_sync;  /* that many */
     _Atomic uint64_t unreadable;    /* reads of a file at least as large fail, 0 for none */
@@ -28,6 +30,7 @@ typedef struct app_script {
     /* observations */
     _Atomic uint64_t turns, appends, syncs, sync_waiting, repairs;
     _Atomic uint64_t steps;     /* appends, syncs and renames, with those that died */
+    _Atomic uint64_t reads, checkpoints;    /* of texts by the journal: begun, and asked for */
     _Atomic uint64_t acquire_waiting, turn_waiting, rename_waiting, temp_waiting;
 } app_script;
 
