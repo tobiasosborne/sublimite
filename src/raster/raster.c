@@ -301,6 +301,8 @@ static bool raster_events(raster *r, bool queued)
         bool ok = raster_event(r, event);
         free(event);
         if (!ok) return false;
+        if (r->flight.issue_ns && os_now_ns() >= r->flight.issue_ns + RASTER_WATCHDOG_NS)
+            return false;
         if (atomic_load_explicit(&r->control, memory_order_relaxed) != RASTER_RUNNING) break;
     }
     return !xcb_connection_has_error(r->c);
@@ -387,7 +389,8 @@ static void raster_frame(raster *r, const render_packet *p)
     render_notice batch[3];
     unsigned count = 0;
     render_rc rc = RENDER_LOST;
-    if (id.epoch != r->failed_epoch) {
+    if (id.epoch != r->failed_epoch &&
+        atomic_load_explicit(&r->control, memory_order_acquire) == RASTER_RUNNING) {
         rc = r->c ? RENDER_OK : raster_connect(r);
         if (rc == RENDER_OK && p->sheet) rc = raster_bind(r, &p->binding, p->sheet);
         if (rc == RENDER_OK) rc = raster_consume(r, p);
@@ -415,7 +418,8 @@ static void raster_frame(raster *r, const render_packet *p)
 static void raster_owner(void *state)
 {
     raster *r = state;
-    render_rc rc = raster_connect(r);
+    render_rc rc = atomic_load_explicit(&r->control, memory_order_acquire) == RASTER_RUNNING ?
+        raster_connect(r) : RENDER_LOST;
     if (rc != RENDER_OK) raster_disconnect(r);
     atomic_store_explicit(&r->startup, rc, memory_order_release);
     os_wake_signal(r->port->ui_wake);
