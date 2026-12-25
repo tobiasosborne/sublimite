@@ -36,7 +36,7 @@ edit-core wip, the signed `savectl.h`); it is never landed itself. Each bead has
 | `t3/implement-x11-platform-window` 3bffca01 | X11 window (v2-4tr.3), in its one fix round, now on Opus: the Codex filter stopped Sol (`docs/briefs/W2-plat-window-sendback.md`). |
 | `t3/implement-journal-writer` 082af9cb | 2b-1 journal writer (v2-0fv.28), in its one fix round on local `t3/land-journal-writer` (`docs/briefs/L2-2b1-journal-writer-sendback.md`, A37). |
 | (no push yet) | Running from `t3/wave1-base`: edit-core finish (v2-4ht, `edit-core-finish.md`), savectl (v2-0fv.32, `L2-4-savectl.md`), minimal L5 (v2-0fv.34, `L5-minimal.md`). Running from v2: raster (v2-4tr.4), app_paint (v2-4tr.6, `W2-app-paint.md`, on top of font_async). |
-| `t3/implement-font-async` 7b89b661 | font_async (v2-4tr.2), finished and merged with v2, round 1 done: one MAJOR (more characters than slots never settle). Lanes were green at 7b89b661. Waits for the advisor's ruling on section R-C, then one fix and one re-check. |
+| `t3/implement-font-async` 7b89b661 | font_async (v2-4tr.2), finished and merged with v2, round 1 done: one MAJOR (more characters than slots never settle). Lanes were green at 7b89b661. In its one fix round (`docs/briefs/W2-font-async-sendback.md`, erratum in section R-C of the font spec). The trial gets 8,192 slots per bank, a setting. |
 | (not started) | Next in line when a slot frees: the thin slice of keys and commands (v2-4tr.7), ahead of 2b-2 (v2-0fv.29) once 2b-1's structures stop moving, clipboard (`W2-plat-clipboard.md`) when the window lands. |
 | `t3/implement-edit-core` dd58ba7 | edit-core's first pass, already merged into `t3/wave1-base`. |
 | `t3/journal-runtime` a94af15 | Journal runtime from before A28. A source of parts, not a base. |
@@ -44,7 +44,14 @@ edit-core wip, the signed `savectl.h`); it is never landed itself. Each bead has
 
 ## Open with the advisor
 
-- font_async: how R-C reads for a glyph that was composed but never shown, and how many slots the trial gets (recommended: protect it for `live_cells` lookups; 8,192).
+- Nothing.
+
+**What the orchestrator decides alone (advisor, 2026-12-25).** A signed text and a brief disagree, or code shows a signed text to
+be wrong, and no text can be lost: take your recommendation, fix the text in place, list it in the next report. Go to the
+advisor only for the crash-safety chain (file, journal, undo, edit, savectl, session), an item rejected after round 2, or
+something Tobias would notice in use or that changes scope.
+
+Decided this way, for the next report: nothing yet.
 
 ## Open for Tobias
 
