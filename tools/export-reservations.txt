@@ -166,3 +166,14 @@ tabs_step v2-4tr.5 # Ctrl+Tab and Ctrl+Shift+Tab.
 tabs_release v2-4tr.5 # The Ctrl release that ends the cycle.
 tabs_strip v2-4tr.5 # app_paint draws the strip row.
 tabs_hit v2-4tr.5 # L5 maps a pointer column to a tab.
+
+# Wave 2 window composition from the L5 application loop.
+app_paint_open v2-4tr.6 # Prepay one window's composition storage.
+app_paint_font_sources v2-4tr.6 # Wire the visible font rows and settlement callback.
+app_paint_identity v2-4tr.6 # Supply the renderer's persistent glyph directory.
+app_paint_bind v2-4tr.6 # Stage the surface and font after configure.
+app_paint_begin v2-4tr.6 # Supply the latest committed edit and viewport facts.
+app_paint_step v2-4tr.6 # Drive a window to submit.
+app_paint_step_all v2-4tr.6 # Step every window after a shared reader wake.
+app_paint_cancel v2-4tr.6 # Retire pending work before closing a window.
+app_paint_hit_at v2-4tr.6 # Resolve a window point against its accepted frame.
