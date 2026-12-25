@@ -73,13 +73,15 @@ static world *W;
 static char dir[160], journal_path[200], user_path[FILES][200];
 static bool trace;
 static uint32_t unattended;     /* the start found a save of theirs open, and the driver will not end it */
+static struct theirs { int o; uint64_t token; journal_cutoff *cutoff; } theirs[OWNERS]; /* or it will, before it does anything else */
+static unsigned theirs_n;
 
 enum { SEEN_START, SEEN_KILL, SEEN_LOSS, SEEN_QUIT, SEEN_ROTATED, SEEN_SUPERSEDED, SEEN_BLOCKED, SEEN_ROTATE_IO, SEEN_COPY,
        SEEN_UNRESOLVED, SEEN_SAVE, SEEN_CANCEL, SEEN_RANGE, SEEN_CHECKPOINT, SEEN_LIMIT, SEEN_TORN, SEEN_PARENT,
-       SEEN_NAME, SEEN_FOREIGN, SEEN_PENDING, SEEN_DAMAGED, SEEN_CLEAN, SEEN_FORGOTTEN, SEEN_REOPEN, SEEN_OLD_IMAGE, SEEN_N };
+       SEEN_NAME, SEEN_FOREIGN, SEEN_PENDING, SEEN_DAMAGED, SEEN_CLEAN, SEEN_FORGOTTEN, SEEN_REOPEN, SEEN_OLD_IMAGE, SEEN_ENDED, SEEN_LEFT, SEEN_N };
 static const char *seen_names[SEEN_N] = {"starts", "kills", "losses", "quits", "rotated", "superseded", "blocked", "rotate_io",
     "copies", "unresolved", "saves", "cancels", "ranges", "checkpoints", "limits", "torn", "parent_failed",
-    "name_unknown", "foreign", "pending", "damaged", "clean", "forgotten", "reopened", "old_image"};
+    "name_unknown", "foreign", "pending", "damaged", "clean", "forgotten", "reopened", "old_image", "ended", "left"};
 
 static uint32_t rnd(uint32_t below)
 {
@@ -1410,13 +1412,27 @@ static void start_session(work_pool *pool)
     W->durable = 0; /* a recovered tail may be page cache only */
     W->base = W->entries;
     for (int i = 0; i < LIVE; i++) L[i] = (live){.o = -1};
-    unattended = 0;
+    unattended = theirs_n = 0;
     int n = 0;
     for (size_t i = 0; i < S.buffers; i++) {
         found_buffer *b = &S.buffer[i];
         int o = (int)b->owner - 1;
         if (!have[o] || away[o]) {
-            if (b->pending) { journal_cutoff_release(b->pending); b->pending = NULL; unattended |= 1u << o; }
+            if (b->pending && rnd(2)) {
+                journal_save v = {0};
+                for (size_t c = 0; c < S.controls; c++) {
+                    journal_save u;
+                    if (S.control[c].buffer_id == b->owner && journal_save_decode(&S.control[c], &u) == JOURNAL_CODEC_OK &&
+                        u.phase == JOURNAL_SAVE_PREPARED) v = u;
+                }
+                CHECK(v.token, "a cutoff without its PREPARED");
+                theirs[theirs_n++] = (struct theirs){o, v.token, b->pending};
+            } else if (b->pending) {
+                journal_cutoff_release(b->pending);
+                unattended |= 1u << o;
+                W->seen[SEEN_LEFT]++;
+            }
+            b->pending = NULL;
             continue;
         }
         CHECK(n < LIVE, "driver: too many live");
@@ -1489,6 +1505,29 @@ static void known_origin(live *l)
  * unresolved one keeps its cutoff. */
 static void settle_pending(void)
 {
+    for (unsigned i = 0; i < theirs_n; i++) { /* a closed buffer: this record brings it back until the next TABS */
+        const struct theirs *t = &theirs[i];
+        uint8_t p[136 + 4096];
+        size_t n = 0;
+        bool gone;
+        const state *was = truth(t->o, W->entries, &gone);
+        static state back;
+        if (was) back = *was;
+        else memset(&back, 0, sizeof back);
+        back.any = back.open = true;
+        journal_save s = {.phase = JOURNAL_SAVE_CANCELLED, .token = t->token};
+        s.cancelled = (struct journal_save_cancelled){.outcome = JOURNAL_SAVE_CANCEL_PRIOR_TARGET};
+        REQUIRE(journal_save_encode(p, sizeof p, &n, &s) == JOURNAL_CODEC_OK);
+        *will(t->o, NULL) = back;
+        W->maybe = true;
+        journal_request *q = NULL;
+        while (!record(JOURNAL_REC_SAVE, (uint64_t)t->o + 1, p, n, &q)) { (void)mend(); pump(); }
+        landed(q);
+        journal_request_release(q);
+        journal_cutoff_release(t->cutoff);
+        say("%u: the open save of owner %d, closed, is cancelled", did(), t->o);
+        W->seen[SEEN_ENDED]++;
+    }
     for (int i = 0; i < LIVE; i++) {
         live *l = &L[i];
         if (l->o < 0 || l->step == S_NONE) continue;

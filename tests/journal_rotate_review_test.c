@@ -166,11 +166,134 @@ static void by_value(bool rotate)
 static void t_by_value_unrotated(void) { by_value(false); }
 static void t_by_value(void) { by_value(true); }
 
+/* The same, but the session still holds its barrier: closing waits for it, it
+ * never says durable while the directory is not synced, and once let go of
+ * nothing keeps the journal open. again: the directory works at last. */
+static void quit_held(bool again)
+{
+    place p = place_new();
+    session s;
+    session_start(&s, pool, reserve, p.path, 0);
+    uint64_t owner = rig_owner(&s.r);
+    settle(&s, owner);
+    journal_request *late = key(&s.r, owner, 0, 'a'), *q = NULL, *y = NULL;
+    parent_denied = true;
+    REQUIRE(journal_rotate(s.r.j, &q) == JOURNAL_OK);
+    while (journal_state(s.r.j) != JOURNAL_PARENT_PENDING) session_turn(&s);
+    REQUIRE(journal_sync(s.r.j, NULL, journal_request_result(late).position, &y) == JOURNAL_OK);
+    journal_request_release(q);
+    for (int turn = 0; turn < 40; turn++) {
+        REQUIRE(journal_close(s.r.j) == JOURNAL_WAIT);
+        REQUIRE(journal_request_result(y).status == JOURNAL_WAIT && journal_request_result(y).publication != JOURNAL_DURABLE);
+        REQUIRE(journal_request_result(late).publication == JOURNAL_VISIBLE);
+        (void)journal_reconcile(s.r.j);
+        session_turn(&s);
+        os_sleep_ns(100000);
+    }
+    if (again) {
+        while (journal_reconcile(s.r.j) != JOURNAL_IO) session_turn(&s);
+        parent_denied = false; /* no job runs now */
+        while (journal_state(s.r.j) != JOURNAL_HEALTHY) {
+            (void)journal_reconcile(s.r.j);
+            session_turn(&s);
+        }
+        REQUIRE(journal_request_result(y).publication == JOURNAL_DURABLE);
+    }
+    journal_request_release(late);
+    session_drop(&s);
+    for (int turn = 0; turn < 40; turn++) { /* the barrier alone holds it, too */
+        REQUIRE(journal_close(s.r.j) == JOURNAL_WAIT);
+        session_turn(&s);
+        os_sleep_ns(100000);
+    }
+    journal_request_release(y);
+    journal_err e = JOURNAL_WAIT;
+    for (int turn = 0; turn < 2000 && e != JOURNAL_OK; turn++) {
+        session_turn(&s);
+        os_sleep_ns(100000);
+        e = journal_close(s.r.j);
+    }
+    REQUIRE(e == JOURNAL_OK);
+    parent_denied = false;
+    session_start(&s, pool, reserve, p.path, 0);
+    REQUIRE(text_is(&s, owner, "a", 1));
+    session_close(&s);
+    place_remove(&p);
+}
+static void t_quit_held(void) { quit_held(false); }
+static void t_quit_held_again(void) { quit_held(true); }
+
+/* A file longer than its prefix, opened, has no CRC of its whole content.
+ * Saved elsewhere, and that place is away: the rotation writes the first file
+ * out, and must come to an end with it. */
+static void t_middle(void)
+{
+    place p = place_new();
+    session s;
+    static char big[10001];
+    memset(big, 'm', sizeof big - 1);
+    session_start(&s, pool, reserve, p.path, 0);
+    uint64_t owner = rig_owner(&s.r);
+    char first[256], second[256], away[256];
+    (void)snprintf(first, sizeof first, "%s", in_place(&p, "first"));
+    (void)snprintf(second, sizeof second, "%s", in_place(&p, "second"));
+    (void)snprintf(away, sizeof away, "%s", in_place(&p, "away"));
+    put_file(first, big, sizeof big - 1);
+    (void)submit_open(&s.r, owner, first, 7);
+    (void)save_all(&s.r, owner, 0, second, big, sizeof big - 1, 7);
+    settle(&s, owner);
+    REQUIRE(rename(second, away) == 0);
+    REQUIRE(rotated(&s).status == JOURNAL_OK);
+    session_close(&s);
+    REQUIRE(unlink(first) == 0);
+    session_start(&s, pool, reserve, p.path, 0);
+    REQUIRE(text_is(&s, owner, big, sizeof big - 1));
+    session_close(&s);
+    place_remove(&p);
+}
+
+/* The same redeclaration by the next process. It has the declaration that the
+ * journal handed to it, and the chmod came while no editor ran. */
+static void redeclare_start(bool rotate)
+{
+    place p = place_new();
+    session s;
+    session_start(&s, pool, reserve, p.path, 0);
+    uint64_t owner = rig_owner(&s.r);
+    const char *path = in_place(&p, "text");
+    put_file(path, "on disk", 7);
+    uint64_t key = submit_open(&s.r, owner, path, 7);
+    settle(&s, owner);
+    if (rotate) REQUIRE(rotated(&s).status == JOURNAL_OK);
+    session_close(&s);
+    change_mode(path);
+    session_start(&s, pool, reserve, p.path, 0);
+    REQUIRE(text_is(&s, owner, "on disk", 7));
+    journal_generation g;
+    const journal_frame *f = session_control(&s, 0, JOURNAL_REC_GENERATION);
+    REQUIRE(f && journal_generation_decode(f, &g) == JOURNAL_CODEC_OK && g.key == key);
+    submit_insert(&s.r, owner, 0, "x");
+    g.flags = JOURNAL_GENERATION_VALUE_ONLY;
+    (void)submit_generation(&s.r, &g);
+    REQUIRE(!journal_range_allowed(s.r.j, key));
+    settle(&s, owner);
+    session_close(&s);
+    session_start(&s, pool, reserve, p.path, 0);
+    REQUIRE(text_is(&s, owner, "xon disk", 8));
+    REQUIRE(!journal_range_allowed(s.r.j, key)); /* the flag reached the image */
+    session_close(&s);
+    place_remove(&p);
+}
+static void t_redeclare_start(void) { redeclare_start(false); }
+static void t_redeclare_start_rotated(void) { redeclare_start(true); }
+
 int main(int argc, char **argv)
 {
     static const struct { const char *name; void (*run)(void); } tests[] = {
         {"redeclare", t_redeclare}, {"minimum", t_minimum},
-        {"by_value_unrotated", t_by_value_unrotated}, {"by_value", t_by_value}, {"quit_with_barrier", t_quit_with_barrier}};
+        {"by_value_unrotated", t_by_value_unrotated}, {"by_value", t_by_value}, {"quit_with_barrier", t_quit_with_barrier},
+        {"quit_held", t_quit_held}, {"quit_held_again", t_quit_held_again}, {"middle", t_middle},
+        {"redeclare_start", t_redeclare_start},  {"redeclare_start_rotated", t_redeclare_start_rotated}};
     unsigned failed = 0;
     for (size_t i = 0; i < sizeof tests / sizeof *tests; i++) {
         if (argc > 1 && strcmp(argv[1], tests[i].name)) continue;

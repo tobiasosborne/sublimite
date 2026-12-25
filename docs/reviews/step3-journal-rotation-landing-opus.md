@@ -1,8 +1,11 @@
 # Journal rotation landing review (v2-0fv.30)
 
-Round 1, commit 65aa42cc on t3/journal-rotation. Reviewer: Opus, not the author.
+Reviewer: Opus, not the author.
 
-**Verdict: REJECT.** Three BLOCKERs, one MAJOR. Each has a failing test in `tests/journal_rotate_review_test.c`; the first
+**Round 2 (last look), commit 6324ab01: LAND.** All four findings are repaired at their cause. No new BLOCKER or MAJOR, two new
+MINORs and a NIT. See "Round 2" at the end.
+
+**Round 1, commit 65aa42cc: REJECT.** Three BLOCKERs, one MAJOR. Each has a failing test in `tests/journal_rotate_review_test.c`; the first
 one was found by the random driver `tests/journal_storm_test.c`.
 
 No product code calls `journal_rotate` yet, so the path in each case is that of the planned caller, the session (L5).
@@ -100,3 +103,89 @@ the logs that I kept). If the limit of 2 GiB was meant to include memory, I exce
 - `emit_file`: the CRC over the bytes read. `journal_recovery_fetch` already checks the identity after every read.
 - `keep_keys`: keeping declarations that no carried record needs. Callers must handle SOURCE for a forgotten key anyway, and
   the storm runs clean without it (1,000 seeds).
+
+# Round 2
+
+Commit 6324ab01 on t3/journal-rotation. `src/journal` is the same there as in 189ae3c5. **Verdict: LAND.**
+
+## The four findings
+
+All my cases of round 1 pass. For each finding I put a fault back and looked at which test fails.
+
+| finding | repaired by | fault put back | caught by |
+|---|---|---|---|
+| 1 `by_value` | the rule in `way_to_carry`: a rotation adds no file to what a text rests on | six variants of the choice; also the whole old code | `journal_rotate` all six; the new chain test two of them and the old code |
+| 2 `redeclare` | the ASSERT accepts the times from before the rotation, the record gets those of the image | the strict ASSERT; the caller's times written | `journal_rotate` both; `redeclare` the first |
+| 3 `minimum` | a position from before the rotation asks for nothing | `<` for `<=` at the boundary | `journal_rotate` and `minimum` |
+| 4 `quit_with_barrier` | closing does not count barriers that only the journal still holds | those the caller holds are not counted either | `quit_held` (new); `journal_rotate` does not notice |
+
+`rotate_durable` now catches both variants of "durable too early" that no suite of the author's caught in round 1. `rotate_empty`
+catches the empty buffer.
+
+**Closing without waiting never reports too much.** While the directory is not synced, a barrier that the caller holds stays WAIT
+and VISIBLE, and `journal_close` returns WAIT until the caller lets go of it (`quit_held`). It turns DURABLE only when the
+directory sync has worked (`quit_held_again`). A barrier that closing drops has no holder who could read a result from it. A
+session that never releases its own last barrier still waits; that is the caller's affair.
+
+**Several rotations in a row.** New test `journal_chain_test`: one text over three files, each in its own folder, with random
+saves, ranges, checkpoints, rotations and restarts, and files that are away for a while. Before and after each rotation it starts
+copies of the image with each of the 8 sets of missing folders. A set that kept the text before the rotation must keep it
+afterwards. Apart from the first MINOR below I found nothing, in particular no checkpoint of an earlier rotation that a later one
+drops. The lane runs 150 texts.
+
+**The change to my driver is right.** In seed 3304 the driver itself had let go of the cutoff of a save, for a buffer that was
+closed and never typed in, so nobody was left who could end that save. The exemption covers only such buffers and only in that
+session. It hides nothing: the driver now really ends half of these saves (CANCELLED) and releases the others as the author's does.
+The case is rare; it did not come up in the 1,200 seeds whose counters I read.
+
+## MINOR
+
+**1. The recorded exception is not the only one.** The same thing happens when a file is away during the rotation:
+- The text is held by a checkpoint and ranges of F1, F1 is away while the journal rotates, and the text was saved to F2. Before
+  the rotation F2 was enough, or F1 once it is back. Afterwards F2 is needed, for small texts too.
+- Cause: `way_by_value` does not serve at that moment, and the loop in `way_to_carry` skips ways without a file of their own. So
+  this way is never counted, although the decision record says that a file that does not prove itself counts as a way as well.
+- Repeat it with `CHAIN_STRICT=1 CHAIN_SEEDS=300705,1` (or `500056,1`). By default the test counts it as a known gap.
+- Why it is no MAJOR: a small text gets a checkpoint of its own before it may rest on ranges like that, and a large one accepts
+  the same dependence on F2 already. I found no path of a session that loses text which the recorded exception would not lose.
+- A change that held in a scratch copy (2,700 texts, 4,605 rotations): if a way by value exists but does not serve now, let each
+  other way count as "adds nothing" only if it needs no more files than that one.
+
+The description of the exception is otherwise right. Three words could change: the limit is the size of the *saved file*, it
+holds for more than two files as well, and `ocrsf` is no exception *as long as F1 is there during the rotation*. A pointer to
+the limit in section 3 (a later chmod of a large saved file) would help, since it hits the same texts.
+
+**2. Faults the author's suites still do not notice**, planted one at a time:
+- `attested` not asked for in `emit_file`. My new case `middle` catches it.
+- The caller's own barriers not counted by `journal_close`. My new case `quit_held` catches it.
+- A VALUE_ONLY flag dropped, the buffer high-water of the new preamble written as 0, an unfinished save that no longer blocks. As
+  in round 1; nothing catches these three.
+
+**NIT.** `says_text` in `choose.c` was put between `known_sources` and the comment that describes it.
+
+## The sentence for journal.h
+
+"A redeclaration may still carry the mtime and ctime from before a rotation; the journal writes those its image has." It is right:
+`redeclare`, `redeclare_start`, `redeclare_start_rotated` and `rotate_held` cover it. It holds within the process that rotated;
+after a start the times are those of the image. In practice only the ctime can differ, because a proof wants the same mtime.
+Section 5 says "only with identical identity" and could point to the sentence.
+
+## What I ran (all on 6324ab01)
+
+- The driver on fresh seeds, all above 10,200: 5,680 seeds (from 30001, 40001 and 50001) with my extended version and 200 (from
+  20001) with the author's. No failure.
+- The chain test: 8,000 texts with 7,207 rotations in its first version, which had fewer kinds of steps, and 700 with 1,187 in the
+  present one: no failure, one known gap. With the self-contained size made tiny, so that every text counts as large: 4,000 texts,
+  3,641 rotations, 15 exceptions, all of the recorded kind.
+- ASan and UBSan: my three tests and the author's journal, rotate, recover, recover_model, save, ledger, kill, savectl_writer (four
+  cases skipped), edit, edit_real, edit_savectl, edit_kill, edit_integration. TSan: rotate. All pass.
+- `make all`, `check-suites`, `check-includes`.
+
+**Bytes written.** SSD about 1 GiB (E: the build tree is 551 MiB, plus relinks, about 185 MB from the suites, and 10 MiB of
+compressed core dumps that systemd kept from planted faults and from tests that abort on purpose). /dev/shm about 4.2 GiB in
+total (M, from the write counters, less the core dumps, which those count too), and well below 512 MiB at any one time.
+
+## Not checked in round 2
+
+`make check` as a whole, the fuzzers, the law 2 and G1 lanes, `check-run`, the other TSan suites, how long the switch blocks the UI
+thread, and what round 1 lists as not checked.

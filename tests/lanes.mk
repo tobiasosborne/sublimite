@@ -74,6 +74,7 @@ tests/font_system_test.c := san tsan
 tests/indent_test.c := san
 tests/ipc_test.c := san tsan
 tests/isolation_test.c := san
+tests/journal_chain_test.c := san
 tests/journal_codec_test.c := san tsan
 tests/journal_kill_test.c := san
 tests/journal_ledger_test.c := san tsan
