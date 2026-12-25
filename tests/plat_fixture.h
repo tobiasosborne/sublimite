@@ -13,18 +13,13 @@ enum { F_CREDITS = 256 }; /* G: signed ordinary FIFO size. */
 static xcb_connection_t *f_x;
 static xcb_window_t f_root, f_window;
 static _Atomic unsigned f_full_entries;
-static _Atomic bool f_hold;
 
 os_err __real_os_waitset_modify(os_waitset *, int, unsigned, uint64_t);
 os_err __wrap_os_waitset_modify(os_waitset *, int, unsigned, uint64_t);
 os_err __wrap_os_waitset_modify(os_waitset *ws, int fd, unsigned mask, uint64_t tag)
 {
     os_err r = __real_os_waitset_modify(ws, fd, mask, tag);
-    if (r == OS_OK) {
-        if (!mask) (void)atomic_fetch_add(&f_full_entries, 1);
-        /* The global base guard is valid only when the owner is idle. */
-        while (!mask && atomic_load(&f_hold)) os_sleep_ns(UINT64_C(1000000));
-    }
+    if (r == OS_OK && !mask) (void)atomic_fetch_add(&f_full_entries, 1);
     return r;
 }
 
@@ -287,12 +282,14 @@ static inline void f_leave(void)
     f_send(&e, sizeof e);
 }
 
-static inline void f_fill(void)
+static inline void f_buttons(unsigned count)
 {
-    for (unsigned i = 0; i < F_CREDITS; i++)
+    for (unsigned i = 0; i < count; i++)
         f_button(8, (i & 1u) == 0, (int16_t)i, 0, 0);
     f_sync();
 }
+
+static inline void f_fill(void) { f_buttons(F_CREDITS); }
 
 static inline void f_owner_idle(unsigned entry)
 {

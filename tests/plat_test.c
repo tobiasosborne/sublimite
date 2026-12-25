@@ -183,13 +183,24 @@ static void lost(bool full)
     plat *p = f_open();
     uint64_t seq = f_next(p).seq;
     if (full) {
-        f_fill();
+        f_buttons(F_CREDITS - 1);
+        f_xi_send(1);
+        f_xi_send(2); /* Motion takes the last credit. Wheel is prepaid and paused. */
         f_owner_idle(1);
     }
+    plat_transfer reply;
+    REQUIRE(plat_poll_reply(p, &reply).code == PLAT_EMPTY);
     xvfb_stop();
-    if (full) for (unsigned i = 0; i < F_CREDITS; i++) {
+    f_wait(plat_ready_fd(p, PLAT_REPLY_READY), os_now_ns() + F_LIMIT);
+    if (full) {
+        for (unsigned i = 0; i < F_CREDITS - 1; i++) {
+            plat_event e = f_next(p);
+            REQUIRE(e.kind == PLAT_EV_BUTTON && e.seq == ++seq);
+        }
         plat_event e = f_next(p);
-        REQUIRE(e.kind == PLAT_EV_BUTTON && e.seq == ++seq);
+        REQUIRE(e.kind == PLAT_EV_MOTION && e.seq == ++seq);
+        e = f_next(p);
+        REQUIRE(e.kind == PLAT_EV_WHEEL && e.seq == ++seq && e.u.pointer.smooth);
     }
     plat_event e = f_next(p);
     REQUIRE(e.kind == PLAT_EV_LOST && e.seq == seq + 1 && e.u.loss.code == PLAT_IO &&

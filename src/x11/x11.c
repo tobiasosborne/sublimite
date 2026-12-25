@@ -272,20 +272,22 @@ static plat_result setup(x11_window *x, const plat_startup *cfg, plat_native_tar
     x->wm_protocols = atom(x->c, "WM_PROTOCOLS");
     x->wm_delete = atom(x->c, "WM_DELETE_WINDOW");
     x->net_active = atom(x->c, "_NET_ACTIVE_WINDOW");
-    x->activate_prop = atom(x->c, "_SUBLIMITE_ACTIVATE_TIME");
+    x->activate_prop = atom(x->c, "_SUBLIMITE_V2_ACTIVATE_TIME");
     x->gtk_theme = atom(x->c, "_GTK_THEME_VARIANT");
     x->utf8 = atom(x->c, "UTF8_STRING");
     xcb_atom_t name = atom(x->c, "_NET_WM_NAME");
     if (!x->wm_protocols || !x->wm_delete || !x->net_active || !x->activate_prop || !x->gtk_theme || !x->utf8 || !name)
         goto failed;
     size_t title_len = strlen(cfg->title);
-    if (title_len > (size_t)xcb_get_maximum_request_length(x->c) * 4u - sizeof(xcb_change_property_request_t) - 3u)
+    const size_t overhead = sizeof(xcb_change_property_request_t) + 3u;
+    uint64_t max_request = (uint64_t)xcb_get_maximum_request_length(x->c) * 4u;
+    if (max_request < overhead || title_len > max_request - overhead || title_len > UINT32_MAX)
         return plat_x11_result(PLAT_CAPACITY, 0);
     xcb_change_property(x->c, XCB_PROP_MODE_REPLACE, x->window, name, x->utf8, 8, (uint32_t)title_len, cfg->title);
-    const char *legacy = !strcmp(cfg->title, "sublimité") ? "sublimite" : cfg->title;
+    const char *legacy = !strcmp(cfg->title, "sublimité") ? EDIT_APP_ID : cfg->title;
     xcb_change_property(x->c, XCB_PROP_MODE_REPLACE, x->window, XCB_ATOM_WM_NAME,
                         XCB_ATOM_STRING, 8, (uint32_t)strlen(legacy), legacy);
-    static const char cls[] = "sublimite\0sublimite";
+    static const char cls[] = EDIT_APP_ID "\0" EDIT_APP_ID;
     xcb_change_property(x->c, XCB_PROP_MODE_REPLACE, x->window, XCB_ATOM_WM_CLASS, XCB_ATOM_STRING, 8, sizeof cls, cls);
     xcb_change_property(x->c, XCB_PROP_MODE_REPLACE, x->window, x->wm_protocols, XCB_ATOM_ATOM, 32, 1, &x->wm_delete);
     if (!keyboard_setup(x)) goto failed;
