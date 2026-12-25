@@ -8,6 +8,7 @@
 enum { PLAT_ORDINARY_CAP = 256 }; /* G: signed credits, matching the donor. */
 typedef struct {
     plat_window_cmd cmd;
+    /* An activation's two strings, or a title in the first. */
     char token[IPC_ACTIVATION_CAP], startup_id[IPC_ACTIVATION_CAP];
 } plat_command;
 

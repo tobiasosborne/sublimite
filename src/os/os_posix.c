@@ -489,6 +489,16 @@ os_err os_dir_open(os_dir *out, const char *path)
 {
     return dir_open_at(out, AT_FDCWD, path);
 }
+os_err os_dir_create(const char *path)
+{
+    if (!path) return fail_with(OS_E_INVAL);
+    if (mkdir(path, 0700) == 0) return OS_OK;
+    if (errno != EEXIST) return fail();
+    os_stat st;
+    os_err err = os_stat_path(path, 0, &st);
+    if (err != OS_OK) return err;
+    return st.kind == OS_KIND_DIR ? OS_OK : fail_with(OS_E_NOTDIR);
+}
 void os_dir_close(os_dir *d)
 {
     if (d && d->fd >= 0) { int e = errno; (void)close(d->fd); errno = e; }

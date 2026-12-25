@@ -185,7 +185,7 @@ static void blank_question(base_arena *bank)
     assert(base_arena_init(&scratch, room.scratch_bytes) == 0);
     uint8_t pixels[16 * 30]; /* One signed large cell. */
     font_key bang = {BYTES("!\xef\xb8\x8e"), 1, FONT_TEXT};
-    assert(font_compose(&scratch, out, bang, pixels, s->cell.width, sizeof pixels) == FONT_EMPTY);
+    assert(font_compose(&scratch, out, bang, pixels, s->cell.width, sizeof pixels) == FONT_MISSING);
     assert(!ink((font_bytes){pixels, (size_t)s->cell.width * s->cell.height}));
     assert(base_arena_mark(&scratch) == 0);
     base_arena_free(&scratch);

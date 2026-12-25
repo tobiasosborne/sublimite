@@ -21,6 +21,7 @@ typedef struct app_paint_status {
     uint64_t line, column; /* one-based caller facts; omit to use visible layout evidence */
     bool modified;
     app_paint_notice notice;
+    const char *message; /* UTF-8 in place of notice, or NULL; lives as long as tabs */
 } app_paint_status;
 
 typedef struct app_paint_frame {

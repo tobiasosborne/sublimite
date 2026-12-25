@@ -512,19 +512,23 @@ static inline void f_active(uint32_t time)
     REQUIRE(false);
 }
 
-static inline void f_theme(void)
+/* Until the window's property holds exactly text. */
+static inline void f_property(const char *name, const char *text)
 {
-    xcb_atom_t prop = f_atom("_GTK_THEME_VARIANT");
+    xcb_atom_t prop = f_atom(name);
+    int n = (int)strlen(text);
     uint64_t end = os_now_ns() + F_LIMIT;
     while (os_now_ns() < end) {
         xcb_get_property_reply_t *r = xcb_get_property_reply(f_x,
-            xcb_get_property(f_x, 0, f_window, prop, XCB_ATOM_ANY, 0, 1), NULL);
+            xcb_get_property(f_x, 0, f_window, prop, XCB_ATOM_ANY, 0, 64), NULL);
         REQUIRE(r);
-        bool dark = xcb_get_property_value_length(r) == 4 && !memcmp(xcb_get_property_value(r), "dark", 4);
+        bool same = xcb_get_property_value_length(r) == n && !memcmp(xcb_get_property_value(r), text, (size_t)n);
         free(r);
-        if (dark) return;
+        if (same) return;
         os_sleep_ns(UINT64_C(1000000));
     }
     REQUIRE(false);
 }
+static inline void f_theme(void) { f_property("_GTK_THEME_VARIANT", "dark"); }
+static inline void f_title(const char *text) { f_property("_NET_WM_NAME", text); }
 #endif

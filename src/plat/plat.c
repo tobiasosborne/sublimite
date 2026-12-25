@@ -4,7 +4,7 @@
 #include <stdatomic.h>
 #include <string.h>
 
-enum { PLAT_COMMAND_CAP = PLAT_KEY_REPEAT + 1 };
+enum { PLAT_COMMAND_CAP = PLAT_TITLE + 1 };
 typedef enum { PLAT_STARTING, PLAT_RUNNING, PLAT_STOPPING, PLAT_RETIRED } plat_phase;
 typedef enum { PLAT_SOCKET_ABSENT, PLAT_SOCKET_OPEN, PLAT_SOCKET_ABORTED, PLAT_SOCKET_DISCONNECTING } plat_socket_state;
 #define PLAT_CLOSE_NS UINT64_C(1000000000) /* G: signed PE2 exit handoff. */
@@ -247,6 +247,8 @@ plat_result plat_poll(plat *p, plat_event *out)
                 space = false;
             }
         } else {
+            /* A close can be refused: a press after this read asks again. */
+            if (next == &p->close.ready) p->close.latched = false;
             next->seq = 0;
         }
     }
@@ -279,6 +281,13 @@ plat_result plat_window(plat *p, const plat_window_cmd *cmd)
         if (ns) memcpy(value.startup_id, startup, ns);
         value.cmd.u.activation.token = NULL;
         value.cmd.u.activation.startup_id = NULL;
+    }
+    if (cmd->op == PLAT_TITLE) {
+        size_t n = cmd->u.title ? strnlen(cmd->u.title, sizeof value.token) : 0;
+        if (!n) return plat_x11_result(PLAT_INVALID, 0);
+        if (n == sizeof value.token) return plat_x11_result(PLAT_CAPACITY, 0);
+        memcpy(value.token, cmd->u.title, n);
+        value.cmd.u.title = NULL;
     }
     unsigned bit = 1u << (unsigned)cmd->op;
     os_mutex_lock(&p->lock);

@@ -19,7 +19,7 @@ typedef struct {
     xcb_connection_t *c;
     xcb_window_t window;
     xcb_screen_t screen;
-    xcb_atom_t wm_protocols, wm_delete, net_active, activate_prop, gtk_theme, utf8;
+    xcb_atom_t wm_protocols, wm_delete, net_active, activate_prop, gtk_theme, utf8, net_name;
     x11_display display;
     plat_surface surface;
     struct xkb_context *xkb;
@@ -302,15 +302,15 @@ static plat_result setup(x11_window *x, const plat_startup *cfg, plat_native_tar
     x->activate_prop = atom(x->c, "_SUBLIMITE_V2_ACTIVATE_TIME");
     x->gtk_theme = atom(x->c, "_GTK_THEME_VARIANT");
     x->utf8 = atom(x->c, "UTF8_STRING");
-    xcb_atom_t name = atom(x->c, "_NET_WM_NAME");
-    if (!x->wm_protocols || !x->wm_delete || !x->net_active || !x->activate_prop || !x->gtk_theme || !x->utf8 || !name)
+    x->net_name = atom(x->c, "_NET_WM_NAME");
+    if (!x->wm_protocols || !x->wm_delete || !x->net_active || !x->activate_prop || !x->gtk_theme || !x->utf8 || !x->net_name)
         goto failed;
     size_t title_len = strlen(cfg->title);
     const size_t overhead = sizeof(xcb_change_property_request_t) + 3u;
     uint64_t max_request = (uint64_t)xcb_get_maximum_request_length(x->c) * 4u;
     if (max_request < overhead || title_len > max_request - overhead || title_len > UINT32_MAX)
         return plat_x11_result(PLAT_CAPACITY, 0);
-    xcb_change_property(x->c, XCB_PROP_MODE_REPLACE, x->window, name, x->utf8, 8, (uint32_t)title_len, cfg->title);
+    xcb_change_property(x->c, XCB_PROP_MODE_REPLACE, x->window, x->net_name, x->utf8, 8, (uint32_t)title_len, cfg->title);
     const char *legacy = !strcmp(cfg->title, "sublimité") ? EDIT_APP_ID : cfg->title;
     xcb_change_property(x->c, XCB_PROP_MODE_REPLACE, x->window, XCB_ATOM_WM_NAME,
                         XCB_ATOM_STRING, 8, (uint32_t)strlen(legacy), legacy);
@@ -388,6 +388,12 @@ static bool apply_command(x11_window *x, const plat_command *value, uint64_t now
     case PLAT_KEY_REPEAT:
         x11_repeat_configure(&x->input, cmd->u.repeat.delay_ms, cmd->u.repeat.rate_hz, now);
         return true;
+    case PLAT_TITLE:
+        xcb_change_property(x->c, XCB_PROP_MODE_REPLACE, x->window, x->net_name, x->utf8, 8,
+                            (uint32_t)strlen(value->token), value->token);
+        xcb_change_property(x->c, XCB_PROP_MODE_REPLACE, x->window, XCB_ATOM_WM_NAME, XCB_ATOM_STRING, 8,
+                            (uint32_t)strlen(value->token), value->token);
+        break;
     }
     return xcb_flush(x->c) > 0;
 }

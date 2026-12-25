@@ -219,6 +219,9 @@ typedef struct os_dir { int fd; } os_dir;
 bool os_dir_is_open(const os_dir *d);
 os_err os_dir_open(os_dir *out, const char *path);
 void os_dir_close(os_dir *d);
+/* Creates path, 0700 less the umask, in an existing parent. OK when a
+ * directory is already there. */
+os_err os_dir_create(const char *path);
 /* Flushes completed namespace changes through fsync on the directory. */
 os_err os_dir_sync(os_dir *d);
 
