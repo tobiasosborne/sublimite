@@ -137,3 +137,20 @@ layout_open wave2-viewport-layout-spec # Prepay stages, directories and cells.
 layout_present wave2-viewport-layout-spec # Install a matching picture.
 layout_row_at wave2-viewport-layout-spec # Borrow a certified row for paint.
 layout_step wave2-viewport-layout-spec # Advance an intent using shared credits.
+
+# Wave 2 tab set and strip. L5 and app_paint are the callers.
+tabs_init v2-4tr.5 # L5 prepays the set.
+tabs_count v2-4tr.5 # L5 walks the open tabs.
+tabs_active v2-4tr.5 # L5 finds the shown tab.
+tabs_find v2-4tr.5 # L5 maps a buffer owner to its tab.
+tabs_at v2-4tr.5 # L5 reads titles, owners and views, also for the TABS and VIEW records.
+tabs_open v2-4tr.5 # L5 adds an adopted buffer.
+tabs_select v2-4tr.5 # Click and number keys.
+tabs_close v2-4tr.5 # L5 removes a tab once its buffer may go.
+tabs_reorder v2-4tr.5 # The move-tab commands.
+tabs_rename v2-4tr.5 # Save as changes the title.
+tabs_set_modified v2-4tr.5 # L5 mirrors the edit kernel's dirty state.
+tabs_step v2-4tr.5 # Ctrl+Tab and Ctrl+Shift+Tab.
+tabs_release v2-4tr.5 # The Ctrl release that ends the cycle.
+tabs_strip v2-4tr.5 # app_paint draws the strip row.
+tabs_hit v2-4tr.5 # L5 maps a pointer column to a tab.
