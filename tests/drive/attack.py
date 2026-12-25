@@ -326,7 +326,7 @@ class Run:
 
     def do_focus(self, on):
         self.focused = on
-        self.model.seal()
+        self.model.maybe_seal()     # src/edit/edit.h does not name the focus as an undo boundary
         self.editor.focus(on)
 
     def do_save(self):
@@ -613,7 +613,7 @@ class Run:
 
     def do_close_save(self):
         """Save, and close at once: the file must hold the old text or the new one."""
-        old = self.path.read_bytes()
+        old = self.path.read_bytes() if self.path.exists() else None
         if self.model.unknown_caret():
             self.probe()
         self.editor.key("ctrl+s")
@@ -622,7 +622,7 @@ class Run:
             code = self.editor.process.wait(timeout=2)
         except Exception:
             return  # refused, because the text was not saved yet: the usual end follows
-        now = self.path.read_bytes()
+        now = self.path.read_bytes() if self.path.exists() else b""
         if code:
             self._dead()
         if not self.model.matches(now):
