@@ -157,7 +157,7 @@ struct app_window {
     window_ask ask;
     uint64_t asks;              /* counts the questions */
     uint64_t frame_asks, shown_asks, title_asks;    /* the one the begun frame, the accepted one, the title shows, or 0 */
-    uint64_t asked_ns;          /* when it was known to be presented, or 0 */
+    uint64_t asked_ns;          /* since when it is known to be on the screen, or 0 */
     unsigned agreed;            /* app_consent of the running save that Ctrl+Enter began */
     bool save_due;              /* asked for while a save ran */
     const char *path;           /* as given; NULL once its open has failed */
@@ -221,10 +221,21 @@ static void ask(app_window *w, window_ask what, const char *question)
     w->asks++;
 }
 
-/* The window shows question number asks. */
+/* The window shows question number asks, all of it. */
 static void asked(app_window *w, uint64_t asks)
 {
     if (w->ask != ASK_NONE && asks == w->asks && !w->asked_ns) w->asked_ns = os_now_ns();
+}
+
+/* What the window showed went with its size or its place on the screen. The
+ * question counts again with the next frame, or title, that has it. What an
+ * unmapped window is given counts for nothing: no key comes before it is
+ * mapped, and that comes through here. A window behind another one counts as
+ * seen. */
+static void unshown(app_window *w)
+{
+    w->asked_ns = 0;
+    w->shown_asks = w->title_asks = 0;
 }
 
 static void withdraw(app_window *w)
@@ -890,6 +901,7 @@ static window_run button(app_window *w, const plat_event *e, const app_paint_hit
 static void surface(app_window *w, const plat_surface *s)
 {
     w->surface = *s;
+    unshown(w);
     if (w->phase != WINDOW_SURFACE) {
         w->bind_due = true;
         return;
@@ -1168,7 +1180,9 @@ static void paint(app_window *w)
         switch (r.render) {
         case RENDER_OK:
             measure_submit(w);
-            w->shown_asks = w->frame_asks;
+            /* bind gives a low window more rows than it has. */
+            w->shown_asks = r.whole_message && w->binding.client_height <= w->surface.pixel_h ? w->frame_asks : 0;
+            if (!w->shown_asks) w->asked_ns = 0;    /* it was in the picture before */
             w->lost = false;
             w->tries = 0;
             w->frame = r.retry_pressure || w->frame == FRAME_AGAIN ? FRAME_DUE : FRAME_CLEAN;

@@ -367,6 +367,26 @@ static bool status_has(const char *text)
     return found && (!found[strlen(text)] || found[strlen(text)] == ' ');
 }
 
+/* The frame says whether its row holds all of the message: its length, a
+ * cell of the name, three spaces and the mark (P: draw_status). */
+static void status_whole(void)
+{
+    static const char message[] = "Unsaved. Ctrl+Enter discards";
+    for (uint32_t mark = 0; mark < 2; ++mark) {
+        for (uint32_t cols = 1; cols <= COLS; ++cols) {
+            ap_fixture f;
+            ap_open(&f, cols, ROWS, 8, "one");
+            f.frame.status = (app_paint_status){.modified = mark, .message = message};
+            app_paint_result r = ap_submit(&f);
+            char row[COLS + 1] = {0};
+            for (size_t i = 0; i < cols; ++i) row[i] = (char)ascii(picture[ROWS - 1][i]);
+            assert(r.whole_message == (strstr(row, message) != NULL));
+            assert(r.whole_message == (cols >= sizeof message - 1 + 4 + mark));
+            ap_close(&f);
+        }
+    }
+}
+
 static void status_navigation(void)
 {
     ap_fixture f;
@@ -805,6 +825,7 @@ int main(int argc, char **argv)
     if (argc == 1 || !strcmp(argv[1], "settlement")) settled_damage();
     if (argc == 1 || !strcmp(argv[1], "over-capacity")) over_capacity();
     if (argc == 1 || !strcmp(argv[1], "activation")) font_activation();
+    if (argc == 1 || !strcmp(argv[1], "status-whole")) status_whole();
     if (argc == 1 || !strcmp(argv[1], "status-navigation")) status_navigation();
     if (argc == 1 || !strcmp(argv[1], "supersede-seek")) supersede_rank(true);
     if (argc == 1 || !strcmp(argv[1], "supersede-notice")) supersede_rank(false);

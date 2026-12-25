@@ -82,11 +82,16 @@ Parts 1 and 2 are complete at commit `b0f70603`. Parts 3 to 5 (recovery, compact
     both changed and protected has one question that names both, and one answer.
   * Ctrl+Enter is not in `cmd`'s table and means nothing without a question. `app_window` takes "an Enter key" from the
     table and adds the Ctrl.
+  * It can be answered only while the window shows all of it. The painter tells whether the row held the whole message, and
+    a window lower than three rows has no such row. Every new size, map or unmap takes "shown" back until the next frame
+    with the question is presented: X reports a frame as presented for an unmapped window too (M, Xvfb: mode COPY). A window
+    behind another one counts as shown. What cannot be answered can be withdrawn, or answered once the window is larger.
   * Where the text cannot be painted, the window's title is the place of the question; it counts as presented once plat
-    has taken it, since X gives no word on a title.
+    has taken it, since X gives no word on a title, and is told again after each new size or map. It does not stand in for
+    a row that is too narrow.
   * The row keeps the question before the position and the name. It needs its own length and 5 cells (the name's first
     cell, the modified mark, three spaces): 71 columns for the longest, 64 for a file changed and
-    protected, 44 for the two others. Narrower, its end is cut.
+    protected, 44 for the two others. Narrower, its end is cut and Ctrl+Enter does nothing.
   * The command stream has one parent that decides, so its SAVE agrees to the mode at once. A mouse alone cannot
     discard until the prompt of step 3.
 * **A save asked for while one runs follows it**, without consent, when the first left something unsaved or failed. A

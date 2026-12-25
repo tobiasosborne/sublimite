@@ -42,6 +42,7 @@ typedef struct app_paint_result {
     render_frame_id frame; /* nonzero on render acceptance */
     viewport_answer answer; /* the accepted frame's */
     bool retry_pressure; /* accepted changes may have released a visible glyph */
+    bool whole_message; /* the accepted frame's status row holds all of status.message */
 } app_paint_result;
 
 typedef enum app_paint_hit_kind {

@@ -27,6 +27,7 @@ typedef struct picture {
     layout_geometry geometry;
     render_binding binding;
     render_cell *tabs, *status;
+    bool whole_message;
     uint64_t *tab_owners;
 } picture;
 
@@ -625,6 +626,7 @@ static void draw_status(app_paint *p, picture *pic)
      * following field a separating cell and fit their text independently. */
     uint32_t mark = s->modified && cols > 1, room = cols - 1 - mark;
     uint32_t n_notice = room > 3 ? min32((uint32_t)strlen(notice), room - 3) : 0;
+    pic->whole_message = !s->message || n_notice == strlen(notice);
     room -= n_notice ? n_notice + 1 : 0;
     uint32_t n_pos = room > 1 ? min32((uint32_t)position_len, room - 1) : 0;
     uint32_t notice_at = cols - n_notice;
@@ -835,6 +837,7 @@ app_paint_result app_paint_step(app_paint *p, size_t credit)
         p->shown_ink = p->ink;
         p->shown_pressure = p->pressure;
         r.answer = pic->answer;
+        r.whole_message = pic->whole_message;
         r.retry_pressure = p->pressure && !p->pressure_retry;
     } else {
         /* A mapped backing may fault between submit and the signed commit. */

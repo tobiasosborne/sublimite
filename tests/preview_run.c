@@ -1680,11 +1680,16 @@ static void measure(void)
     }
 }
 
+/* (P) What draw_status needs to show all of a message: a cell of the name,
+ * the mark and three spaces beside it. */
+static int whole_cells(const char *message) { return (int)strlen(message) + 5; }
+
 /* The question keeps its place when the window is narrow: name and position
  * give way first, and then its end. */
 static void narrow_question(void)
 {
     enum { NARROW = 48 };       /* (G) cells: under half a line of 100 */
+    int status;
     const char *path = in_root("a-rather-long-name-for-a-narrow-window.c");
     put_text(path, file_of("mine"));
     start((const char *const[]){ path, NULL });
@@ -1692,15 +1697,150 @@ static void narrow_question(void)
     WAIT_FOR(shows_caret(0, 1));
     chord(CTRL, 0, 'q');
     WAIT_FOR(says(ask_discard));
-    int whole = (int)strlen(ask_discard) + 5;   /* (P) draw_status: a cell of the name, the mark, three spaces */
-    for (int cols = whole + 4; cols >= NARROW; cols -= whole + 4 - NARROW) {
+    int whole = whole_cells(ask_discard);
+    const int cells[] = { whole + 4, NARROW, whole - 1, whole };
+    for (size_t i = 0; i < sizeof cells / sizeof *cells; i++) {
+        int cols = cells[i];
         resize((uint32_t)(cols * cell.w), 600);
         linger();
         picture p = look();
         CHECK(p.w / cell.w == cols);
         int fits = cols - 7 < (int)strlen(ask_discard) ? cols - 7 : (int)strlen(ask_discard);
         WAIT_FOR(says_row(said_in(ask_discard), fits));     /* the rows lose 7 cells to the gutter (P) */
+        if (cols >= whole) continue;
+        answer(ENTER);
+        linger();
+        CHECK(alive(&status));
     }
+    answer(ENTER);
+    CHECK(ended() == 0 && journals() == 0);
+}
+
+static void hold_present(void) { put(in_root("hold-present"), "", 0); }
+static void free_present(void) { CHECK(unlink(in_root("hold-present")) == 0); }
+
+/* The question stands, unanswered; the answer it gets now counts. */
+static void still_asks(hurdle h, const char *path)
+{
+    int status;
+    WAIT_FOR(says(question_of(h)));
+    linger();
+    CHECK(alive(&status) && holds_text(path, file_of(first_line(h))));
+    answer(ENTER);
+    if (h == FREE) {
+        CHECK(ended() == 0 && journals() == 0 && holds_text(path, file_of("mine")));
+    } else {
+        WAIT_FOR(holds_text(path, file_of("amine")));
+        WAIT_FOR(says("Saved"));
+        quit(0);
+    }
+    (void)unlink(path);
+}
+
+static void window_away(void)
+{
+    (void)xcb_unmap_window(x, window);
+    (void)xcb_flush(x);
+}
+
+static void window_back(void)
+{
+    (void)xcb_map_window(x, window);
+    (void)xcb_set_input_focus(x, XCB_INPUT_FOCUS_PARENT, window, XCB_CURRENT_TIME);
+    (void)xcb_flush(x);
+}
+
+/* A question asked in a window that is not on the screen, or that left it,
+ * is on no screen: the server calls such frames presented all the same.
+ * From the map on no frame is reported, so no answer may count. */
+static void unmapped_question(void)
+{
+    static const struct { hurdle h; bool seen; useconds_t us; } rows[] = {
+        { FREE, false, 0 }, { FREE, false, 2000 }, { FREE, false, 5000 },  /* (M) the tester's */
+        { FREE, true, 0 }, { BOTH, false, 0 }, { BOTH, true, 5000 } };
+    for (size_t i = 0; i < sizeof rows / sizeof *rows; i++) {
+        hurdle h = rows[i].h;
+        const char *path = unsaved_start("unmapped.txt", h);
+        if (rows[i].seen) {
+            ask_for(h);
+            linger();
+            window_away();
+        } else if (h == FREE) {
+            window_away();
+            close_button();
+        } else {
+            hold_loop();
+            chord(CTRL, 0, 's');
+            window_away();
+            free_loop();
+        }
+        linger();
+        hold_present();
+        window_back();
+        (void)usleep(rows[i].us);
+        answer(ENTER);
+        linger();
+        int status;
+        CHECK(alive(&status) && holds_text(path, file_of(first_line(h))));
+        free_present();
+        still_asks(h, path);
+    }
+}
+
+/* Nor is one that does not fit the window, in its length or its height. */
+static void small_question(void)
+{
+    int status;
+    static const struct { hurdle h; uint32_t w, h_px; } rows[] = {  /* the first three (M) the tester's */
+        { FREE, 1, 1 }, { FREE, 30, 20 }, { FREE, 400, 18 }, { BOTH, 400, 18 },
+        { FREE, 900, 0 }, { FREE, 0, 600 }, { CHANGED, 0, 600 }, { PROTECTED, 0, 600 }, { BOTH, 0, 600 } };
+    for (size_t i = 0; i < sizeof rows / sizeof *rows; i++) {
+        hurdle h = rows[i].h;
+        const char *path = unsaved_start("small-question.txt", h);
+        /* 0 is just too small: a cell too narrow, or a pixel too low for two
+         * chrome rows and one of text (P). */
+        resize(rows[i].w ? rows[i].w : (uint32_t)((whole_cells(question_of(h)) - 1) * cell.w),
+               rows[i].h_px ? rows[i].h_px : (uint32_t)(3 * cell.h - 1));
+        linger();
+        chord(CTRL, 0, h == FREE ? 'q' : 's');
+        linger();
+        answer(ENTER);
+        linger();
+        CHECK(alive(&status) && holds_text(path, file_of(first_line(h))));
+        if (i == 0) {                       /* what cannot be answered can be withdrawn */
+            key(ESC);
+            resize(900, 600);
+            linger();
+            answer(ENTER);
+            linger();
+            CHECK(alive(&status) && !says(ask_discard) && shows_caret(0, 1));
+            chord(CTRL, 0, 'q');
+        } else {                            /* the new size answers nothing before its frame */
+            hold_present();
+            resize(900, 600);
+            answer(ENTER);
+            linger();
+            CHECK(alive(&status) && holds_text(path, file_of(first_line(h))));
+            free_present();
+        }
+        still_asks(h, path);
+    }
+
+    /* Nor one that a larger font cuts after it was whole. */
+    const char *path = unsaved_start("small-question.txt", FREE);
+    resize((uint32_t)(whole_cells(ask_discard) * cell.w), 600);
+    linger();
+    hold_loop();
+    for (int i = 0; i < 6; i++) chord(CTRL, 0, '=');
+    chord(CTRL, 0, 'q');
+    free_loop();
+    linger();
+    linger();
+    answer(ENTER);
+    linger();
+    CHECK(alive(&status) && holds_text(path, file_of("mine")));
+    resize((uint32_t)(2 * whole_cells(ask_discard) * cell.w), 600);
+    linger();
     answer(ENTER);
     CHECK(ended() == 0 && journals() == 0);
 }
@@ -2071,9 +2211,19 @@ static void cut_short(void)
     answer(ENTER);
     linger();
     CHECK(alive(&status));
+    window_away();                    /* a title without a window tells nobody */
     close_button();
     WAIT_FOR(strstr(title(), "Ctrl+Enter") != NULL);
     linger();
+    for (int i = 0; i < 2; i++) {
+        hold_loop();
+        window_back();
+        answer(ENTER);
+        free_loop();
+        linger();
+        CHECK(alive(&status) && strstr(title(), "Ctrl+Enter"));
+        if (i == 0) window_away();    /* nor when it was told before */
+    }
     answer(ENTER);
     CHECK(ended() == 0 && journals() == 0);
 }
@@ -2362,6 +2512,7 @@ int main(int argc, char **argv)
         CASE(early_resize), CASE(small_sizes), CASE(unseen), CASE(waiting), CASE(full_disk),
         CASE(replace_asks), CASE(write_protected), CASE(font_sizes), CASE(discard_asks), CASE(double_quit), CASE(double_save),
         CASE(held_quit), CASE(held_save), CASE(questions), CASE(question_replaced), CASE(early_answer), CASE(narrow_question),
+        CASE(unmapped_question), CASE(small_question),
         CASE(held_in_window), CASE(held_in_grab), CASE(no_key_list), CASE(new_facts), CASE(answered_twice),
         CASE(text_moves_on), CASE(measure), CASE(new_file), CASE(save_behind), CASE(slow_quit),
         CASE(pointing), CASE(quick_click), CASE(queued_moves), CASE(hidden_indent), CASE(failed_says), CASE(saved_twice), CASE(changed_twice), CASE(failed_twice),
