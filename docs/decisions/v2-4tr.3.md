@@ -143,6 +143,7 @@ KeymapNotify directly after every FocusIn, so the owner learns which keys are do
 - A key pressed during the grab is not marked down; only its release is consumed, unless a press comes first. The
   partial repair marked it down. That loses a keystroke: a hotkey client that grabs a key synchronously and replays it
   makes the server send FocusOut, FocusIn, a KeymapNotify with the key already down, and then the press (`grabs 6`).
+  Since v2-g1m that press is marked `stale`: it may as well be the repeat of a key still held.
 - A keymap change inside the grab, as a layout hotkey makes, keeps the record of the held keys.
 
 A client that grabs with our own window as the grab window causes no focus event at all. That case is not covered.

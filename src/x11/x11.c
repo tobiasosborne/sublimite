@@ -503,6 +503,7 @@ static bool dispatch(x11_window *x, const xcb_generic_event_t *event)
         /* The server sends KeymapNotify directly after every FocusIn. */
         x->ungrab_keymap = type == XCB_FOCUS_IN && e->mode == XCB_NOTIFY_MODE_UNGRAB;
         if (type == XCB_FOCUS_OUT && e->mode == XCB_NOTIFY_MODE_GRAB) x11_input_grab(&x->input);
+        if (type == XCB_FOCUS_IN) x11_input_arrived(&x->input);
         if (!x11_focus_relevant(e->mode, e->detail)) return true;
         x11_input_focus_reset(&x->input);
         x->focused = type == XCB_FOCUS_IN;
@@ -511,13 +512,13 @@ static bool dispatch(x11_window *x, const xcb_generic_event_t *event)
         out.u.focused = x->focused;
         break;
     }
-    case XCB_KEYMAP_NOTIFY:
-        if (x->ungrab_keymap) {
-            const xcb_keymap_notify_event_t *e = (const xcb_keymap_notify_event_t *)event;
-            x11_input_ungrab(&x->input, e->keys);
-            x->ungrab_keymap = false;
-        }
+    case XCB_KEYMAP_NOTIFY: {
+        const xcb_keymap_notify_event_t *e = (const xcb_keymap_notify_event_t *)event;
+        x11_input_listed(&x->input, e->keys);
+        if (x->ungrab_keymap) x11_input_ungrab(&x->input, e->keys);
+        x->ungrab_keymap = false;
         return true;
+    }
     case XCB_CLIENT_MESSAGE: {
         const xcb_client_message_event_t *m = (const xcb_client_message_event_t *)event;
         if (m->window != x->window || m->format != 32 || m->type != x->wm_protocols ||
@@ -542,6 +543,7 @@ static bool dispatch(x11_window *x, const xcb_generic_event_t *event)
     case XCB_ENTER_NOTIFY: {
         const xcb_enter_notify_event_t *e = (const xcb_enter_notify_event_t *)event;
         x->ungrab_keymap = false; /* Enter also generates its own KeymapNotify. */
+        if (e->event == x->window) x11_input_arrived(&x->input); /* the keyboard may follow the pointer */
         /* Every mode: a pointer grab takes the wheel away without a move. */
         return e->event != x->window || xi_enter(x);
     }

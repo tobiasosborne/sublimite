@@ -155,7 +155,9 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
             uint8_t buf[64];
             size_t n = next_below(&r, sizeof buf + 1);
             for (size_t i = 0; i < n; i++) buf[i] = next_byte(&r);
-            switch (next_below(&r, 3)) {
+            size_t shape = next_below(&r, 3);
+            bool in_place = shape != 1;
+            switch (shape) {
             case 0:
                 write_all(FPATH, buf, n);
                 break;
@@ -173,6 +175,9 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
             }
             }
             (void)file_check(&f, NULL); /* must never crash or adopt zeroes */
+            /* A mapped original written in place shows the foreign bytes, by
+             * design (file_check says so). The flat model ends here. */
+            if (in_place && file_open_mode(&f) == FILE_MODE_MMAP) goto closed_text;
             break;
         }
         case 4: { /* lifetime: retain the source, validate, release */
@@ -186,37 +191,28 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
             }
             break;
         }
-        default: { /* cancelable save through the async pipeline */
+        default: { /* the custody core: discard at every state it reaches */
             piece_snapshot *snap;
             ASSERT(piece_snapshot_take(tree, &snap) == PIECE_OK);
             file_expectation exp;
             os_err oe;
+            file_temp t = {0};
             if (file_expectation_observe_path(FPATH, &exp, &oe) == FILE_OK &&
-                file_save_begin(&f, snap, FPATH, &exp, FILE_SAVE_FORCE, 2) == FILE_OK) {
-                if (next_byte(&r) & 1) file_save_abandon(&f);
-                uint64_t dl = os_now_ns() + UINT64_C(5000000000);
-                while (file_save_busy(&f) && os_now_ns() < dl) {
-                    work_mailbox_drain(&pool, drain_cb, NULL);
-                    os_sleep_ns(UINT64_C(100000));
-                }
-                if (file_save_phase_of(&f) == FILE_SAVE_PREPARED && (next_byte(&r) & 1) &&
-                    file_save_publish(&f) == FILE_OK) {
-                    if (next_byte(&r) & 1) file_save_abandon(&f);
-                    while (file_save_busy(&f) && os_now_ns() < dl) {
-                        work_mailbox_drain(&pool, drain_cb, NULL);
-                        os_sleep_ns(UINT64_C(100000));
-                    }
-                }
-                /* Release whatever custody is left (PREPARED, UNSYNCED,
-                 * HELD) so the next save can begin; a no-op when idle. */
-                file_save_abandon(&f);
+                file_temp_prepare(&t, FPATH, snap, &exp, FILE_SAVE_FORCE, &oe) == FILE_OK &&
+                (next_byte(&r) & 1)) {
+                file_save_outcome out;
+                if (file_temp_publish(&t, &out) == FILE_OK && (next_byte(&r) & 1))
+                    ASSERT(file_temp_retry_barrier(&t, &out) == FILE_OK);
             }
+            file_temp_discard(&t);
+            ASSERT(t.state == FILE_TEMP_EMPTY || t.state == FILE_TEMP_DONE);
             piece_snapshot_release(snap);
             break;
         }
         }
         check_view(piece_tree_view(tree), model, mlen);
     }
+closed_text:
     piece_close(tree);
 close:
     file_close_begin(&f);

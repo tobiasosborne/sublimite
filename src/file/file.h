@@ -32,9 +32,11 @@
  * that inode (file_temp_publish; the before/after fstat pair differs in
  * ctime and a falling link count only). Nothing else re-baselines.
  *
- * SAVE, FILE HALF. The caller owns the cutoff: file_save_begin takes a
- * caller-owned piece_snapshot (retained for the prepare job), never the
- * live tree. Preparation writes a temp in the destination directory,
+ * SAVE, FILE HALF. One controller owns saves: savectl (ruling O4). File
+ * supplies the synchronous custody core, file_temp_*, and the one-shot
+ * file_save_write over it; it has no save job, phase or message. The
+ * caller owns the cutoff: a piece_snapshot, never the live tree.
+ * Preparation writes a temp in the destination directory,
  * computes the new-file witness while writing (volume + inode + size +
  * CRC32C over all of S, journal.h SAVE(PREPARED)), gives the temp the
  * expected destination's metadata (or, for a new name, 0666 & ~the
@@ -46,13 +48,12 @@
  * OS_E_EXIST is FILE_ERR_CHANGED; OS_E_NOTSUP refuses, never a racy
  * replace), syncs the directory, and verifies the path against the
  * written fd. The outcome is classified (file_pub). No retention, clone
- * or link of the replaced file (A23 rule 1). The same steps run
- * synchronously through the file_temp_* core, which the kill-at-every-
- * step tests, the bench and savectl drive directly.
+ * or link of the replaced file (A23 rule 1). Cancellation reaches
+ * the one long step through file_temp_prepare_job.
  *
  * STATE. Every lifecycle is one enum under -Wswitch-enum with no
  * coordinating booleans: file_open_state, file_reload_state,
- * file_save_phase, file_temp_state, file_watch_state. Close is two-phase
+ * file_temp_state, file_watch_state. Close is two-phase
  * and non-blocking: file_close_begin cancels every job this file ever
  * submitted, file_close_ready reports their physical completion
  * (work_handle_finished per handle), file_close_finish releases. No
@@ -370,6 +371,14 @@ int file_temp_prepare(file_temp *t, const char *dest_path,
                       const piece_snapshot *snap,
                       const file_expectation *expect, unsigned flags,
                       os_err *oserr);
+/* The same, run inside a work job: stop (NULL: never) is polled between
+ * runs of the snapshot, and a cancelled job discards the temp and
+ * reports FILE_ERR_CANCELLED. work.h asks a job to poll; without this a
+ * close would wait for the whole write. */
+int file_temp_prepare_job(file_temp *t, const char *dest_path,
+                          const piece_snapshot *snap,
+                          const file_expectation *expect, unsigned flags,
+                          const work_ctx *stop, os_err *oserr);
 /* Publish a SYNCED temp: re-observe the destination against the stored
  * expectation (unless FORCE), rename once (NOREPLACE when the
  * expectation is ABSENT and not FORCE), sync the directory, verify the
@@ -472,35 +481,17 @@ typedef enum file_reload_state {
 
 typedef enum file_watch_state { FILE_WATCH_OFF = 0, FILE_WATCH_ON } file_watch_state;
 
-typedef enum file_save_phase {
-    FILE_SAVE_IDLE = 0,    /* no job, no custody */
-    FILE_SAVE_PREPARING,   /* prepare job in flight */
-    FILE_SAVE_PREPARED,    /* SYNCED temp in custody, awaiting publish */
-    FILE_SAVE_PUBLISHING,  /* publish or barrier-retry job in flight */
-    FILE_SAVE_UNSYNCED,    /* installed; barrier retry still owed */
-    FILE_SAVE_HELD,        /* VERIFIED, RENAME_UNCERTAIN or CONFLICT:
-                            * descriptors held until abandon */
-    FILE_SAVE_CANCELLING   /* abandoned while a job was in flight */
-} file_save_phase;
-
-typedef enum file_save_op {
-    FILE_SAVE_OP_PREPARE = 0,
-    FILE_SAVE_OP_PUBLISH,
-    FILE_SAVE_OP_RETRY
-} file_save_op;
-
 typedef struct file_open_opts {
     uint64_t copy_threshold; /* 0 = file_default_copy_threshold() */
     uint32_t generation;     /* copied into every open message */
 } file_open_opts;
 
-/* Message kinds (work_msg.kind). Payload: file_msg_decode. */
+/* Message kinds (work_msg.kind). Payload: file_msg_decode. 3 and 5 were
+ * the removed save pipeline's. */
 enum {
     FILE_MSG_OPEN_READY    = 0x46490001u,
     FILE_MSG_OPEN_FAILED   = 0x46490002u,
-    FILE_MSG_SAVE_DONE     = 0x46490003u,
     FILE_MSG_PREFIX_READY  = 0x46490004u,
-    FILE_MSG_SAVE_PREPARED = 0x46490005u,
     FILE_MSG_RELOAD_READY  = 0x46490006u,
     FILE_MSG_RELOAD_FAILED = 0x46490007u
 };
@@ -510,8 +501,8 @@ typedef struct file_msg {
     uint32_t generation;
     struct file *f;
     int32_t status;   /* FILE_OK or a file_err */
-    uint32_t mode;    /* file_mode (open/reload) or file_pub (save) */
-    uint64_t size;    /* bytes acquired (open) / witness size (save) */
+    uint32_t mode;    /* file_mode of the acquisition */
+    uint64_t size;    /* bytes acquired */
     int32_t oserr;    /* os_err behind FILE_ERR_IO */
 } file_msg;
 
@@ -562,29 +553,10 @@ struct file {
     file_watch_state watch_state;
     char watch_name[OS_NAME_MAX];
 
-    file_job_slot open_job, save_job, reload_job;
+    file_job_slot open_job, reload_job;
     struct file_acquired open_result;
     struct file_acquired reload_result;
     file_reload_state reload_state;
-
-    /* Save pipeline. Inputs are captured at file_save_begin; custody
-     * and outcome cross the prepare/publish job boundary and are
-     * touched only by the slot's job while it runs. */
-    file_save_phase save_phase;
-    file_save_op save_op;
-    piece_snapshot *save_snap;     /* retained until the prepare settles */
-    char save_dest[OS_PATH_MAX];
-    file_expectation save_expect;
-    unsigned save_flags;
-    file_temp save_temp;
-    file_save_outcome save_outcome;
-    int save_status;
-    uint32_t save_msg_kind; /* the outstanding save message to republish */
-
-    /* Set only through file_test.h under FILE_TEST_HOOKS; no shipped
-     * code reads these fields (the hook calls compile only there). */
-    void (*step_hook)(void *ctx, int step);
-    void *step_ctx;
 };
 
 /* UI-only decode of every pool notification. Returns 0 and fills *out
@@ -604,10 +576,9 @@ int file_open_begin(file *f, work_pool *pool, const char *path,
 /* Non-blocking two-phase close: begin cancels every job this file
  * submitted (making their messages stale) and drops the watch; ready
  * reports physical completion of every handle (work_handle_finished
- * each), whether or not its result was ever decoded; finish settles a
- * cancelled save (an unpublished temp is unlinked, held descriptors are
- * closed) and releases the backing reference, any untaken reload or
- * undelivered result, and the prefix arena. Finish ASSERTs readiness.
+ * each), whether or not its result was ever decoded; finish
+ * releases the backing reference, any untaken reload or undelivered
+ * result, and the prefix arena. Finish ASSERTs readiness.
  * Snapshots and trees keep their own backing references. */
 void file_close_begin(file *f);
 bool file_close_ready(file *f);
@@ -665,52 +636,12 @@ int file_resolve_keep(file *f);
 /* Watch the file's parent directory on the owned watch object.
  * file_watch_poll drains its queue (never waits); an event naming this
  * file (or the directory itself, or a queue overflow) runs file_check
- * and returns the sticky state. Refresh after a verified save. */
+ * and returns the sticky state. The baseline is the acquisition's:
+ * a save through savectl never moves it, so savectl's host takes only
+ * the wake from here and asks savectl_file_event for the verdict. */
 int file_watch_start(file *f);
 void file_watch_stop(file *f);
 int file_watch_fd(const file *f); /* borrowed: os_waitset_add, -1 if none */
 bool file_watch_poll(file *f);
-
-/* ---- asynchronous save ---- */
-
-/* Begin preparing a save of *snap (borrowed; retained until the prepare
- * settles) to dest_path against *expect. Posts FILE_MSG_SAVE_PREPARED
- * with the synced temp in custody, or FILE_MSG_SAVE_DONE with the
- * refusal. The caller then writes its journal PREPARED from
- * file_save_witness and calls file_save_publish, or file_save_abandon.
- * A save over the file's own path passes file_path(f) and
- * file_baseline(f). FILE_ERR_BUSY while any custody is held. */
-int file_save_begin(file *f, piece_snapshot *snap, const char *dest_path,
-                    const file_expectation *expect, unsigned flags,
-                    uint32_t generation);
-/* Publish the prepared temp (FILE_SAVE_PREPARED only). Posts
- * FILE_MSG_SAVE_DONE; the phase follows custody: IDLE on PRE_RENAME,
- * UNSYNCED on FILE_ERR_DIRSYNC, HELD on VERIFIED, RENAME_UNCERTAIN or
- * CONFLICT. A VERIFIED save over file_path(f) adopts the installed
- * baseline at decode. */
-int file_save_publish(file *f);
-/* Barrier-only retry (file_temp_retry_barrier) from UNSYNCED, or from
- * HELD after an uncertain rename. Posts FILE_MSG_SAVE_DONE. */
-int file_save_retry_barrier(file *f);
-/* Cancel or discard. With a job in flight: cancel it (CANCELLING).
- * Once it is physically finished, the next non-const call on the file
- * (abandon again, begin, check, close) settles it exactly as its
- * message would have: exposed effects are kept (a verified baseline is
- * adopted; UNSYNCED or HELD custody stays for the caller), and only a
- * synced, unpublished temp is discarded. With custody and no job
- * (PREPARED, UNSYNCED, HELD): discard it and return to IDLE; the last
- * outcome stays readable. */
-void file_save_abandon(file *f);
-/* Pure queries: no I/O. busy is true while a job runs, including a
- * cancelled one not yet physically finished; phase_of reports the phase
- * a finished cancellation will settle into. */
-bool file_save_busy(const file *f);
-file_save_phase file_save_phase_of(const file *f);
-/* The prepared temp's witness; valid in PREPARED, UNSYNCED and HELD. */
-const file_witness *file_save_witness(const file *f);
-/* The last save outcome; valid after SAVE_DONE, or once a cancelled job
- * is no longer busy. On a verified publish to file_path(f) the baseline
- * names the installed file once settled. */
-const file_save_outcome *file_save_outcome_of(const file *f);
 
 #endif
