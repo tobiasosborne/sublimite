@@ -1,7 +1,8 @@
 #include "support/app_paint_fixture.h"
 
 #include <stdio.h>
-#include <stdlib.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
 enum { COLS = 72, ROWS = 6 }; /* four text rows, with room for all status fields */
 static render_cell picture[ROWS + 1][COLS];
@@ -10,6 +11,17 @@ static render_rc refusal;
 static size_t observed;
 static font_key expected_key;
 static size_t key_matches;
+static bool force_pressure, track_keys;
+static uint32_t key_log[COLS * ROWS];
+static size_t key_count;
+static layout_input begun;
+
+layout_result __real_layout_begin(layout *, const layout_input *);
+layout_result __wrap_layout_begin(layout *l, const layout_input *in)
+{
+    begun = *in;
+    return __real_layout_begin(l, in);
+}
 
 render_rc __real_render_submit(render *, const render_offer *, const render_source *,
                                render_frame_id *, render_need *);
@@ -46,6 +58,15 @@ font_async_rc __wrap_font_async_lookup(font_async *f, font_async_version v, font
         assert(k.span == expected_key.span && k.presentation == expected_key.presentation);
         ++key_matches;
     }
+    if (track_keys) {
+        assert(key_count < sizeof key_log / sizeof *key_log);
+        key_log[key_count++] = utf8_decode(k.cluster.data, k.cluster.len).cp;
+    }
+    if (force_pressure && k.cluster.len > 1) {
+        c->atlas_slot = RENDER_ASCII_COUNT + k.span - 1;
+        c->glyph_index = 1;
+        return FONT_ASYNC_PRESSURE;
+    }
     return __real_font_async_lookup(f, v, k, c);
 }
 
@@ -72,13 +93,16 @@ static void flat(const char *text, uint64_t caret)
         size_t remain = strlen(text + off);
         const char *lf = strchr(text + off, '\n');
         size_t n = lf ? (size_t)(lf - (text + off)) : remain;
+        assert(ascii(picture[row][2]) == (unsigned)('0' + row));
         for (size_t col = 5; col < COLS; ++col) {
             size_t x = col - 5;
             unsigned want = x < n ? (unsigned char)text[off + x] : ' ';
-            assert(ascii(picture[row][col]) == want);
             bool cursor = x <= n && off + x == caret;
-            assert((picture[row][col].attrs & RENDER_ATTR_CURSOR) ==
-                   (cursor ? RENDER_ATTR_CURSOR : 0));
+            render_cell expected = {.glyph_index = want != ' ',
+                .atlas_slot = want == ' ' ? RENDER_NO_SLOT : want - ' ',
+                .fg = cursor ? 0xfbfbffu : 0x1d1d20u, .bg = cursor ? 0x226bc0u : 0xfbfbffu,
+                .attrs = cursor ? RENDER_ATTR_CURSOR : 0};
+            assert(!memcmp(&expected, &picture[row][col], sizeof expected));
         }
         off += n + (lf != NULL);
     }
@@ -137,6 +161,7 @@ static void sequence(void)
     tabs_view live;
     assert(tabs_open(f.tabs, 2, (const uint8_t *)"other", sizeof "other" - 1, false,
                      (tabs_view){0}, &live));
+    assert(point(&f, 33, 0, 0).kind == APP_PAINT_NOWHERE);
     f.frame.intent.key.buffer = 2;
     ap_submit(&f);
     assert(last.mode == RENDER_FULL && point(&f, 33, 0, 0).tab == 2);
@@ -176,9 +201,248 @@ static void chrome_scroll(void)
     expected_key = (font_key){0};
 }
 
+static void wrap_and_relabel(void)
+{
+    ap_fixture f;
+    ap_open(&f, 18, ROWS, 8, "abcdefghijklmnopqrstuvwxyz\nline two\nthree\nfour\nfive\nsix");
+    f.frame.intent.origin.wrap = true;
+    ap_submit(&f);
+    app_paint_hit wrapped = point(&f, 5, 2, 0);
+    assert(wrapped.kind == APP_PAINT_TEXT && wrapped.byte == 13 && wrapped.hi == 14);
+    f.frame.intent.action = VIEWPORT_SCROLL_Q8;
+    f.frame.intent.pixels_q8 = (int64_t)f.binding.cell_height * RENDER_Q8_ONE;
+    ++f.frame.intent.serial;
+    app_paint_result scrolled = ap_submit(&f);
+    assert(scrolled.answer.top.byte == 13 && scrolled.answer.selection.caret == 0);
+
+    ++f.frame.source.rank_serial;
+    app_paint_result relabel = ap_submit(&f);
+    assert(begun.update == LAYOUT_RELABEL && begun.intent.action == VIEWPORT_RESTORE);
+    assert(relabel.answer.top.byte == scrolled.answer.top.byte &&
+           relabel.answer.selection.caret == scrolled.answer.selection.caret);
+    assert(point(&f, 5, 1, 0).byte == 13);
+    f.frame.intent.origin.top = relabel.answer.top;
+    ap_replace(&f, 26, 0, "\n", 27);
+    f.frame.intent.action = VIEWPORT_FOLLOW;
+    f.frame.input_first = f.frame.input_last = 1;
+    app_paint_result typed = ap_submit(&f);
+    assert(typed.answer.top.byte == 13 && typed.answer.selection.caret == 27);
+    assert(point(&f, 5, 2, 0).byte == 27 && (picture[2][5].attrs & RENDER_ATTR_CURSOR));
+    ap_close(&f);
+}
+
+static void pressure_and_chrome_keys(void)
+{
+    ap_fixture f;
+    ap_open(&f, COLS, ROWS, 12, "© 〰 ®︎ ❤ ‼️ 🇦🇺 👩‍💻\nnext");
+    uint8_t title[TABS_COLS_MAX + 3];
+    memset(title, 'A', sizeof title);
+    title[0] = 0xff; /* replacement precedes the visible ASCII and ellipsis */
+    assert(tabs_rename(f.tabs, 0, title, sizeof title));
+    assert(tabs_set_modified(f.tabs, 0, true));
+    force_pressure = track_keys = true;
+    expected_key = (font_key){{(const uint8_t *)"〰", sizeof "〰" - 1}, 2, FONT_TEXT};
+    size_t matches = key_matches;
+    app_paint_result r = ap_submit(&f);
+    assert(r.retry_pressure && key_matches > matches);
+    assert(key_count > 5 && key_log[0] == 0xfffd && key_log[1] == 'A');
+    size_t end = 2;
+    while (key_log[end] == 'A') ++end;
+    assert(key_log[end++] == 0x2026 && key_log[end++] == 0x2022 && key_log[end] == 0x00a9);
+
+    uint32_t first[COLS * ROWS];
+    size_t n = key_count;
+    memcpy(first, key_log, n * sizeof *first);
+    key_count = 0;
+    r = ap_submit(&f);
+    assert(!r.retry_pressure && key_count == n && !memcmp(first, key_log, n * sizeof *first));
+    expected_key = (font_key){0};
+    key_count = 0;
+    force_pressure = track_keys = false;
+    ap_close(&f);
+}
+
+static void font_mail(const work_msg *m, void *ctx)
+{
+    assert(font_async_event(ctx, m));
+}
+
+static void settled_damage(void)
+{
+    ap_fixture f;
+    ap_open(&f, COLS, ROWS, 8, "é\nplain\né\nplain\né\n");
+    f.frame.intent.origin.top.subrow_q8 = f.binding.cell_height * RENDER_Q8_ONE / 2;
+    ap_submit(&f);
+    assert(ascii(picture[1][5]) == ' ');
+    font_async_version v = {1, 1};
+    uint64_t paint = font_async_paint_serial(f.font, v);
+    uint64_t deadline = os_now_ns() + UINT64_C(10000000000);
+    assert(os_waitset_add(&f.wait, os_wake_fd(work_pool_wake(&f.font_workers)), OS_WAIT_IN, 2) == OS_OK);
+    for (;;) {
+        work_mailbox_drain(&f.font_workers, font_mail, f.font);
+        font_async_update update = {0};
+        font_async_rc rc = font_async_step(f.font, 8, &update);
+        assert(rc == FONT_ASYNC_MORE || rc == FONT_ASYNC_WAIT || rc == FONT_ASYNC_OK);
+        if (font_async_paint_serial(f.font, v) != paint) break;
+        if (rc == FONT_ASYNC_WAIT) ap_wait(&f, deadline);
+    }
+    ap_submit(&f);
+    render_counters counts;
+    render_stats(f.render, &counts);
+    assert(last.mode == RENDER_PATCH && last.run_count == 2 && last.overscan_dirty);
+    assert(counts.rows == 3 && counts.tiles == 1 && picture[1][5].atlas_slot >= AP_SHEET);
+    assert(picture[1][5].glyph_index == picture[3][5].glyph_index &&
+           picture[1][5].glyph_index == picture[ROWS][5].glyph_index);
+    assert(point(&f, 5, 1, 0).hi == sizeof "é" - 1);
+
+    ++f.binding.geometry;
+    ap_bind(&f);
+    f.frame.intent.key.geometry = f.binding.geometry;
+    ap_submit(&f);
+    render_stats(f.render, &counts);
+    assert(last.mode == RENDER_FULL && counts.tiles == 1); /* staged atlas also needs the resident tile */
+    ap_close(&f);
+}
+
+static void font_activation(void)
+{
+    ap_fixture f;
+    ap_open(&f, COLS, ROWS, 8, "one");
+    ap_submit(&f);
+    font_async_version first = {1, 1};
+    assert(font_async_request(f.font, 2, &(font_request){.px = 15}) == FONT_ASYNC_OK);
+    uint64_t deadline = os_now_ns() + UINT64_C(10000000000);
+    assert(os_waitset_add(&f.wait, os_wake_fd(work_pool_wake(&f.font_workers)), OS_WAIT_IN, 2) == OS_OK);
+    font_async_update update = {0};
+    while (update.request_serial != 2 || update.version.generation == first.generation) {
+        work_mailbox_drain(&f.font_workers, font_mail, f.font);
+        font_async_rc rc = font_async_step(f.font, 8, &update);
+        assert(rc == FONT_ASYNC_MORE || rc == FONT_ASYNC_WAIT || rc == FONT_ASYNC_OK);
+        if (rc == FONT_ASYNC_WAIT) ap_wait(&f, deadline);
+    }
+    assert(update.request_serial == 2 && update.version.generation > first.generation);
+    f.binding.font.generation = update.version.generation;
+    ap_bind(&f);
+    assert(app_paint_begin(f.paint, &f.frame) == LAYOUT_READY);
+    refusal = RENDER_BUSY;
+    assert(ap_step(&f).render == RENDER_BUSY);
+    assert(font_async_sheet(f.font, first));
+    refusal = RENDER_OK;
+    app_paint_result r = ap_step(&f);
+    assert(r.layout == LAYOUT_READY && r.render == RENDER_OK && r.frame.frame);
+    assert(last.stamp.font.generation == update.version.generation && !font_async_sheet(f.font, first));
+    ap_retire(&f);
+    ap_close(&f);
+}
+
+static bool mapped_ok(void *ctx, const piece_backing *b)
+{
+    return ctx == b->ctx;
+}
+
+static void keep_map(void *ctx) { (void)ctx; }
+
+static void replace_with_map(ap_fixture *f, os_map *map, const char *text)
+{
+    size_t len = strlen(text);
+    os_file file = {.fd = memfd_create("app-paint-rank", MFD_CLOEXEC)};
+    assert(file.fd >= 0);
+    assert(write(file.fd, text, len) == (ssize_t)len);
+    assert(os_map_file(map, &file, 0, len) == OS_OK);
+    os_file_close(&file);
+    os_fault_id fault;
+    assert(os_fault_register(map, &fault) == OS_OK);
+    piece_snapshot_release(f->snapshot);
+    piece_close(f->tree);
+    piece_backing b = {.bytes = map->addr, .len = len, .fault = fault, .ctx = map,
+        .acquire = keep_map, .release = keep_map};
+    assert(piece_open_mapped(f->reserve, &b, &f->tree) == PIECE_OK);
+    assert(piece_snapshot_take(f->tree, &f->snapshot) == PIECE_OK);
+    f->frame.source = (layout_source){f->snapshot, mapped_ok, map, 1};
+}
+
+static void unexpected_mail(const work_msg *m, void *ctx)
+{
+    (void)m;
+    (void)ctx;
+    assert(false);
+}
+
+static void shared_reader(void)
+{
+    work_pool reader;
+    assert(work_pool_init(&reader, 1, 0) == 0);
+    ap_fixture first, second;
+    ap_open_on(&first, COLS, ROWS, 8, "", &reader);
+    ap_open_on(&second, COLS, ROWS, 8, "", &reader);
+    os_map maps[2];
+    const char *text = "a\nb\nc\nd\ne\nf";
+    replace_with_map(&first, &maps[0], text);
+    replace_with_map(&second, &maps[1], text);
+    app_paint *painters[] = {first.paint, second.paint};
+    app_paint_result results[2];
+    first.frame.intent.action = second.frame.intent.action = VIEWPORT_SEEK_LINE;
+    first.frame.intent.target = second.frame.intent.target = 1;
+    assert(app_paint_begin(first.paint, &first.frame) == LAYOUT_READY);
+    assert(app_paint_begin(second.paint, &second.frame) == LAYOUT_READY);
+    while (app_paint_step_all(painters, 2, UTF8_GRAPHEME_BUDGET, results)) {}
+    assert(results[0].layout == LAYOUT_WAIT && results[1].layout == LAYOUT_WAIT);
+    assert(point(&first, 5, 1, 0).kind == APP_PAINT_NOWHERE);
+    ap_fixture *fixtures[] = {&first, &second};
+    for (size_t i = 0; i < 2; ++i) {
+        ap_fixture *f = fixtures[i];
+        const piece_backing *b = piece_view_backing(piece_snapshot_view(f->snapshot));
+        uint32_t count;
+        assert(piece_lines_count(b, 0, &count, 1) && count == 5);
+        assert(piece_lines_adopt(f->tree, b->fault, 0, &count, 1));
+        bool more;
+        assert(piece_lines_resolve(f->tree, PIECE_MAX_HEIGHT + 1, &more) == PIECE_OK && !more);
+        piece_snapshot_release(f->snapshot);
+        assert(piece_snapshot_take(f->tree, &f->snapshot) == PIECE_OK);
+        f->frame.source.snapshot = f->snapshot;
+        ++f->frame.source.rank_serial;
+        assert(app_paint_begin(f->paint, &f->frame) == LAYOUT_READY);
+        assert(begun.update == LAYOUT_RELABEL && begun.intent.action == VIEWPORT_SEEK_LINE);
+    }
+
+    assert(os_waitset_add(&first.wait, os_wake_fd(work_pool_wake(&reader)), OS_WAIT_IN, 2) == OS_OK);
+    uint64_t deadline = os_now_ns() + UINT64_C(10000000000);
+    bool accepted[2] = {false};
+    while (!accepted[0] || !accepted[1]) {
+        work_mailbox_drain(&reader, unexpected_mail, NULL);
+        bool more = app_paint_step_all(painters, 2, UTF8_GRAPHEME_BUDGET, results);
+        for (size_t i = 0; i < 2; ++i) {
+            if (accepted[i]) continue;
+            if (results[i].frame.frame) {
+                assert(results[i].layout == LAYOUT_READY && results[i].answer.top.byte == 2);
+                accepted[i] = true;
+            } else assert(results[i].layout == LAYOUT_WAIT || results[i].layout == LAYOUT_MORE);
+        }
+        if (!more && (!accepted[0] || !accepted[1])) ap_wait(&first, deadline);
+    }
+    assert(point(&first, 5, 1, 0).byte == 2 && point(&second, 5, 1, 0).byte == 2);
+    const piece_backing *b1 = piece_view_backing(piece_snapshot_view(first.snapshot));
+    const piece_backing *b2 = piece_view_backing(piece_snapshot_view(second.snapshot));
+    os_fault_id ids[] = {b1->fault, b2->fault};
+    ap_retire(&first);
+    ap_retire(&second);
+    ap_close_on(&first, false);
+    ap_close_on(&second, false);
+    work_pool_shutdown(&reader);
+    for (size_t i = 0; i < 2; ++i) {
+        os_fault_retire(ids[i]);
+        os_unmap(&maps[i]);
+    }
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 1 || !strcmp(argv[1], "sequence")) sequence();
     if (argc == 1 || !strcmp(argv[1], "chrome-scroll")) chrome_scroll();
-    puts("app_paint: frame, refusal, edit ancestry, row damage, font key, pointer, status and scroll");
+    if (argc == 1 || !strcmp(argv[1], "wrap-relabel")) wrap_and_relabel();
+    if (argc == 1 || !strcmp(argv[1], "pressure")) pressure_and_chrome_keys();
+    if (argc == 1 || !strcmp(argv[1], "settlement")) settled_damage();
+    if (argc == 1 || !strcmp(argv[1], "activation")) font_activation();
+    if (argc == 1 || !strcmp(argv[1], "shared-reader")) shared_reader();
+    puts("app_paint: frame, refusal, edit ancestry, row damage, font keys and settlement, reader, pointer, status and scroll");
 }

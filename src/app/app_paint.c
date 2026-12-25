@@ -223,6 +223,11 @@ render_rc app_paint_bind(app_paint *p, render *renderer, font_async *font,
     p->font = font;
     p->renderer = renderer;
     p->staged = true;
+    /* A new renderer epoch starts with an empty runtime atlas. Queue
+     * resident images during binding so even an input-bearing first frame
+     * can deliver them. The renderer deduplicates already delivered slots. */
+    for (uint32_t i = 0; i < b->runtime.count; ++i)
+        render_image_changed(renderer, b->font, b->runtime.first + i);
     for (uint32_t i = 0; i < RENDER_ASCII_COUNT; ++i) {
         render_image_id id;
         p->ascii[i] = blank(0, 0);
@@ -318,6 +323,9 @@ static void glyph(void *ctx, const uint8_t *bytes, size_t n, uint32_t span, rend
 static void tab_token(void *ctx, const uint8_t *bytes, size_t n, uint32_t span, render_cell *c)
 {
     app_paint *p = ctx;
+    /* At most one painted cluster per strip cell plus one replacement
+     * ellipsis per tab. Two entries per column cover both calls. */
+    ASSERT(p->tab_glyph_count < 2 * p->binding.cols);
     tab_glyph *key = &p->tab_glyphs[p->tab_glyph_count++];
     key->len = n;
     if (n <= sizeof key->bytes) memcpy(key->bytes, bytes, n);

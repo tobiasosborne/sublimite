@@ -29,8 +29,8 @@ static inline void ap_bind(ap_fixture *f)
     assert(app_paint_bind(f->paint, f->render, f->font, &f->binding, NULL) == RENDER_OK);
 }
 
-static inline void ap_open(ap_fixture *f, uint32_t cols, uint32_t rows,
-                           uint32_t slots, const char *content)
+static inline void ap_open_on(ap_fixture *f, uint32_t cols, uint32_t rows,
+                              uint32_t slots, const char *content, work_pool *reader)
 {
     memset(f, 0, sizeof *f);
     const font_sheet *sheet = font_bootstrap(15); /* smaller of the two landed bakes */
@@ -45,11 +45,14 @@ static inline void ap_open(ap_fixture *f, uint32_t cols, uint32_t rows,
         .target_bytes = stride * ph, .tile_descriptors = slots, .tile_bytes = slots * tile};
     f->binding = (render_binding){1, 1, {1, 1}, pw, ph, cols, rows, w, h, stride,
         {0, AP_SHEET}, {AP_SHEET, slots}, 1};
-    assert(work_pool_init(&f->reader, 1, 0) == 0);
+    if (!reader) {
+        assert(work_pool_init(&f->reader, 1, 0) == 0);
+        reader = &f->reader;
+    }
     assert(work_pool_init_foreground(&f->font_workers, 1, 0) == 0);
     assert(base_arena_init(&f->layout_arena, (size_t)VIEWPORT_DISPLAY_MAX * 256) == 0);
     assert(layout_open(&f->layout_arena, (layout_limits){rows - 1, cols, UTF8_GRAPHEME_BUDGET},
-                       &f->reader, &f->layout) == LAYOUT_READY);
+                       reader, &f->layout) == LAYOUT_READY);
     assert(base_arena_init(&f->paint_arena, (cells + cols) * 64 + sizeof(tabs_tab) * 16) == 0);
     assert(tabs_init(&f->paint_arena, 4, &f->tabs)); /* room for paging and reordering */
     tabs_view live;
@@ -81,6 +84,12 @@ static inline void ap_open(ap_fixture *f, uint32_t cols, uint32_t rows,
         .action = VIEWPORT_RESTORE, .selection = {.preferred_col = UINT64_MAX}},
         .source = {.snapshot = f->snapshot, .rank_serial = 1}, .tabs = f->tabs,
         .status = {.line = 1, .column = 1}, .gutter_cols = 1, .tab_cols = 4};
+}
+
+static inline void ap_open(ap_fixture *f, uint32_t cols, uint32_t rows,
+                           uint32_t slots, const char *content)
+{
+    ap_open_on(f, cols, rows, slots, content, NULL);
 }
 
 static inline void ap_feedback(ap_fixture *f)
@@ -143,7 +152,7 @@ static inline void ap_replace(ap_fixture *f, uint64_t off, uint64_t del,
     f->frame.intent.selection.caret = f->frame.intent.selection.mark = caret;
 }
 
-static inline void ap_close(ap_fixture *f)
+static inline void ap_close_on(ap_fixture *f, bool own_reader)
 {
     app_paint_cancel(f->paint);
     assert(layout_close(f->layout) == LAYOUT_READY);
@@ -159,7 +168,7 @@ static inline void ap_close(ap_fixture *f)
     os_waitset_close(&f->wait);
     os_wake_close(&f->wake);
     work_pool_shutdown(&f->font_workers);
-    work_pool_shutdown(&f->reader);
+    if (own_reader) work_pool_shutdown(&f->reader);
     piece_snapshot_release(f->snapshot);
     piece_close(f->tree);
     piece_reserve_destroy(f->reserve);
@@ -167,6 +176,11 @@ static inline void ap_close(ap_fixture *f)
     base_arena_free(&f->font_arena);
     base_arena_free(&f->paint_arena);
     base_arena_free(&f->layout_arena);
+}
+
+static inline void ap_close(ap_fixture *f)
+{
+    ap_close_on(f, true);
 }
 
 #endif
