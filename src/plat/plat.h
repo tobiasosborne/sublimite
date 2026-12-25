@@ -34,6 +34,9 @@ typedef struct {
     plat_key_action action; plat_text text; uint8_t len, utf8[PLAT_UTF8_MAX];
     bool stale;                      /* a PRESS that may only be the repeat of a key already down when
                                       * the keyboard came or the layout changed; false after its release */
+    uint64_t mark;                   /* of a PRESS: the number of the newest PLAT_MARK if the key is known to have
+                                      * gone down after the server took the mark, however late either arrives;
+                                      * else 0, as for a press in the same millisecond or without a time */
 } plat_key;
 typedef struct {
     int32_t x_px, y_px, dx_q8, dy_q8;
@@ -58,14 +61,16 @@ typedef struct {
     plat_backend backend; const char *title; uint32_t initial_w_px, initial_h_px;
 } plat_config;
 typedef enum { PLAT_MAP, PLAT_ACTIVATE, PLAT_THEME, PLAT_CURSOR,
-               PLAT_BLINK_TIMER, PLAT_KEY_REPEAT, PLAT_TITLE } plat_window_op;
+               PLAT_BLINK_TIMER, PLAT_KEY_REPEAT, PLAT_TITLE, PLAT_MARK } plat_window_op;
 typedef enum { PLAT_CURSOR_DEFAULT, PLAT_CURSOR_TEXT } plat_cursor;
 typedef struct {
     plat_window_op op;
     union { struct { const char *token, *startup_id; } activation;
             bool dark; plat_cursor cursor; uint32_t blink_ms;
             struct { uint32_t delay_ms, rate_hz; } repeat;
-            const char *title; /* copied; under IPC_ACTIVATION_CAP bytes */ } u;
+            const char *title; /* copied; under IPC_ACTIVATION_CAP bytes */
+            uint64_t mark;     /* not 0, and the caller makes it larger each time; replaces the mark before,
+                                * see plat_key.mark. After PLAT_BUSY it was not taken: send it again */ } u;
 } plat_window_cmd;
 
 plat_result plat_open(plat **out, const plat_config *cfg);
