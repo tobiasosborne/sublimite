@@ -172,3 +172,109 @@ Items 5 and 6 are where size hid bugs: M5 and M4 live in them. Item 1 hid a symp
 9. The author's 10 GiB test allows three times the S4 raw-byte bound. State the real bound.
 10. The gutter relabel copy (`1595-1605`) has no check of its digits. My probe can be ported.
 11. `row_query` builds rows without counting them as intervals (`907`), so the interval counter misses motion queries.
+
+---
+
+# Re-check at 5ee58b5
+
+**Verdict: DO NOT LAND.** M1 to M6 are fixed. The correction adds two new faults, M7 and M8. Each has a run counter-example and a fix of one to three lines.
+
+Read: `git diff 43ff8ea 5ee58b5 -- src/layout tests bench fuzz`, the send-back brief, E11 and E12. No source file was changed. Times are (M), release build, battery "Charging", load1 about 4 to 7, other probes running. The arguments rest on counts, not times.
+
+## The six items
+
+| Item | Counter-example | 43ff8ea | 5ee58b5 | |
+|---|---|---|---|---|
+| M1 | 20 lines, row 10 px, height 103: visible part of the caret row | 3 of 10 px | 10 of 10 px, also at 100, 106, 109 | fixed |
+| M2 | LF + 70,000 bytes, scroll up one row from byte 1 | row 0 approximate, no number, click refused | exact, number 1, click gives byte 0 | fixed |
+| M3 | 30,000-byte CJK line, clip: LEFT / WORD_LEFT / SELECT_WORD, steps | 10,750 / 10,763 / 10,553 | 153 / 157 / 159 | fixed |
+| M3 | SELECT_LINE, 80,000 bytes, mapped, no line index, steps | 29,687 | 183 | fixed |
+| M4 | 64,000-byte word, wrap 80: WORD_RIGHT / SELECT_WORD / WORD_LEFT, steps | 25,201 / 36,976 / 47,186 | 200 / 262 / 306 | fixed |
+| M4 | the same at wrap 10, WORD_RIGHT; SCROLL −300 rows, steps | 200,206; 9,549 | 208; 127 | fixed |
+| M5 | paste of 1 to 20 lines, window 10 | caret on row 0 from 9 lines (wrap) | minimum reveal in both modes; top 28 with and without the previous picture | fixed |
+| M6 | one typed character in a 4 MB line, clip, raw bytes (S4: 5,308,740 at R = 40) | 6,522,445 | 3,901,005 | fixed |
+
+**M6, cache.** The cached grid predicate cannot go stale across an edit. Its key is `attempt`, and every `layout_begin` that is not an in-place RELABEL increments that. An in-place RELABEL keeps the text. I inserted and deleted LF, CR and CRLF at every offset from −4 to +4 around three grids, ASCII and CJK, clip and wrap: 1,296 edits, of which 391 moved the line start of the first row. Every frame equalled that of a fresh layout. In the oracle's grid mode half of the edits now also fall beside a grid.
+
+## New must-fix
+
+### M7. RELABEL drops the scroll that brings the caret into view
+
+`src/layout/layout.c:1686`. `reuse_rows` is true for every RELABEL whose key, geometry and pre-placement top equal those of the displayed picture. It then skips the band, `place` and `reveal_horizontal`. At 43ff8ea `relabel_only` also required an unchanged selection. That condition was lost when the two flags were merged.
+
+Input (`build/review/edge2.c`): lines `a\n`, 10 columns by 10 rows, top 0, caret at byte 18 on the last row, displayed. DOWN begins with intent serial 2. While its rows are being emitted, or when it is READY but not yet presented, newer line counts arrive. L5 sends RELABEL with the **same key, the same intent serial and a larger rank serial**, the form that layout.h gives for a late rank (it names only the suspended request; Q10 names any late rank with the same text and request).
+
+| Command | Expected (no RELABEL) | With RELABEL at 5ee58b5 |
+|---|---|---|
+| DOWN on the last row | top 2, caret visible | top 0, caret 20 below the window, no caret painted |
+| UP on the first row | top 98, caret visible | top 100, caret 98 above the window |
+| END of a 200-byte line, clip | hscroll 191 | hscroll 0, caret right of the window |
+| DOC_END, clip and wrap | last page | top 0, caret 1200 off screen |
+
+14 of 20 RELABEL frames had no caret. At 43ff8ea it was 0 of 20. The frame is READY and can be presented, so the user presses an arrow key and the caret leaves the screen. This can happen while the line index of a freshly opened file is still growing.
+
+Fix: for RELABEL, also require `l->answer.selection.caret == old->answer.selection.caret`. A caret that the user scrolled off screen on purpose stays off screen, as intended. In a patched copy (`fixed_layout.c`) 0 of 20 frames lack the caret, the gutter-digit probe is still correct, and the oracle finds no difference.
+
+### M8. A zero-credit step returns WAIT after the reader has finished, and the wake is lost
+
+`src/layout/layout.c:1644`. With `credit == 0` the function returns WAIT from `reader_wait` before `retire_reader` looks at the job. Layout.h permits zero credit. E11 says that WAIT means nothing can advance until the reader wakes the UI. Here the reader has already done so.
+
+Input (`build/review/edge.c`): a mapped text, step until WAIT, wait for the wake, drain it, then `layout_step(l, 0, ...)`. Expected MORE. Actual WAIT, and no further wake comes within 1 s. An event loop that trusts WAIT sleeps until some other event arrives. `build/review/two0.c` shows this with three layouts on one reader and an occasional zero grant: every owner says WAIT and no wake comes in 3 s.
+
+It needs a zero grant, so an L5 that never passes zero does not meet it. I still count it as must-fix, because it breaks E11 as signed and the result is a hang.
+
+Fix: move the `!credit` test below `retire_reader` and the `reader_wait` check, and return MORE there. That does no work on the text. In the patched copy the same loop finished 7,277 frames with 25,359 sleeps and no lost wake.
+
+## The three wakes, otherwise
+
+- **Reader.** With nonzero grants I found no lost wake. Three mapped layouts shared one reader under random begins, supersedes and cancels, and the loop slept only when all said WAIT: 8,749 sleeps (release), 4,179 (ASan), 1,102 (TSan). The slot is released before the pool wakes the UI, so a completion between check and sleep leaves the wake pending. L5 must step **every** layout on a wake of the shared reader.
+- **RELABEL.** SEEK_LINE on an unindexed file now returns WAIT and never MORE in 50 ms of calls (before: 107,512 times MORE). The author's suite covers its release by a larger rank serial.
+- **Superseding begin and close.** Both are covered by the author's suite with a held reader. They passed here under ASan and TSan.
+
+## What ran
+
+| Run | Result |
+|---|---|
+| Oracle, release, caret row must be fully visible | short 90,346 texts, 541,622 edits; grid 2,382 and 4,748; mapped 30,489 and 182,869: no difference |
+| Oracle, sanitizers | ASan grid 583 texts, 1,171 edits; TSan mapped 4,582 and 27,382: clean |
+| Faults and cancels (release, ASan, TSan) | 140 of 140 CONFLICT, 3,000 cancels, one owner left |
+| `layout_test` (release, ASan, TSan), `law2_layout_test` | pass |
+| `layout_fuzz`, own seed, 46 s | 4,552 runs, clean, output outside the tracked corpus |
+
+The oracle does not send RELABEL, so it could not find M7. It passes only nonzero credit, so it could not find M8.
+
+## Backlog
+
+Done from round 1: 1, 2, 3, 5, 6, 8, 9, 10 and 11. Item 4 was done, but it introduced M7.
+
+Still open or new:
+
+- 7 (open). A key in a mapped 200 KB file still costs about 7 to 9 reader round trips: mean 0.46 ms, against 0.24 to 0.27 ms in memory. Watch it under G1.
+- 12. PAGE_UP in clip mode inside a 10 GiB line inspects 6,578,657 raw bytes. This is over the 5,308,740 that S4 gives for one placement, because the motion walks a page first. It was 14,410,209 at 43ff8ea. It is not a typing path. State a bound for page motions.
+- 13. `layout.c` is 1,849 lines, 11 fewer than before. The larger cut from round 1 (no all-starts table) remains possible.
+- 14. Say in layout.h that all layouts on one reader must be stepped after its wake, and when L5 should use RELABEL rather than DECORATE.
+
+---
+
+# Check of 115ce80
+
+**Verdict: LAND.** M7 and M8 are fixed. No new must-fix. This also covers 14a305b, which changes one comment and one test; `layout.c` is identical.
+
+**M7.** Your rule is right and mine was too weak: a caret that does not move can still need its reveal. `edge2.c`: 0 of 20 RELABEL frames without a caret (5ee58b5: 14). **M8.** `edge.c` gives MORE after the wake is spent. `two0.c` with zero grants loses no wake in release, ASan and TSan.
+
+**Extended oracle.** It sends RELABEL before presentation (waiting, filling, READY), RELABEL of a presented frame (RESTORE, the answer's top and selection), and zero grants. An early RELABEL must give the same top, hscroll and selection as no RELABEL. A late one must move nothing and paint 0 rows. At 5ee58b5 it finds M7 (short texts) and M8 (mapped texts), and it finds each alone when only that fix is reverted. At 115ce80 there is no difference:
+
+| Run | Texts | Edits | RELABEL before / after presentation | Zero grants |
+|---|---|---|---|---|
+| release: short, grid, mapped | 28,741 + 1,104 + 11,609 | 244,067 | 244,446 / 146,578 | 21,134,281 |
+| ASan: short, grid, mapped | 6,935 + 323 + 4,949 | 71,754 | 71,771 / 42,958 | 6,089,175 |
+
+I widened one oracle bound: a RELABEL during the rank read asks for the rank once more, so I allow one rank query per observation.
+
+**Harm.** None found. After a scroll that hides the caret, a RELABEL in the documented form keeps the top and paints 0 cells (`harm.c`). The typing path is unchanged: an EDIT never reused a whole picture, and cells per key equal those at 5ee58b5 (141 to 145 with a shared prefix).
+
+**Cancel, close, begin.** No change in results. A zero-credit step may now release an abandoned reader's snapshot, on the UI thread as before. Close and begin retire the reader themselves.
+
+**Suite.** At 14a305b `layout_test` passes in release, ASan and TSan, its E11 cases 25 times each, and Law 2 passes. The old M8 test did fail here once, under ASan. The new one has no such race: the single worker sends earlier wakes before it takes the held job. It fails when M8 is reverted, and `relabel_follow` fails when M7 is reverted.
+
+**Backlog.** 15. The presented-frame comment is right, but should say "the answer's top **and selection**"; with the request's old selection the caret jumps back (6,060 to 6,000 in `harm.c`). 16. A RELABEL of an unpresented EDIT repaints all 40 rows, and so does the next key (5,564 cells each, as at 5ee58b5). Advise L5 to present first, then relabel.
