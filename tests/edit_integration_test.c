@@ -410,9 +410,11 @@ static void t_fair(void)
     named_do(&s, &a, edit_continue(a.edit, 0));
     session next;
     restart(&next);
-    REQUIRE(session_buffer(&next, a.owner)->tree && session_buffer(&next, b.owner)->tree);
-    REQUIRE(piece_length(piece_tree_view(session_buffer(&next, a.owner)->tree)) == sizeof disk - 8);
-    REQUIRE(piece_length(piece_tree_view(session_buffer(&next, b.owner)->tree)) == keys + 1);
+    static uint8_t want[sizeof disk];
+    size_t n = text_of(&b, want, sizeof want);
+    REQUIRE(n == keys + 1 && text_is(&next, b.owner, want, n));
+    n = text_of(&a, want, sizeof want);
+    REQUIRE(n == sizeof disk - 8 && text_is(&next, a.owner, want, n));
     session_close(&next);
     end();
 }
@@ -510,6 +512,11 @@ static size_t settle_maintenance(void)
         REQUIRE(edit_maintain(a.edit, 1, PIECE_MAX_HEIGHT + 1, 1, &more) == EDIT_OK);
         REQUIRE(slices < 10000); /* (G) a stop for a report that never settles */
     }
+    /* Quiet is true: unbounded budgets find nothing left. */
+    size_t live = piece_test_measure(a.tree).live_slots;
+    bool more;
+    REQUIRE(edit_maintain(a.edit, SIZE_MAX, SIZE_MAX, 0, &more) == EDIT_OK && !more);
+    REQUIRE(piece_test_measure(a.tree).live_slots == live);
     return slices;
 }
 

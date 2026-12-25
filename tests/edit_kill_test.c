@@ -103,17 +103,20 @@ typedef struct scenario {
 } scenario;
 
 static const uint8_t one_byte[] = "x";
+/* A third splice cuts across the first one's end, so its undo restores the
+ * file's bytes and typed ones side by side: 16 B a piece and more, or undo
+ * would keep one copy (undo.c, prepare_inverse). */
 static const scenario scenarios[] = {
     {.name = "key", .act = KEY, .splices = 1, .splice = {{7, 0, one_byte, 1}}},
     {.name = "undo-one", .act = UNDO, .splices = 1, .splice = {{9000, 5000, NULL, 0}}},
     {.name = "undo", .act = UNDO, .splices = 3,
-     .splice = {{9000, 5000, paste, PASTE}, {100, 24, NULL, 0}, {40, 0, paste, 3}}},
-    {.name = "undo-by-value", .act = UNDO, .embargoed = true, .splices = 2,
-     .splice = {{9000, 5000, paste, 1}, {100, 24, NULL, 0}}},
-    {.name = "undo-begun-again", .act = UNDO, .strikes = true, .splices = 2,
-     .splice = {{9000, 5000, paste, 1}, {100, 24, NULL, 0}}},
+     .splice = {{9000, 5000, paste, PASTE}, {100, 24, NULL, 0}, {8926, 100, paste, 3}}},
+    {.name = "undo-by-value", .act = UNDO, .embargoed = true, .splices = 3,
+     .splice = {{9000, 5000, paste, 1}, {100, 24, NULL, 0}, {8926, 101, NULL, 0}}},
+    {.name = "undo-begun-again", .act = UNDO, .strikes = true, .splices = 3,
+     .splice = {{9000, 5000, paste, 1}, {100, 24, NULL, 0}, {8926, 101, NULL, 0}}},
     {.name = "redo", .act = REDO, .splices = 3,
-     .splice = {{9000, 5000, paste, PASTE}, {100, 24, NULL, 0}, {40, 0, paste, 3}}},
+     .splice = {{9000, 5000, paste, PASTE}, {100, 24, NULL, 0}, {8926, 100, paste, 3}}},
     {.name = "replace", .act = REPLACE, .splices = 1, .splice = {{0, FILE_BYTES, one_byte, 1}}},
     {.name = "paste", .act = OVER, .splices = 1, .splice = {{0, FILE_BYTES, paste, PASTE}}},
     {.name = "torn-undo-group", .act = UNDO, .untitled = true, .splices = 1,
