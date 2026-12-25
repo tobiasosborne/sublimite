@@ -2,38 +2,54 @@
 
 Read order: this file → `CLAUDE.md` → `docs/PLAN_V2.md` section 6 → `docs/decisions/wave0-plan-amendments.md` from A22 on.
 
-## State (2026-12-25, evening)
+## State (2026-12-26, after the wind-up)
 
 - v2 replaces v1. v1 is in cold maintenance: no v1 work (A32).
 - Work goes in steps Tobias can try (law 10). **Step 1, the preview, runs**: `make all`, then
-  `build/sublimite-v2 [--font-size POINTS] [FILE]`. It opens, types, undoes, scrolls, saves and quits in an X11 window.
-  It has no crash recovery and no clipboard, find, tabs, open or Save As; the title says "PREVIEW, no crash recovery".
-- What landed today, with reviews: [worklog](docs/worklog/2026-12-25.md).
-- `bd ready` and `bd list --status in_progress` are the live lists.
+  `build/sublimite-v2 [--font-size POINTS] [FILE]`. It opens, types, undoes, scrolls, saves and quits in an X11 window. Only
+  Ctrl+Enter answers a question. It has **no crash recovery**, and no clipboard, find, tabs, open or Save As.
+- **Step 2, crash recovery, is written but NOT on v2.** Three parts wait on pushed branches and land only together (below).
+  Recovery, rotation and savectl are on v2, but the editor does not call them yet.
+- All lanes were green on the merged tree of 1.51, the last code landing.
+- What landed, with reviews: [worklog](docs/worklog/2026-12-25.md). `bd ready` is the live list.
 
 ## Order from here
 
-1. **Found in the preview, ahead of everything**: v2-dvw (a held arrow runs on after release; a click after a key lands on the
-   newer picture), v2-yah (Home leaves the view scrolled), v2-cac (late CJK and emoji), v2-p00 (land the GUI tester's
-   driver from `t3/gui-fuzz`; a short fixed-seed run joins the landing run). Anything Tobias or the tester finds goes here.
-2. **Step 2, crash recovery**: v2-t30 with v2-5ps (journal reader and chmod, running) → v2-0fv.32 savectl →
-   v2-0fv.31 the edit kernel on the real journal → v2-0fv.25 L2-3 → v2-0fv.34 the rest of minimal L5 (parked parts:
-   `t3/minimal-app-parts-3-5`) → v2-0fv.37 → v2-0fv.40, the check: kill the running editor and compare.
-3. **Step 3, daily use**: find v2-4tr.8, close prompt .9, clipboard .11, rotation v2-0fv.30, in-place save .33, v2-0fv.36,
-   v2-hy8, v2-1ph, v2-3wm; then v2-4tr.10, Tobias tries it.
+1. **Finish step 2** (v2-0fv.34, then v2-a9c with its application part). The state and the next step are comments on the beads.
+   1. v2-0fv.34, `t3/app-recovery`: one BLOCKER is open. After a full disk for one Ctrl+S and then a file directory that fails for
+      a moment, the checkpoint by value is given up until the next save. The one-condition repair passes the reviewer's cases, but
+      at 7 failed steps the two checkpoints revoke each other without end (test `shut_3`). Decide who may ask for a checkpoint
+      while a controller is unwinding. The advisor decides on the design.
+   2. v2-a9c, `t3/journal-in-memory`: the journal goes on in memory when its disk refuses it. Written, not reviewed.
+   3. `t3/app-journal-care`: the application's part of rotation and of v2-a9c. Written, not reviewed; case `full_profile` is open.
+      One fresh reviewer may read 2 and 3 together.
+   - **Never land v2-0fv.34 alone**: without v2-a9c an unreadable journal ends the start with exit 1.
+2. **The tester's round on step 2, before anyone uses it on real files.** Then v2-0fv.37, v2-ebd and v2-0fv.40, the check: kill the
+   running editor and compare.
+3. **Found in the preview or by the tester**: always ahead of every backlog. Open: v2-vh1 (a very long line), v2-43y (`right_behind`
+   can go into check-drive now), v2-0pe.
+4. **Step 3, daily use**: find v2-4tr.8, close prompt .9, clipboard .11, in-place save v2-0fv.33, Save As v2-xub, v2-mxx, v2-a8v,
+   v2-0fv.36, v2-hy8, v2-1ph, v2-3wm; then v2-4tr.10, Tobias tries it.
 
-| Branch | What it is |
+| Branch (all pushed) | What it is |
 |---|---|
-| `t3/implement-safe-savectl-controller` 951bdec7 | savectl, REJECTED in round 2 with two narrow MAJORs. The advisor decides (see below). |
-| `t3/journal-identity-followup` | v2-t30 and v2-5ps, running; the advisor's conditions are on the beads. |
-| `t3/gui-fuzz` | The GUI tester's driver, model and scenarios. The advisor's agent owns it. |
-| `t3/minimal-app-parts-3-5` | Parked parts of minimal L5 for step 2. |
+| `t3/app-recovery` bb2e7f97 | Step 2, the application. WIP, NOT TO LAND: a red case. Its record: `docs/reviews/step2-app-recovery-landing-opus.md` there. |
+| `t3/journal-in-memory` a7caf40e | Step 2, the journal in memory. Not reviewed. check green but for `unseen_question` (repaired in 1.50); check-tsan and fuzz-smoke not run on it. |
+| `t3/app-journal-care` 7fbfd97a | Step 2, the application's part of both. Lacks the repairs of the two branches above. |
+| `t3/displaced-peers` 0b037e4f | Red evidence for v2-mxx. WIP, not to land. |
 | `t3/wip-2b1-append-bench` c0a571e | Append latency bench. **Its default run writes over 1 TB. Do not run or land it as it is.** |
+
+## Known faults on v2
+
+- No crash recovery: a kill loses what was not saved. The title says so.
+- With the journal's disk full the row says "That change was not made", but the first such letter appears once there is room.
+- A very long line shows wrongly (v2-vh1). A save asks once after a chmod (v2-3wm).
+- While an X server hangs, the window may use a full CPU core as long as a question waits (v2-43y; from reading, not seen).
+- Not tried on a real display with Cinnamon's window manager by a tester: the question rules of 2.16.
 
 ## Open with the advisor
 
-- savectl, v2-0fv.32: the two MAJORs of round 2, the wording for CANCELLED with checkpoint 0 in journal.h, and whether a close
-  after FINISHED with a refused source needs the discard word.
+- v2-0fv.34: who may ask for a checkpoint while a controller is unwinding (above).
 
 **What the orchestrator decides alone.** Everything except the crash-safety chain (file, journal, undo, edit, savectl,
 session), an item rejected after its last round, and what Tobias would notice in use or that changes scope. Fix a wrong signed
@@ -70,7 +86,7 @@ with no further review.
 - A failure that names `/tmp`, a corpus or a display is a reboot fault: rebuild and run again. Never weaken a test.
 - Xvfb: an explicit unused display, `-noreset -nolisten tcp`, stopped by PID. **Never use `:0`: unset DISPLAY and WAYLAND_DISPLAY
   before running the editor by hand, and give it disposable XDG directories.** check-contract takes displays :120 to :199,
-  check-run :270 to :279.
+  check-run :270 to :279, check-drive :360 to :379.
 - Off limits: `~/.local/bin/sublimite`, v1's config, profile and journals, and the working trees `sublimite`,
   `sublimite-v1-inspect` and `sublimite-v1-oracle`. Read v1 source with `git show main:<path>`.
 - Do not delete worktrees or local branches. Cleanup waits for Tobias.
