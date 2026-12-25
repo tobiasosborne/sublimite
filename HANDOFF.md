@@ -35,7 +35,8 @@ edit-core wip, the signed `savectl.h`); it is never landed itself. Each bead has
 | `t3/wave1-base` 867aca85 | Common starting point for Wave 1 jobs. Never landed. Refresh it from v2 once 2b-1 and edit-core land. `journal_sync` has A37's payer in the signature, not its crediting. |
 | `t3/implement-x11-platform-window` 3bffca01 | X11 window (v2-4tr.3), in its one fix round, now on Opus: the Codex filter stopped Sol (`docs/briefs/W2-plat-window-sendback.md`). |
 | `t3/implement-journal-writer` 874dff7c | 2b-1 journal writer (v2-0fv.28), fixed and merged with v2; the last look and the lanes run. Lands as 1.36 if both pass, after one text change the advisor ruled on: WAIT answers the empty position of a request without a result, whatever the writer holds. Local `t3/land-journal-writer` (`docs/briefs/L2-2b1-journal-writer-sendback.md`, A37). |
-| (no push yet) | Running from `t3/wave1-base`: edit-core finish (v2-4ht, `edit-core-finish.md`), savectl (v2-0fv.32, `L2-4-savectl.md`), minimal L5 (v2-0fv.34, `L5-minimal.md`). Running from v2: raster (v2-4tr.4), app_paint (v2-4tr.6, `W2-app-paint.md`, on top of font_async). |
+| (no push yet) | Running from `t3/wave1-base`: edit-core finish (v2-4ht, `edit-core-finish.md`), savectl (v2-0fv.32, `L2-4-savectl.md`), minimal L5 (v2-0fv.34, `L5-minimal.md`). Running from v2: app_paint (v2-4tr.6, `W2-app-paint.md`, on top of font_async). |
+| `t3/implement-xshm-raster` 4f681d20 | XShm presenter (v2-4tr.4), finished, in landing review round 1. It stands on the unlanded window (824298a5): land the window first, then merge v2 and run the lanes. Known: full frames miss 5 ms (tracked); a server stopped inside the first connect holds close up (backlog). |
 | `t3/implement-font-async` 7b89b661 | font_async (v2-4tr.2), finished and merged with v2, round 1 done: one MAJOR (more characters than slots never settle). Lanes were green at 7b89b661. In its one fix round (`docs/briefs/W2-font-async-sendback.md`, erratum in section R-C of the font spec). The trial gets 8,192 slots per bank, a setting. |
 | (not started) | Running from v2: keys and commands part A (v2-4tr.7, `L4-cmd-keys.md`); part B follows in the same thread when L5's buffers and app_paint have headers. Next in line: 2b-2 (v2-0fv.29) once 2b-1's structures stop moving, clipboard (`W2-plat-clipboard.md`) when the window lands. |
 | `t3/implement-edit-core` dd58ba7 | edit-core's first pass, already merged into `t3/wave1-base`. |
@@ -51,7 +52,7 @@ be wrong, and no text can be lost: take your recommendation, fix the text in pla
 advisor only for the crash-safety chain (file, journal, undo, edit, savectl, session), an item rejected after round 2, or
 something Tobias would notice in use or that changes scope.
 
-Decided this way, for the next report: nothing yet.
+Decided this way, for the next report: the symbol lint lets raster define the signed name `render_driver_xshm`.
 
 ## Open for Tobias
 
