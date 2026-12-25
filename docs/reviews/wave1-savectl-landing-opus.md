@@ -15,3 +15,7 @@ word while the save holds its cutoff; a file deleted and recreated between two l
 
 Each repair has a test that failed first on both journals. Open: v2-27l (the edit session with savectl, and the way out of a tab that
 cannot close), v2-3wm (a needless question after a chmod), v2-0fv.30 (rotation).
+
+**Landing run:** two checks in `tests/file_test.c` (`t_x_sides`, `t_r4_copy_after_foreign_save`) failed about once in 40 runs. Both assume a
+new file never gets the inode number of the one it replaced; prepare compares only that number (file.h), publish compares everything
+(`t_save_changed_refused`). Each now holds the expected file open, so its number stays taken. No change to the code.

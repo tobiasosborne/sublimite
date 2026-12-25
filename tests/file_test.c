@@ -1902,6 +1902,14 @@ static void r4_foreign_atomic_save(const char *path, const char *text)
     put_file(tmp, text, strlen(text));
     CHECK(rename(tmp, path) == 0);
 }
+/* Prepare compares only the inode (file.h). Held open, the one expected
+ * cannot be freed, and no later file gets its number. */
+static int hold_inode(const char *path)
+{
+    int fd = open(path, O_RDONLY);
+    CHECK(fd >= 0);
+    return fd;
+}
 static void t_r4_copy_after_foreign_save(void)
 {
     const char *path = ROOT "/r4/copy.txt", *as = ROOT "/r4/copy-as.txt";
@@ -1917,6 +1925,7 @@ static void t_r4_copy_after_foreign_save(void)
     r4_foreign_atomic_save(path, "foreign one");
     CHECK(file_check(&f1, NULL));
     CHECK(file_resolve_keep(&f1) == FILE_OK);
+    int held = hold_inode(path); /* the baseline from here on */
     save_now(s, file_path(&f1), file_baseline(&f1), 0);
     CHECK(sv.rc == FILE_OK && sv.out.pub == FILE_PUB_VERIFIED);
     CHECK(file_eq(path, "edited original", 15));
@@ -1941,6 +1950,7 @@ static void t_r4_copy_after_foreign_save(void)
     save_prepare(s, file_path(&f1), file_baseline(&f1), 0);
     CHECK(sv.rc == FILE_ERR_CHANGED);
     CHECK(file_eq(path, "foreign four", 12));
+    CHECK(close(held) == 0);
     piece_snapshot_release(s);
     piece_close(t);
     close_file(&f1);
@@ -2545,6 +2555,7 @@ static void t_x_sides(void)
     put_file(dpath, "before", 6);
     file_expectation exp;
     CHECK(file_expectation_observe_path(dpath, &exp, &oe) == FILE_OK);
+    int held = hold_inode(dpath);
     piece_tree *t2 = text_tree("our save");
     piece_snapshot *s2 = snap_of(t2);
     file_temp tmp;
@@ -2561,6 +2572,7 @@ static void t_x_sides(void)
     memset(&tmp, 0, sizeof tmp);
     int prepare_dest = file_temp_prepare(&tmp, dpath, s2, &exp, 0, &oe);
     file_temp_discard(&tmp);
+    CHECK(close(held) == 0);
     piece_snapshot_release(s2);
     piece_close(t2);
     CHECK(pub_source == FILE_ERR_SOURCE && pub_dest == FILE_ERR_CONFLICT);
