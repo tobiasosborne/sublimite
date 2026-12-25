@@ -117,6 +117,11 @@ the image held it without F2, so F2 is written out by value (`ocrsf`).
 a restart the save counted as a text of the buffer. The rotation did not carry it, so the writer took the text for forgotten
 and refused every later record with SOURCE. Now only a record that says the text counts (`says_text`, test `rotate_empty`).
 
+**The random driver** (`journal_storm_test`) on this state: seeds 1 to 10,200, 81,600 starts, 48,174 rotations, no failure;
+2,765 MiB written, all in memory (M). It ran 2,550 seeds in each of four processes. One mutant stays green: without the second
+pass over the ways that serve now, the choice falls through to step 4 and is the same on every image this writer makes. The
+pass stays, since it states the rule for the files that are there.
+
 **Redundant checks.** The review lists five that could go. All stay: for none of them did I prove that another one covers it on
 every path, and a storm that stays clean is no proof.
 
