@@ -485,3 +485,7 @@ check-lints: check-tabs-exports
 .PHONY: check-tabs-exports
 check-tabs-exports: $(call libs_desc,rel) $(B)/rel/src/main.o
 	python3 -B tools/check_exports.py $(symbol_inputs) --module tabs
+
+# App paint observes the actual offer before/after null-render acceptance.
+LDFLAGS_app_paint_test := -Wl,--wrap=render_submit,--wrap=font_async_lookup
+LDFLAGS_law2_app_paint_test := $(REL_GUARD)
