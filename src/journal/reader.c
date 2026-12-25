@@ -299,11 +299,16 @@ static bool index_declaration(scan *s, const journal_frame *f, journal_operation
     }
     if (key->declaration) {
         journal_frame old = journal_frame_at(s->image, key->declaration);
-        /* Fixed identity and prefix witness precede flags; location follows. */
-        bool same = old.payload_len == f->payload_len && !memcmp(payload, old.payload, 64) &&
-                    !memcmp(payload + 68, old.payload + 68, f->payload_len - 68);
-        /* A staged one served nobody yet, so a newer one takes its place. */
-        if ((!same && key->phase != KEY_STAGED) || (key->flags & ~flags)) {
+        /* The fields are identity with mtime and ctime at 40..55, prefix
+         * witness, flags at 64, location. */
+        bool alike = old.payload_len == f->payload_len && !memcmp(payload, old.payload, 40) &&
+                     !memcmp(payload + 56, old.payload + 56, 8) &&
+                     !memcmp(payload + 68, old.payload + 68, f->payload_len - 68);
+        bool same = alike && !memcmp(payload + 40, old.payload + 40, 16);
+        /* A staged one served nobody yet, so a newer one of the same file takes
+         * its place, flags and all (A39). */
+        bool taken = key->phase == KEY_STAGED ? alike : same && !(key->flags & ~flags);
+        if (!taken) {
             op->use = JOURNAL_UNRESOLVED;
             return true;
         }

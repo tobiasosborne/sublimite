@@ -79,28 +79,75 @@ static bool same_inode(const journal_wire_identity *w, const os_stat *st)
            w->index_high == st->id.index[1] && w->size == st->size;
 }
 
-/* The checked bytes are read between two observations of the same descriptor,
- * so what was hashed is what the identity names. */
-static bool prove(journal_recovery *r, proof *p, const work_ctx *w)
+static bool same_stat(const os_stat *a, const os_stat *b)
+{
+    return os_identity_equal(&a->id, &b->id) && a->size == b->size && a->mtime_ns == b->mtime_ns &&
+           a->ctime_ns == b->ctime_ns;
+}
+
+/* The descriptor and the name both still show st. */
+static bool unmoved(const proof *p, os_file *f, const os_stat *st)
+{
+    char path[OS_PATH_MAX];
+    ASSERT(p->path_len < sizeof path); /* the wire's path bound */
+    memcpy(path, p->path, p->path_len);
+    path[p->path_len] = 0;
+    os_stat held, named;
+    return os_file_stat(f, &held) == OS_OK && same_stat(&held, st) &&
+           os_stat_path(path, OS_STAT_NOFOLLOW, &named) == OS_OK && same_stat(&named, st);
+}
+
+static void note(journal_recovery *r, const proof *p, uint64_t done, work_ctx *w)
+{
+    checking_note n = {.r = r, .now = {.path = p->path, .path_len = p->path_len, .done = done,
+                                       .size = p->identity.size}};
+    work_msg m = {.kind = RECOVERY_CHECKING, .generation = w->generation};
+    memcpy(m.data, &n, sizeof n);
+    (void)work_publish(w, &m);
+}
+
+/* Whether the first n bytes of f have this CRC. told: the file the UI hears
+ * about meanwhile, or NULL. */
+static bool content_is(journal_recovery *r, os_file *f, uint64_t n, uint32_t want, const proof *told, work_ctx *w)
+{
+    uint32_t crc = 0;
+    for (uint64_t at = 0, next = 0; at < n;) {
+        size_t got = 0;
+        if (told && at >= next) {
+            note(r, told, at, w);
+            next += RECOVERY_NOTE_BYTES;
+        }
+        size_t part = n - at < RECOVERY_WINDOW ? (size_t)(n - at) : RECOVERY_WINDOW;
+        if (work_should_stop(w) || os_file_pread(f, r->window, part, at, &got) != OS_OK || !got) return false;
+        crc = journal_crc32c_extend(crc, r->window, got);
+        at += got;
+    }
+    return crc == want;
+}
+
+/* Of the recorded identity ctime alone has moved: a mode, an owner or a link
+ * count changed, or somebody wrote and gave the mtime back. Only the whole
+ * content can tell which, and only if the image knows it. */
+static bool content_attested(journal_recovery *r, const proof *p, os_file *f, const os_stat *st, work_ctx *w)
+{
+    return p->attested && unmoved(p, f, st) && content_is(r, f, st->size, p->content_crc, p, w) && unmoved(p, f, st);
+}
+
+/* The bytes are read between two observations of the same descriptor, so what
+ * was hashed is what the identity names. */
+static bool prove(journal_recovery *r, proof *p, work_ctx *w)
 {
     if (p->state != PROOF_UNTRIED) return p->state == PROOF_GOOD;
     p->state = PROOF_BAD;
     os_file f = OS_FILE_INIT;
     os_stat st, after;
     if (journal_recovery_open(p->path, p->path_len, &f, &st) != OS_OK) return false;
-    bool good = same_inode(&p->identity, &st) && (p->kind == PROOF_WITNESS || same_times(&p->identity, &st));
-    uint32_t crc = 0;
-    for (uint64_t at = 0; good && at < p->checked;) {
-        uint64_t left = p->checked - at;
-        size_t got = 0;
-        good = !work_should_stop(w) &&
-               os_file_pread(&f, r->window, left < RECOVERY_WINDOW ? (size_t)left : RECOVERY_WINDOW, at, &got) == OS_OK &&
-               got > 0;
-        crc = journal_crc32c_extend(crc, r->window, got);
-        at += got;
-    }
-    good = good && crc == p->crc && os_file_stat(&f, &after) == OS_OK && same_inode(&p->identity, &after) &&
-           after.mtime_ns == st.mtime_ns && after.ctime_ns == st.ctime_ns;
+    bool good = same_inode(&p->identity, &st);
+    if (good && p->kind == PROOF_DECLARED && !same_times(&p->identity, &st))
+        good = p->identity.mtime_ns == st.mtime_ns && content_attested(r, p, &f, &st, w);
+    else
+        good = good && content_is(r, &f, p->checked, p->crc, NULL, w) && os_file_stat(&f, &after) == OS_OK &&
+               same_stat(&after, &st);
     os_file_close(&f);
     if (!good) return false;
     p->identity.mtime_ns = st.mtime_ns;
@@ -142,7 +189,7 @@ const journal_operation *journal_recovery_suffix(const lost_buffer *b, uint64_t 
 /* Runs the commands after covered on the length alone. *ranged: one of them
  * copies from the generation that is the buffer's own origin. */
 static bool suffix_applies(journal_recovery *r, const lost_buffer *b, uint64_t covered, uint64_t length,
-                           const work_ctx *w, proof **ranged)
+                           work_ctx *w, proof **ranged)
 {
     for (const journal_operation *op = journal_recovery_suffix(b, covered); op; op = op->next_owner_command) {
         if (op->use != JOURNAL_ELIGIBLE) return false; /* only an origin that covers it can serve */
@@ -175,7 +222,7 @@ static bool suffix_applies(journal_recovery *r, const lost_buffer *b, uint64_t c
     return true;
 }
 
-static bool origin_serves(journal_recovery *r, lost_buffer *b, const journal_origin *o, const work_ctx *w)
+static bool origin_serves(journal_recovery *r, lost_buffer *b, const journal_origin *o, work_ctx *w)
 {
     uint64_t length = 0;
     proof *under = NULL, *ranged = NULL;
@@ -215,7 +262,7 @@ static bool origin_serves(journal_recovery *r, lost_buffer *b, const journal_ori
     return true;
 }
 
-void journal_recovery_choose(journal_recovery *r, lost_buffer *b, const work_ctx *w)
+void journal_recovery_choose(journal_recovery *r, lost_buffer *b, work_ctx *w)
 {
     b->verdict = JOURNAL_OK;
     b->origin = NULL;
@@ -265,6 +312,7 @@ static proof *proof_new(journal_recovery *r, uint64_t frame, const journal_gener
     proof *p = &r->proofs[r->proof_count++];
     *p = (proof){.frame = frame, .key = g->key, .path = g->location, .path_len = g->location_len,
                  .identity = g->identity, .checked = g->prefix_len, .crc = g->prefix_crc32c, .flags = g->flags,
+                 .attested = g->prefix_len == g->identity.size, .content_crc = g->prefix_crc32c,
                  .source = SOURCE_ACTIVE};
     return p;
 }
@@ -274,7 +322,7 @@ static void index_declaration(journal_recovery *r, const journal_operation *op, 
     journal_generation g;
     if (op->use == JOURNAL_UNRESOLVED || journal_generation_decode(f, &g) != JOURNAL_CODEC_OK) return;
     proof *known = proof_at(r, op->declaration);
-    if (known) known->flags |= g.flags;
+    if (known) known->flags = g.flags; /* the reader let no active one lose any */
     else if (op->use == JOURNAL_STAGED) proof_new(r, op->final, &g)->source = SOURCE_STAGED;
     else (void)proof_new(r, op->final, &g);
 }
@@ -295,6 +343,16 @@ static void index_prepared(journal_recovery *r, lost_buffer *b, const journal_op
     b->control[CONTROL_PREPARED] = op->final;
 }
 
+/* What the save that installed a file had put into it. */
+static uint32_t written_content(const journal_recovery *r, const journal_operation *prepared)
+{
+    journal_frame f = journal_frame_at(r->image, prepared->final);
+    journal_save s;
+    journal_codec_err err = journal_save_decode(&f, &s);
+    ASSERT(err == JOURNAL_CODEC_OK && s.phase == JOURNAL_SAVE_PREPARED); /* the reader matched the two */
+    return s.prepared.witness.content_crc32c;
+}
+
 /* A terminal ends only its own PREPARED, and the plan has told that one. */
 static void index_save(journal_recovery *r, lost_buffer *b, const journal_operation *op, const journal_frame *f)
 {
@@ -307,6 +365,8 @@ static void index_save(journal_recovery *r, lost_buffer *b, const journal_operat
         proof *installed = proof_at(r, op->declaration);
         if (op->use != JOURNAL_ELIGIBLE || !installed) return;
         installed->source = SOURCE_ACTIVE;
+        installed->attested = true;
+        installed->content_crc = written_content(r, op->prepared);
         id_recorded(r, b, s.finished.snapshot_sequence, s.finished.saved_content_id);
         b->saved_id = s.finished.saved_content_id;
         b->saved = installed;
