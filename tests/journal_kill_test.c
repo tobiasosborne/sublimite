@@ -4,11 +4,7 @@
  * what was in flight is there whole or not at all. Ports v1's journal_kill_test
  * (group and script) and journal_hot_exit_test (the session, and a kill of the
  * restart itself). */
-#include "journal_recover_fixture.h"
-
-#include <signal.h>
-#include <sys/mman.h>
-#include <sys/wait.h>
+#include "journal_kill.h"
 
 #define BUFFERS 4u
 #define TEXT 512u
@@ -20,66 +16,11 @@ typedef struct outside {
     line told[BUFFERS], next[BUFFERS];
     uint32_t under_way[BUFFERS]; /* next is submitted and not yet told */
     uint64_t owner[BUFFERS];
-    uint32_t steps, finished;
+    kill_count at;
+    uint32_t finished;
     uint32_t taken, let_go; /* the damage report: L5 has it, and has released it */
 } outside;
 static outside *out;
-
-/* ---- the kill ---- */
-typedef enum moment { BEFORE, INSIDE, AFTER } moment;
-static uint32_t kill_at; /* 1-based disk step; 0: none */
-static moment kill_when;
-static bool dying;       /* only the child counts */
-
-static bool now(moment when)
-{
-    return dying && kill_at == out->steps && kill_when == when;
-}
-static void step_begins(void)
-{
-    if (dying) out->steps++;
-    if (now(BEFORE)) (void)raise(SIGKILL);
-}
-static void step_ends(void)
-{
-    if (now(AFTER) || now(INSIDE)) (void)raise(SIGKILL);
-}
-
-os_err __real_os_file_pwrite_once(os_file *f, const void *b, size_t n, uint64_t at, size_t *did);
-os_err __wrap_os_file_pwrite_once(os_file *f, const void *b, size_t n, uint64_t at, size_t *did);
-os_err __wrap_os_file_pwrite_once(os_file *f, const void *b, size_t n, uint64_t at, size_t *did)
-{
-    step_begins();
-    os_err e = __real_os_file_pwrite_once(f, b, now(INSIDE) ? n / 2 : n, at, did);
-    step_ends();
-    return e;
-}
-os_err __real_os_file_pwrite(os_file *f, const void *b, size_t n, uint64_t at, size_t *did);
-os_err __wrap_os_file_pwrite(os_file *f, const void *b, size_t n, uint64_t at, size_t *did);
-os_err __wrap_os_file_pwrite(os_file *f, const void *b, size_t n, uint64_t at, size_t *did)
-{
-    step_begins();
-    os_err e = __real_os_file_pwrite(f, b, now(INSIDE) ? n / 2 : n, at, did);
-    step_ends();
-    return e;
-}
-#define STEP(call) do { step_begins(); os_err e = (call); step_ends(); return e; } while (0)
-os_err __real_os_rename_at(const os_dir *a, const char *from, const os_dir *b, const char *to, os_rename_mode m);
-os_err __wrap_os_rename_at(const os_dir *a, const char *from, const os_dir *b, const char *to, os_rename_mode m);
-os_err __wrap_os_rename_at(const os_dir *a, const char *from, const os_dir *b, const char *to, os_rename_mode m)
-{
-    STEP(__real_os_rename_at(a, from, b, to, m));
-}
-os_err __real_os_file_set_size(os_file *f, uint64_t n);
-os_err __wrap_os_file_set_size(os_file *f, uint64_t n);
-os_err __wrap_os_file_set_size(os_file *f, uint64_t n) { STEP(__real_os_file_set_size(f, n)); }
-/* A kill keeps the page cache, so a barrier is only a place to die here. */
-os_err __wrap_os_file_sync(os_file *f);
-os_err __wrap_os_file_sync(os_file *f) { (void)f; STEP(OS_OK); }
-os_err __wrap_os_dir_sync(os_dir *d);
-os_err __wrap_os_dir_sync(os_dir *d) { (void)d; STEP(OS_OK); }
-os_err __wrap_os_file_sync_data(os_file *f);
-os_err __wrap_os_file_sync_data(os_file *f) { (void)f; STEP(OS_OK); }
 
 /* ---- the editor's half: text in memory, told after the record ---- */
 typedef struct editor {
@@ -331,7 +272,7 @@ static bool one_kill(trace *run, uint64_t seed, harm how, uint32_t at, moment wh
         if (how == FLIPPED) original[n + 40] ^= 1;
         if (how == TORN) size = n + 20;
         put_file(p.path, original, size);
-        out->steps = 0;
+        out->at.steps = 0;
     }
     pid_t pid = fork();
     REQUIRE(pid >= 0);
@@ -384,6 +325,7 @@ int main(void)
 {
     out = mmap(NULL, sizeof *out, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
     REQUIRE(out != MAP_FAILED);
+    kill_log = &out->at;
     const char *only = getenv("ONLY");
 #define RUN(name) (!only || !strcmp(only, name))
     if (RUN("groups")) every_step("groups", run_groups, 0, SOUND);

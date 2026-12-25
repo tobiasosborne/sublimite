@@ -1,11 +1,10 @@
 /* Law 2 for edit: each row of the spec's proof table runs on the real tree,
- * log and journal writer inside its own window of the live release guard,
+ * log, journal writer and mapped file, with file's own validator, inside its own window of the live release guard,
  * from ingress to the headless submit. Fixtures and maintenance are outside.
  * The other half of the last row (session leaf, layout, frame) is L5's. */
-#include "journal_fixture.h"
-#include "support/edit_fixture.h"
+#include "support/edit_named.h"
 
-#include <sys/mman.h>
+#include "cmd/cmd.h"
 
 static size_t base_calls;
 static bool refuse_base, tear_next;
@@ -41,23 +40,10 @@ void __wrap_journal_command_abort(journal_command *c)
 
 static uint8_t original[PIECE_CHUNK + 1];
 static uint8_t paste[3 * JOURNAL_LITERAL_LIMIT];
-static rig writer;
-static edit_fixture f, tab; /* a mapped file, and an untitled buffer not used yet */
-static edit_map m;
-static uint64_t source_key;
+static session s;
+static named f, tab; /* a mapped file, and an untitled buffer not used yet */
 
-static bool trusted(void *ctx, const piece_backing *b) { return b->ctx == ctx; }
-
-static void done(edit_buffer *b, edit_result r)
-{
-    /* The host's loop: one service opportunity at a time. */
-    while (r == EDIT_MORE || r == EDIT_SUSPENDED) {
-        if (r == EDIT_SUSPENDED) ECHECK(journal_reconcile(writer.j) == JOURNAL_OK);
-        r = edit_continue(b, 0);
-    }
-    ECHECK(r == EDIT_OK);
-    ef_submit(b);
-}
+static void done(edit_buffer *b, edit_result r) { named_do(&s, &(named){.edit = b}, r); }
 
 static void row_input(void)
 {
@@ -77,6 +63,33 @@ static void row_typing(void) /* joined, across a new group, then both deletes */
         done(f.edit, edit_replace(f.edit, EDIT_BACKSPACE, (edit_splice){i - 1, 1, NULL, 0}, 0));
     for (uint64_t i = 0; i < 40; i++)
         done(f.edit, edit_replace(f.edit, EDIT_DELETE_FORWARD, (edit_splice){0, 1, NULL, 0}, 0));
+}
+
+static void seek_to(void *it, uint64_t off)
+{
+    edit_boundary b;
+    (void)edit_read(f.edit, &b);
+    piece_iter_init(it, piece_snapshot_view(b.snapshot), off);
+}
+static size_t next_run(void *it, const uint8_t **p) { return piece_iter_next(it, p); }
+
+static void row_long_line(void) /* the file is one line, longer than every bound of an editing key */
+{
+    static cmd_scratch scratch;
+    for (int key = 0; key < 6; key++) {
+        edit_boundary b;
+        piece_iter it;
+        (void)edit_read(f.edit, &b);
+        indent_text text = {seek_to, next_run, &it, piece_length(piece_snapshot_view(b.snapshot))};
+        cmd_place at = {.text = &text, .caret = 30000, .mark = 30000, .line_start = key & 1 ? 30000 : 0,
+                        .style = {INDENT_SPACES, INDENT_LF, 4}};
+        cmd_edit e = key < 2 ? cmd_newline(&at, &scratch) : key == 2 ? cmd_insert(&at, paste, 1) :
+                     key == 3 ? cmd_tab(&at, &scratch) : key == 4 ? cmd_backspace(&at) : cmd_delete(&at);
+        ECHECK(e.kind == CMD_EDIT_SPLICE && (key > 1 || e.bytes[0] == '\n'));
+        const edit_splice one = {e.off, e.remove, e.bytes, e.length};
+        done(f.edit, edit_apply_plan(f.edit, &one, 1, (edit_selection){e.caret, e.mark}));
+        done(f.edit, edit_replay(f.edit, UNDO_REPLAY_UNDO, 0)); /* one line again */
+    }
 }
 
 static void row_compound(void) /* a paste over a selection, and a plan too large for the inline slots */
@@ -100,7 +113,7 @@ static void row_append(void) /* torn members and finals, repaired */
     edit_result r = edit_replay(f.edit, UNDO_REPLAY_UNDO, 0);
     done(f.edit, r);
     for (r = edit_replay(f.edit, UNDO_REPLAY_UNDO, 0); r != EDIT_OK; r = edit_continue(f.edit, 0)) {
-        if (r == EDIT_SUSPENDED) ECHECK(journal_reconcile(writer.j) == JOURNAL_OK);
+        if (r == EDIT_SUSPENDED) ECHECK(journal_reconcile(s.r.j) == JOURNAL_OK);
         tear_next = true;
     }
     tear_next = false;
@@ -114,12 +127,9 @@ static void row_embargo(void) /* A38: a group begun by reference is sent again b
     size_t begins = begun, aborts = aborted;
     edit_result r = edit_replay(f.edit, UNDO_REPLAY_UNDO, 0);
     while (begun == begins) r = edit_continue(f.edit, 0);
-    journal_capture_info info;
-    journal_cutoff *cut_off;
-    ECHECK(journal_capture(writer.j, EDIT_TEST_PEER, source_key, 2, &info, &cut_off) == JOURNAL_OK);
+    ECHECK(named_embargo(&s, tab.owner, f.source) == JOURNAL_OK);
     done(f.edit, r);
     ECHECK(begun == begins + 2 && aborted == aborts + 1);
-    journal_cutoff_release(cut_off);
 }
 
 static void row_refused(void) /* an exact base claim, then the same paste */
@@ -151,24 +161,22 @@ static void row_publication(void)
 
 int main(void)
 {
-    for (size_t i = 0; i < sizeof original; i++) original[i] = (uint8_t)(i * 7 + i / 251);
+    for (size_t i = 0; i < sizeof original; i++) original[i] = (uint8_t)(i * 7 + i / 251) | 0x20; /* no line break */
     work_pool *pool = fixture_pool();
-    int fd = memfd_create("law2-edit", MFD_CLOEXEC);
-    REQUIRE(fd >= 0);
-    rig_open_fd(&writer, pool, fd, 0);
-    REQUIRE(rig_owner(&writer) == EDIT_TEST_OWNER && rig_owner(&writer) == EDIT_TEST_PEER);
-    journal_generation g = {.key = 1, .identity = {.volume = 1, .size = sizeof original},
-                            .prefix_len = JOURNAL_PREFIX_BYTES,
-                            .location = (const uint8_t *)"/f", .location_len = 2};
-    journal_request *q;
-    REQUIRE(journal_source_key(writer.j, &g, &source_key, &q) == JOURNAL_OK);
-    journal_request_release(q);
-    em_open(&f, &m, original, sizeof original, source_key, writer.j, trusted);
-    ef_open_as(&tab, EDIT_TEST_PEER, NULL, 0, undo_default_cap_bytes(), writer.j);
+    piece_reserve *reserve;
+    REQUIRE(piece_reserve_create(&reserve) == PIECE_OK);
+    place where = place_new();
+    char path[256];
+    REQUIRE(snprintf(path, sizeof path, "%s/text", where.dir) < (int)sizeof path);
+    put_file(path, original, sizeof original);
+    session_start(&s, pool, reserve, where.path, 0);
+    named_file(&s, &f, path);
+    named_untitled(&s, &tab);
 
     static const struct { const char *name; void (*run)(void); } rows[] = {
         {"input, read, select, checked plan", row_input},
         {"typing and both deletes", row_typing},
+        {"keys in a line past every bound", row_long_line},
         {"paste and compound", row_compound},
         {"undo and redo, one slice a call", row_replay},
         {"torn appends and repair", row_append},
@@ -189,10 +197,11 @@ int main(void)
                rows[i].name, (int)active, count, other, base_calls - before);
         live &= active && count == 0;
     }
-    ef_release(&f);
-    em_close(&m);
-    ef_release(&tab);
-    rig_close(&writer);
+    named_close(&s, &f);
+    named_close(&s, &tab);
+    session_close(&s);
+    place_remove(&where);
+    piece_reserve_destroy(reserve);
     work_pool_shutdown(pool);
     free(pool);
     return live ? EXIT_SUCCESS : EXIT_FAILURE;

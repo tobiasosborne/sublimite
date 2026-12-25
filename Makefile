@@ -5,7 +5,7 @@
 # vendor/ is imported). Register tests and fuzzers in tests/lanes.mk.
 #
 # Targets: all  check  check-lints  check-layers  check-san  check-law2
-#          check-contract  check-tsan  fuzz  fuzz-smoke  clean
+#          check-contract  check-run  check-drive  check-tsan  fuzz  fuzz-smoke  clean
 #          contract-gate  contract-reds (oracle-driven; not part of check)
 #
 # Independent objects use the available CPUs; an explicit make -j still wins.
@@ -234,13 +234,15 @@ LDFLAGS_journal_codec_test := -Wl,--wrap=base_cpu_has_sse42
 # inode, a faulted source and a full pool are injected at the module seams.
 LDFLAGS_journal_ledger_test := -Wl,--wrap=os_file_pwrite_once,--wrap=os_file_sync_data,--wrap=work_submit,--wrap=base_pool_init
 LDFLAGS_journal_test := -Wl,--wrap=os_file_pwrite_once,--wrap=os_file_sync_data,--wrap=os_file_stat,--wrap=os_fault_poll,--wrap=work_submit,--wrap=base_pool_init
-# journal kills (v2-0fv.29): every disk step is a place to die.
-LDFLAGS_journal_kill_test := -Wl,--wrap=os_file_pwrite_once,--wrap=os_file_pwrite,--wrap=os_file_set_size,--wrap=os_rename_at,--wrap=os_file_sync,--wrap=os_dir_sync,--wrap=os_file_sync_data
+# journal kills (v2-0fv.29) and the save order (v2-0fv.25): every disk step is
+# a place to die.
+LDFLAGS_journal_kill_test := -Wl,--wrap=os_file_write,--wrap=os_file_pwrite_once,--wrap=os_file_pwrite,--wrap=os_file_set_size,--wrap=os_rename_at,--wrap=os_file_sync,--wrap=os_dir_sync,--wrap=os_file_sync_data
+LDFLAGS_journal_save_test := $(LDFLAGS_journal_kill_test)
 # journal recovery (v2-0fv.29): refused disk steps and reservations, a full
 # pool, and a source replaced between its proof and its use.
 LDFLAGS_journal_recover_model_test := -Wl,--wrap=os_file_sync,--wrap=os_dir_sync
 $(B)/fuzz/journal_recover_fuzz: private LDLIBS += -Wl,--wrap=os_file_sync,--wrap=os_dir_sync
-LDFLAGS_journal_recover_test := -Wl,--wrap=os_file_pread,--wrap=os_file_pwrite,--wrap=os_file_sync,--wrap=os_dir_sync,--wrap=os_file_set_size,--wrap=os_rename_at,--wrap=base_arena_init,--wrap=work_submit,--wrap=file_open_begin,--wrap=journal_recovery_fetch
+LDFLAGS_journal_recover_test := -Wl,--wrap=os_file_pread,--wrap=os_file_pwrite,--wrap=os_file_sync,--wrap=os_dir_sync,--wrap=os_file_set_size,--wrap=os_rename_at,--wrap=base_arena_init,--wrap=work_submit,--wrap=file_open_begin,--wrap=file_close_finish,--wrap=journal_recovery_fetch
 $(B)/fuzz/journal_writer_fuzz: private LDLIBS += -Wl,--wrap=os_file_pwrite_once,--wrap=os_file_sync_data,--wrap=work_submit
 # Render probes inspect the real owner slot and retained scene.
 render_hooks = $(B)/$(1)/src/render/render_test_hooks.o $(B)/$(1)/src/render/render_null_test_hooks.o
@@ -281,6 +283,16 @@ EDIT_DOUBLE_WRAPS := journal_state journal_range_allowed journal_request_result 
                      $(addprefix journal_command_,begin payload member abort final) os_file_pwrite_once os_file_sync_data
 LDFLAGS_edit_double_test := $(foreach s,$(EDIT_DOUBLE_WRAPS),-Wl,--wrap=$(s))
 $(foreach c,rel san tsan,$(eval $(B)/$(c)/tests/edit_double_test: $(B)/$(c)/tests/support/edit_journal_test_hooks.o))
+# The unit suite again, on the writer: edit_real_test.c answers the double's
+# interface, the cases are edit_test's own object.
+EDIT_REAL_WRAPS := $(EDIT_TEST_WRAPS) journal_state journal_request_release \
+                   $(addprefix journal_command_,begin member final) os_file_pwrite_once os_file_sync_data
+LDFLAGS_edit_real_test = $(filter %/tests/edit_test.o,$^) $(foreach s,$(EDIT_REAL_WRAPS),-Wl,--wrap=$(s))
+$(foreach c,rel san tsan,$(eval $(B)/$(c)/tests/edit_real_test: $(B)/$(c)/tests/edit_test.o $(B)/$(c)/src/piece/piece_test_hooks.o $(B)/$(c)/src/edit/edit_test_hooks.o))
+LDFLAGS_edit_integration_test := -Wl,--wrap=os_file_pwrite_once,--wrap=file_backing_validate
+$(foreach c,rel san tsan,$(eval $(B)/$(c)/tests/edit_integration_test: $(B)/$(c)/src/piece/piece_test_hooks.o))
+LDFLAGS_edit_savectl_test := -Wl,--wrap=os_file_pwrite_once,--wrap=os_file_sync,--wrap=os_file_sync_data,--wrap=os_dir_sync,--wrap=os_rename_at,--wrap=work_submit
+LDFLAGS_edit_kill_test := -Wl,--wrap=os_file_pwrite_once,--wrap=os_file_sync,--wrap=os_dir_sync
 # Law 2 runs on the writer itself.
 LDFLAGS_law2_edit_test := $(foreach s,os_vm_reserve os_file_pwrite_once journal_command_begin journal_command_abort,-Wl,--wrap=$(s))
 $(B)/fuzz/edit_fuzz: $(B)/fuzz/tests/support/edit_journal.o
@@ -306,6 +318,16 @@ check-run: $(EDIT_BIN) $(B)/preview_run $(B)/preview_run_fault.so $(B)/preview_r
 	for part in 0 1 2; do $$run $$part/3 & pids="$$pids $$!"; done; \
 	for p in $$pids; do wait $$p || bad=1; done; \
 	$$run alone || bad=1; exit $$bad
+# The same binary under a keyboard, a mouse and another program that changes its
+# files: every scenario of tests/drive and the fixed random sessions (v2-p00).
+# Needs python3-xlib, numpy and PIL; fails without them.
+DRIVE_DISPLAYS ?= :360-:379
+DRIVE_JOBS ?= 4
+DRIVE_RUN = env -u DISPLAY -u WAYLAND_DISPLAY python3 -B
+.PHONY: check-drive
+check-drive: $(EDIT_BIN)
+	$(DRIVE_RUN) tests/drive/test_lane.py
+	$(DRIVE_RUN) tests/drive/lane.py --exe $(EDIT_BIN) --displays $(DRIVE_DISPLAYS) --jobs $(DRIVE_JOBS) --out $(B)/drive/lane
 $(B)/preview_run: tests/preview_run.c $(call libs_of,rel,L0) | $(B)
 	$(CC_RELEASE) $(WARN) $(REL_F) -Isrc $< $(call libs_of,rel,L0) -pthread -lxcb -ldl -lm -o $@
 $(B)/preview_run_fault.so: tests/preview_run_fault.c | $(B)
@@ -389,6 +411,7 @@ check:
 	@$(MAKE) --no-print-directory check-law2
 	@$(MAKE) --no-print-directory check-contract
 	@$(MAKE) --no-print-directory check-run
+	@$(MAKE) --no-print-directory check-drive
 	@echo "check: ok"
 
 # Contract self-tests that need no oracle (docs/decisions/v2-he7.16.md): the runner's own
