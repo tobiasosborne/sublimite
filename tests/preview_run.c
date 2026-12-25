@@ -1603,6 +1603,32 @@ static void queued_moves(void)
     CHECK(painted <= MOVES / 10);
 }
 
+/* Home from the far end of a long indented line shows its indent again. */
+static void hidden_indent(void)
+{
+    const char *path = in_root("wide.c"), *const args[] = { path, NULL };
+    char text[2048];
+    int n = snprintf(text, sizeof text, "    int wide = 0");
+    while (n < 1900) n += snprintf(text + n, sizeof text - (size_t)n, " + value");
+    (void)snprintf(text + n, sizeof text - (size_t)n, ";\n    line();\n");
+    put_text(path, text);
+    start(args);
+    key(HOME);
+    WAIT_FOR(shows_caret(0, 4));
+    linger();
+    picture p = look();
+    size_t size = (size_t)p.w * (size_t)p.h * sizeof *p.px;
+    uint32_t *seen = malloc(size);
+    CHECK(seen);
+    memcpy(seen, p.px, size);
+    key(END);
+    WAIT_FOR((p = look(), !cells_same(&p, 0, 1, 4)));   /* the two indents no longer line up */
+    key(HOME);
+    WAIT_FOR(!memcmp(seen, look().px, size));
+    free(seen);
+    quit(0);
+}
+
 static void percentile(const trace_loaded *t, enum trace_ev to, const char *name, size_t least)
 {
     static uint64_t lat[TRACE_RING_CAP];
@@ -1660,7 +1686,7 @@ int main(int argc, char **argv)
         CASE(edit_save_quit), CASE(wrong_bytes), CASE(failed_sync), CASE(crash), CASE(server_hangs),
         CASE(early_resize), CASE(small_sizes), CASE(unseen), CASE(waiting), CASE(full_disk),
         CASE(replace_asks), CASE(write_protected), CASE(font_sizes), CASE(discard_asks), CASE(new_file), CASE(save_behind), CASE(slow_quit),
-        CASE(pointing), CASE(queued_moves), CASE(failed_says), CASE(saved_twice), CASE(changed_twice), CASE(failed_twice),
+        CASE(pointing), CASE(queued_moves), CASE(hidden_indent), CASE(failed_says), CASE(saved_twice), CASE(changed_twice), CASE(failed_twice),
         CASE(saved_then_closed), CASE(failed_not_closed), CASE(cut_short),
         ALONE(typing), ALONE(large), ALONE(idle) };
     unsigned from, to;
