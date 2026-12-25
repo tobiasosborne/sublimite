@@ -77,6 +77,7 @@ static void typed_after_direct(uint64_t map_from)
     memcpy(want, "12", 2);
     memcpy(want + 2, big, BIG);
     read_is(&c, e.owner, want, BIG + 2);
+    free(want);
     client_kill(&c);
     atomic_store(&script->map_from, 0);
 }
@@ -111,13 +112,15 @@ static void twice(void)
     (void)fprintf(stderr, "  dirty %d\n", dirty(&c, o));
     CHECK(dirty(&c, o));
     id = ask(&c, "SAVE");
-    reply r;
+    reply r = { 0 };
     do {
+        reply_free(&r);
         CHECK(hear_within(&c, &r, CLIENT_PATIENCE_MS) && r.id == id);
         (void)fprintf(stderr, "  %s %s\n", r.kind, r.count > 3 ? r.field[3] : "");
     } while (!strcmp(r.kind, "ADMITTED"));
     CHECK(!strcmp(r.kind, "SAVED") ? file_is(a, "ba", 2) : dirty(&c, o));
     CHECK(file_is(a, "ba", 2));
+    reply_free(&r);
     client_kill(&c);
 }
 
