@@ -25,7 +25,7 @@ Two tracks run side by side: Track A (Opus) is the journal and headless editor, 
 has a brief in `docs/briefs/`. `bd list --status in_progress` names what is running. Order of work:
 
 - Track A: 2b-1 writer, finish edit-core, 2b-2 recovery, EDIT-INTEGRATION, 2b-3, L2-3, savectl, minimal L5, Wave 1 gate.
-- Track B: layout, font, font_async, guard by thread, plat (X11), XShm raster, tabs and app_paint.
+- Track B: layout, font, guard by thread, plat window (X11), font_async, XShm raster, plat clipboard, tabs and app_paint.
 - Then cmd and keys, basic find, close prompt, first-trial gate.
 
 | Branch | What it is |
