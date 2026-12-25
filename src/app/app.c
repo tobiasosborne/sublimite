@@ -1,8 +1,10 @@
 #include "app/app.h"
 
-#include "edit/edit.h"
+#include <string.h>
+
+#include "os/os.h"
 
 size_t app_smoke(void)
 {
-	return edit_smoke();
+	return strlen(os_app_id());
 }
