@@ -4,6 +4,7 @@
  * while that of PREVIEW_RUN_HOLD_SAVE does, a save waits before its fsync;
  * while that of PREVIEW_RUN_FAIL_SAVE does, that fsync fails;
  * while that of PREVIEW_RUN_FULL_DISK does, no journal takes a byte;
+ * while that of PREVIEW_RUN_NO_MEMORY does, none moves into memory;
  * while that of PREVIEW_RUN_HOLD_READ does, no read goes on behind the first 2 MiB of a file;
  * while that of PREVIEW_RUN_FAIL_READ does, no read of a file of a MiB or
  * more succeeds;
@@ -15,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/epoll.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -51,7 +53,17 @@ ssize_t pwrite(int fd, const void *bytes, size_t n, off_t at)
     return (ssize_t)syscall(SYS_pwrite64, fd, bytes, n, at);
 }
 
-/* Recovery alone reads a whole file, in windows. */
+int memfd_create(const char *name, unsigned flags)
+{
+    const char *flag = getenv("PREVIEW_RUN_NO_MEMORY");
+    if (flag && strstr(name, "-file") && access(flag, F_OK) == 0) {
+        errno = ENOMEM;
+        return -1;
+    }
+    return (int)syscall(SYS_memfd_create, name, flags);
+}
+
+/* Recovery and the copies of a journal alone read a whole file, in windows. */
 ssize_t pread(int fd, void *bytes, size_t n, off_t at)
 {
     const char *flag = getenv("PREVIEW_RUN_HOLD_READ");

@@ -384,18 +384,17 @@ static void torn(void)
     uint64_t o = open_new(&c);
     (void)hear(&c, ask(&c, "TYPE %s", "one"), "APPLY");
     gate(&script->torn_appends, 1);
-    uint64_t held = ask(&c, "TYPE %s", "two");
-    (void)hear(&c, held, "SUSPENDED");
-    (void)hear(&c, held, "APPLY");   /* the next turn repairs it, unasked */
-    gate(&script->torn_appends, 1000000);
-    held = ask(&c, "REPLACE %u %u %s", (uint64_t)0, (uint64_t)3, "1");
+    (void)hear(&c, ask(&c, "TYPE %s", "two"), "APPLY");     /* repaired unasked */
+    CHECK(!strcmp(status(&c, o)->field[ST_JOURNAL], "HEALTHY"));
+    journal_gone(1);
+    uint64_t held = ask(&c, "REPLACE %u %u %s", (uint64_t)0, (uint64_t)3, "1");
     const reply *r = hear(&c, held, "SUSPENDED");
     CHECK(!strcmp(r->field[2], "JOURNAL"));
     text_is(&c, o, "onetwo");   /* the published text */
     refused(&c, ask(&c, "TYPE %s", "no"), "EDIT", "SUSPENDED");
     r = status(&c, o);
     CHECK(!strcmp(r->field[ST_JOURNAL], "GAP"));
-    gate(&script->torn_appends, 0);
+    journal_gone(0);
     uint64_t poke = ask(&c, "STATUS %u", o);
     bool applied = false, told = false;
     while (!applied || !told) {

@@ -101,7 +101,8 @@ typedef enum window_shows {
 
 typedef enum window_quit {
     QUIT_NONE,
-    QUIT_SAVING         /* asked while a save ran: decided at its end */
+    QUIT_SAVING,        /* asked while a save ran: decided at its end */
+    QUIT_RETURNING      /* the journal is offered to the disk first */
 } window_quit;
 
 struct app_window {
@@ -145,6 +146,7 @@ struct app_window {
     unsigned tries;             /* failed since the last accepted frame */
     window_answer answer;
     cmd_id walk;
+    bool walk_again;            /* its edit waits for the journal: it is walked anew */
     viewport_intent intent;
     bool placed;                /* the intent's answer is in the view */
     viewport_state view;
@@ -166,6 +168,8 @@ struct app_window {
     uint64_t saver, seen_saves; /* the owner whose save is to be told, and its saves_ended before */
     app_places places;          /* as shown */
     journal_condition seen_log;
+    care_step seen_care;
+    bool seen_off;
     const char *message;        /* until the next command, or NULL */
     window_ask ask;
     uint64_t asks;              /* counts the questions */
@@ -178,6 +182,8 @@ struct app_window {
     bool raise;                 /* to the front, once plat takes it */
     bool telling;               /* message is the word on the damaged journal */
     bool frame_tells, shown_tells;  /* so in the begun frame, and the accepted one */
+    bool frame_copies, shown_copies;    /* the same for the word on a copy of the journal */
+    bool aside_told;
     bool drafts_told;
     const char *note;           /* of the settings, until the size is known */
     char text[256];             /* storage for a composed one */
@@ -373,15 +379,46 @@ static uint64_t shown_owner(const app_window *w)
     return 0;
 }
 
+/* Why the disk was left. */
+#define OFF "Crash recovery is off: "
+#define SAVED_OFF "Saved. " OFF
+static const char *off_message(const app *a)
+{
+    switch ((os_err)a->care.native) {
+    case OS_E_NOSPC: return SAVED_OFF "the disk is full";
+    case OS_E_ACCESS: return SAVED_OFF "access to its file is denied";
+    case OS_E_IO: return SAVED_OFF "the disk reports errors";
+    case OS_OK: case OS_E_NOENT: case OS_E_EXIST: case OS_E_BUSY: case OS_E_LOOP: case OS_E_NOTDIR:
+    case OS_E_ISDIR: case OS_E_XDEV: case OS_E_NAMETOOLONG: case OS_E_INVAL: case OS_E_NOTSUP:
+    case OS_E_AGAIN: case OS_E_TIMEDOUT: case OS_E_NOMEM: case OS_E_RANGE: case OS_E_INTR:
+    case OS_E_REFUSED: case OS_E_OVERFLOW: break;
+    }
+    return SAVED_OFF "its file cannot be written";
+}
+
+/* The word on a copy of the journal, unless a question stands. */
+static const char *copy_message(const app_window *w)
+{
+    if (w->ask != ASK_NONE) return NULL;
+    switch (app_journal_copy(w->a)) {
+    case APP_COPY_NONE: break;
+    case APP_COPY_TO_MEMORY: return "The crash journal moves into memory. Typing goes on in a moment";
+    case APP_COPY_TO_DISK: return "The crash journal is written to the disk. Typing goes on in a moment";
+    }
+    return NULL;
+}
+
 static const char *status_message(const app_window *w)
 {
+    const char *copy = copy_message(w);
+    if (copy) return copy;
     if (w->message) return w->message;
     const app_buffer *b = live(w);
     if (!b) return w->owner == CHECK_OWNER ? w->progress : draft_message(w->a->active);
-    if (journal_state(w->a->log) != JOURNAL_HEALTHY)
+    if (app_journal_down(w->a))
         return "The crash journal cannot be written: typing is refused, saving still works";
     if (b->save == APP_SAVE_RUNNING) return "Saving";
-    return NULL;
+    return w->a->care.off ? off_message(w->a) + sizeof "Saved. " - 1u : NULL;
 }
 
 static void say_refused(app_window *w, app_diagnosis why)
@@ -776,8 +813,7 @@ static window_run edited(app_window *w, app_buffer *b, app_result r)
 {
     uint64_t until = os_now_ns() + SLICE_NS;
     if (r.status == APP_WAIT) {
-        if (journal_state(w->a->log) == JOURNAL_HEALTHY) return RUN_AGAIN;
-        /* A record is torn and its repair may never come. */
+        if (!app_journal_down(w->a)) return RUN_AGAIN;
         say_refused(w, app_journal_why(w->a));
         return RUN_DONE;
     }
@@ -841,7 +877,7 @@ static window_run edit_key(app_window *w, app_buffer *b, const cmd *c, uint64_t 
     return splice(w, b, &e);
 }
 
-static void quit(app_window *w, bool discard)
+static void quit_now(app_window *w, bool discard)
 {
     app *a = w->a;
     if (a->session == SESSION_DRAINING) return;
@@ -870,6 +906,13 @@ static void quit(app_window *w, bool discard)
     app_session_shutdown(a);
 }
 
+static void quit(app_window *w, bool discard)
+{
+    app *a = w->a;
+    if (!discard && a->session != SESSION_DRAINING && !a->saving.b && app_journal_return(a)) w->quit = QUIT_RETURNING;
+    else quit_now(w, discard);
+}
+
 /* Closes the text or draft shown. */
 static void close_text(app_window *w, app_buffer *b, bool discard)
 {
@@ -879,7 +922,7 @@ static void close_text(app_window *w, app_buffer *b, bool discard)
         say(w, "A save is still running");
     } else if (alone && !app_buffer_draft(b) && !b->binding.path[0] && !app_buffer_unsaved(b)) {
         say(w, "There is no other text. Ctrl+Q closes the editor");
-    } else if (alone && journal_state(a->log) != JOURNAL_HEALTHY) {
+    } else if (alone && app_journal_down(a)) {
         /* The empty text to follow it needs a record. */
         say(w, "The crash journal cannot be written: the only text stays open");
     } else if (!discard && app_buffer_draft(b)) {
@@ -979,12 +1022,12 @@ static window_run run(app_window *w, app_buffer *b, const cmd *c, uint64_t t0)
 /* ---- events -------------------------------------------------------------- */
 
 /* A command may start: the text is open and the last answer is in. An edit
- * the journal holds does not block what it cannot spoil. */
+ * that no journal takes does not block what it cannot spoil. */
 static app_buffer *ready(const app_window *w)
 {
     app_buffer *b = live(w);
-    if (w->phase != WINDOW_LIVE || !b || b->owner != w->owner || w->answer != ANSWER_VIEW) return NULL;
-    if (app_buffer_editing(b) && journal_state(w->a->log) == JOURNAL_HEALTHY) return NULL;
+    if (w->phase != WINDOW_LIVE || !b || b->owner != w->owner || w->answer != ANSWER_VIEW || w->walk_again) return NULL;
+    if (app_buffer_editing(b) && !app_journal_down(w->a)) return NULL;
     return b;
 }
 
@@ -993,9 +1036,8 @@ static app_buffer *ready(const app_window *w)
  * it. */
 static window_run waits(const app_window *w)
 {
-    journal_condition log = journal_state(w->a->log);
     if (shows(w) == SHOWS_DRAFT && shown_owner(w) == w->owner) return RUN_DONE;
-    return live(w) || log == JOURNAL_HEALTHY || log == JOURNAL_RECOVERING ? RUN_AGAIN : RUN_DONE;
+    return live(w) || !app_journal_down(w->a) ? RUN_AGAIN : RUN_DONE;
 }
 
 /* The keys that mean something on a draft's page. */
@@ -1310,7 +1352,8 @@ static layout_result begin(app_window *w, app_buffer *b)
         .input_first = w->input_first, .input_last = w->input_last };
     w->ink = font_async_paint_serial(w->font, w->face.version);
     w->frame_asks = w->ask == ASK_NONE ? 0 : w->asks;
-    w->frame_tells = w->telling;
+    w->frame_copies = copy_message(w) != NULL;
+    w->frame_tells = w->telling && !w->frame_copies;
     return app_paint_begin(w->paint, &f);
 }
 
@@ -1326,7 +1369,7 @@ static void install(app_window *w, app_buffer *b, const viewport_answer *answer)
     if (!viewport_accept(&w->view, &s, &w->intent, answer) || !b) return;
     if (kind == ANSWER_WALK) {
         cmd c = { .id = w->walk };
-        if (edit_key(w, b, &c, s.caret, os_now_ns()) == RUN_AGAIN) say(w, "That word was not deleted: try again");
+        w->walk_again = edit_key(w, b, &c, s.caret, os_now_ns()) == RUN_AGAIN;
         return;
     }
     w->preferred = s.preferred_col;
@@ -1422,6 +1465,7 @@ static void paint(app_window *w)
                           ? w->frame_asks : 0;
             if (!w->shown_asks) w->asked_ns = 0;    /* it was in the picture before */
             w->shown_tells = w->frame_tells;
+            w->shown_copies = w->frame_copies;
             w->lost = false;
             w->tries = 0;
             w->frame = r.retry_pressure || w->frame == FRAME_AGAIN ? FRAME_DUE : FRAME_CLEAN;
@@ -1486,6 +1530,7 @@ static void services(app_window *w)
             w->telling = false;
             app_session_told(w->a);
         }
+        if (shown.presentation == RENDER_PRESENTED && w->shown_copies) app_journal_copy_shown(w->a);
         if (w->frame == FRAME_CLEAN &&
             (font_async_paint_serial(w->font, w->face.version) != w->ink || pending.recovery ||
              pending.delivery))
@@ -1555,7 +1600,9 @@ static void say_failed(app_window *w, const app_buffer *b)
     const app_buffer *other = why.origin == APP_ORIGIN_APP && why.code == APP_ERR_OTHER_DEPENDENT ?
                               app_buffer_find(w->a, why.blocker) : NULL;
     short_name name;
-    if (other) {
+    if (other && app_buffer_draft(other)) {
+        say_of(w, b, "Not saved: a draft needs this file while crash recovery is off. Ctrl+W on it gives it up", "", "");
+    } else if (other) {
         const char *its = shortened(other->binding.path, &name);
         short_name own;
         bool here = b->owner == w->owner;
@@ -1596,7 +1643,7 @@ static void told_save(app_window *w)
     case APP_SAVE_RUNNING: return;
     case APP_SAVE_SAVED: {
         bool renamed = here && name(w, b->binding.path);
-        if (app_journal_down(a)) say_of(w, b, "Saved. Crash recovery is off: its journal cannot be written", "", "");
+        if (app_journal_down(a) || a->care.off) say_of(w, b, off_message(a), "", "");
         else if (b->split) say_of(w, b, "Saved; other hard links keep the old text", "", "");
         else if (renamed) say_of(w, b, "Saved as ", leaf_of(b->binding.path), "");
         else say_of(w, b, "Saved", "", "");
@@ -1647,8 +1694,14 @@ static void notes(app_window *w)
     if (w->message || !live(w)) return;
     const char *copy = app_session_damaged(w->a, &images);
     if (copy) {
-        say_parts(w, (const char *const[]){ "The crash journal was damaged. A copy is kept: ", leaf_of(copy), NULL });
+        if (w->a->care.foreign)
+            say_parts(w, (const char *const[]){ "The recovery file cannot be used and was left as it is: ", copy, NULL });
+        else
+            say_parts(w, (const char *const[]){ "The crash journal was damaged. A copy is kept: ", leaf_of(copy), NULL });
         w->telling = true;
+    } else if (w->a->care.aside && !w->aside_told) {
+        say_parts(w, (const char *const[]){ "The recovery file that could not be used was kept as ", w->a->care.aside, NULL });
+        w->aside_told = true;
     } else if (!w->drafts_told && w->places.drafts) {
         say(w, SAYS_DRAFT);
         w->drafts_told = true;
@@ -1670,8 +1723,19 @@ static void outcomes(app_window *w)
         w->counted = counted;
     }
     journal_condition log = journal_state(w->a->log);
-    if (log != w->seen_log) repaint(w);
+    if (log != w->seen_log || w->a->care.step != w->seen_care || w->a->care.off != w->seen_off) repaint(w);
     w->seen_log = log;
+    w->seen_care = w->a->care.step;
+    if (w->seen_off && !w->a->care.off && w->message && strstr(w->message, OFF)) w->message = NULL;
+    w->seen_off = w->a->care.off;
+    if (w->quit == QUIT_RETURNING && !app_journal_returning(w->a)) {
+        w->quit = QUIT_NONE;
+        quit_now(w, false);
+    }
+    if (w->walk_again && b && log == JOURNAL_HEALTHY && !app_journal_busy(w->a)) {
+        w->walk_again = false;
+        act(w, w->walk == CMD_WORD_DELETE ? VIEWPORT_WORD_RIGHT : VIEWPORT_WORD_LEFT, ANSWER_WALK);
+    }
     app_places now = app_buffers_places(w->a);
     if (now.at != w->places.at || now.count != w->places.count) repaint(w);
     w->places = now;
@@ -1708,6 +1772,8 @@ void app_window_unopened(app_window *w, const char *path, app_diagnosis why)
 }
 
 void app_window_raise(app_window *w) { w->raise = true; }
+
+bool app_window_input(const app_window *w) { return w->held_count || w->answer != ANSWER_VIEW || w->walk_again; }
 
 /* The session has nothing to show: a text to come, or an empty one. Without
  * the journal none could be opened; its repair comes back here. */

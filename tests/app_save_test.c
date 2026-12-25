@@ -234,14 +234,14 @@ static void without_journal(void)
     uint64_t o = open_path(&c, a);
     type(&c, "b");
     quiet();
-    gate(&script->torn_appends, 1000000);
+    journal_gone(1);
     uint64_t held = ask(&c, "TYPE %s", "c");
     (void)hear(&c, held, "SUSPENDED");
     uint64_t id = ask(&c, "SAVE");
     const reply *r = hear(&c, id, "SAVED");
     CHECK(num(r, 2) == o && num(r, 3) == 0);
     CHECK(file_is(a, "ba", 2));
-    gate(&script->torn_appends, 0);
+    journal_gone(0);
     /* The repair is one attempt for each event. */
     uint64_t poke = ask(&c, "STATUS %u", o);
     hear_both(&c, held, "APPLY", poke, "STATE");
@@ -262,17 +262,18 @@ static void typed_without_journal(void)
     client_start(&c);
     uint64_t o = open_path(&c, a);
     quiet();
-    gate(&script->torn_appends, 1000000);
+    journal_gone(1);
     uint64_t selected = ask(&c, "SWITCH %u", o);
     refused(&c, ask(&c, "TYPE %s", "x"), "JOURNAL", "WAIT");
     text_is(&c, o, "a");
-    gate(&script->torn_appends, 0);
+    journal_gone(0);
     hear_both(&c, selected, "SELECTED", ask(&c, "STATUS %u", o), "STATE");
     client_quit(&c);
 }
 
-/* The disk lost what it had taken: the journal takes no text, a save works
- * without it, and the repair is tried by the clock and not in a loop. */
+/* The disk loses what it had taken and has no room for another image, and
+ * memory takes none: the journal takes no text, a save works without it, and the repair
+ * is tried by the clock and not in a loop. */
 static void lost_writes(void)
 {
     client c;
@@ -283,20 +284,34 @@ static void lost_writes(void)
     uint64_t o = open_path(&c, a);
     quiet();
     uint64_t tried = atomic_load(&script->repairs);
-    gate(&script->fail_sync, 1);
+    uint64_t waiting = atomic_load(&script->sync_waiting);
+    gate(&script->hold_sync, 1);
     type(&c, "b");
+    until(&script->sync_waiting, waiting + 1);
+    gate(&script->no_memory, 1);
+    gate(&script->no_room, 1);
+    gate(&script->fail_sync, 1);
+    gate(&script->hold_sync, 0);
     until(&script->repairs, tried + 1);
+    quiet();
     refused(&c, ask(&c, "TYPE %s", "x"), "JOURNAL", "IO");
     (void)hear(&c, ask(&c, "SAVE"), "SAVED");
     CHECK(file_is(a, "ba", 2) && !dirty(&c, o));
-    uint64_t turns = atomic_load(&script->turns);
     tried = atomic_load(&script->repairs);
+    for (int i = 0; i < 20; i++) (void)status(&c, o);
+    CHECK(atomic_load(&script->repairs) == tried);
+    atomic_store(&script->later_ns, UINT64_C(5000000000));
+    (void)status(&c, o);
     until(&script->repairs, tried + 1);
-    CHECK(atomic_load(&script->turns) <= turns + 3 && atomic_load(&script->repairs) <= tried + 2);
+    quiet();
+    refused(&c, ask(&c, "TYPE %s", "x"), "JOURNAL", "IO");
     /* The end cannot vouch for the image either: it stays. */
     (void)hear(&c, ask(&c, "QUIT"), "SUSPENDED");
     CHECK(access(c.journal, F_OK) == 0);
     /* No record tells of the save, but the file does. */
+    gate(&script->no_memory, 0);
+    gate(&script->no_room, 0);
+    atomic_store(&script->later_ns, 0);
     client_restart(&c);
     o = open_path(&c, a);
     text_is(&c, o, "ba");
@@ -357,11 +372,11 @@ static void journal_breaks(void)
     uint64_t id = ask(&c, "SAVE");
     (void)hear(&c, id, "ADMITTED");
     until(&script->temp_waiting, waiting + 1);
-    gate(&script->torn_appends, 1000000);
+    journal_gone(1);
     gate(&script->hold_temp, 0);
     (void)hear(&c, id, "SAVED");
     CHECK(file_is(a, "ba", 2) && !dirty(&c, o));
-    gate(&script->torn_appends, 0);
+    journal_gone(0);
     type(&c, "c");
     /* savectl's own transaction finds our file in its way and withdraws. */
     saves(&c, o);
@@ -441,11 +456,11 @@ static void hard_link(void)
     CHECK(file_is(l, flat, N) && dirty(&c, second));
     /* And no less without the journal: the first text could not be saved then. */
     quiet();
-    gate(&script->torn_appends, 1000000);
+    journal_gone(1);
     uint64_t selected = ask(&c, "SWITCH %u", second);   /* torn */
     refused(&c, ask(&c, "SAVE"), "APP", "OTHER_DEPENDENT");
     CHECK(file_is(l, flat, N) && dirty(&c, second));
-    gate(&script->torn_appends, 0);
+    journal_gone(0);
     hear_both(&c, selected, "SELECTED", ask(&c, "STATUS %u", second), "STATE");
     (void)hear(&c, ask(&c, "SWITCH %u", first), "SELECTED");
     (void)hear(&c, ask(&c, "CLOSE_DISCARD"), "CLOSED");
@@ -497,18 +512,19 @@ static void journal_breaks_behind(void)
         uint64_t id = ask(&c, "SAVE");
         (void)hear(&c, id, "ADMITTED");
         until(&script->rename_waiting, waiting + 1);
-        gate(lost ? &script->fail_sync : &script->torn_appends, lost ? 1 : 1000000);
+        if (lost) gate(&script->fail_sync, 1); else journal_gone(1);
         gate(&script->hold_rename, 0);
         (void)hear(&c, id, "SAVED");
         CHECK(file_is(a, "ba", 2) && !dirty(&c, o));
-        (void)hear(&c, ask(&c, "SAVE"), "SAVED");
+        if (lost) saves(&c, o);     /* with a new image */
+        else (void)hear(&c, ask(&c, "SAVE"), "SAVED");
         CHECK(file_is(a, "ba", 2) && !dirty(&c, o));
         if (lost) {
             client_kill(&c);
             client_start(&c);
             CHECK(!dirty(&c, open_path(&c, a)));
         } else {
-            gate(&script->torn_appends, 0);
+            journal_gone(0);
             type(&c, "c");
             saves(&c, o);
             CHECK(file_is(a, "bca", 3) && !dirty(&c, o));

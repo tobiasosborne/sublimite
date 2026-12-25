@@ -17,6 +17,7 @@
 #include <unistd.h>
 
 #include "app/app_loop.h"
+#include "os/os.h"
 #include "app_script.h"
 
 #define CHECK(x) do { if (!(x)) { \
@@ -218,7 +219,10 @@ static inline bool hear_within(client *c, reply *r, int ms)
             struct pollfd w = { .fd = app_wait_fd(c->inside), .events = POLLIN };
             if (turn.step == APP_STEP_FAILED) return false;
             if (turn.step == APP_STEP_MORE && poll(&p, 1, 0) == 0) {
-                if (!app_work_pending(c->inside) && poll(&w, 1, ms) == 0) return false;
+                uint64_t due = app_next_deadline_ns(c->inside), now = os_now_ns();
+                uint64_t rest = due <= now ? 0 : (due - now) / 1000000u + 1u;
+                bool alarm = rest < (uint64_t)ms;
+                if (!app_work_pending(c->inside) && poll(&w, 1, alarm ? (int)rest : ms) == 0 && !alarm) return false;
                 continue;
             }
         }
@@ -385,6 +389,12 @@ static inline bool file_is(const char *path, const void *p, size_t n)
 
 /* ---- gates ---- */
 static inline void gate(_Atomic int *g, int v) { atomic_store(g, v); }
+/* No journal at all: the disk takes no record and memory no image. */
+static inline void journal_gone(int v)
+{
+    gate(&app_script_shared->no_memory, v);
+    gate(&app_script_shared->torn_appends, v ? 1000000 : 0);
+}
 static inline void until(_Atomic uint64_t *seen, uint64_t at_least)
 {
     for (int i = 0; atomic_load(seen) < at_least; i++) {

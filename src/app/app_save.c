@@ -67,6 +67,15 @@ static const app_buffer *dependent(const app_buffer *saver, const file_expectati
     return NULL;
 }
 
+/* While the journal is in memory the user cannot decide for a draft either:
+ * only the image that the disk refused has it, and that needs the file
+ * (v2-a9c.md, section 4). */
+static const app_buffer *rests_on(const app_buffer *saver, const file_expectation *displaced)
+{
+    const app_buffer *e = dependent(saver, displaced, false);
+    return e || !saver->a->care.off ? e : dependent(saver, displaced, true);
+}
+
 /* An open that adopts the file after the save's admission finds the saver
  * bound to it and selects that; so nothing can have come to depend on it
  * since. The look is repeated, because the rename is behind this answer. */
@@ -76,7 +85,7 @@ static savectl_err fence(void *ctx, uint64_t token, os_identity incoming)
     (void)token;
     if (b->a->saving.b == b) b->a->saving.incoming = incoming;
     /* A recovered save has either renamed or will not. */
-    return b->a->saving.b == b && dependent(b, &b->a->saving.accept, false) ? SAVECTL_UNSUPPORTED : SAVECTL_OK;
+    return b->a->saving.b == b && rests_on(b, &b->a->saving.accept) ? SAVECTL_UNSUPPORTED : SAVECTL_OK;
 }
 
 /* b's text is the file of its last destination. */
@@ -276,7 +285,7 @@ app_result app_save_request(app_buffer *b, unsigned consent)
     if (!b->binding.path[0]) return app_refuse_app(APP_ERR_NOT_BOUND);
     if (a->saving.b) return app_refuse_app(APP_ERR_BUSY);
     consent &= APP_CONSENT_PROTECTED | (b->save == APP_SAVE_HELD ? b->needs : 0u);
-    a->saving = (app_save_job){ .b = b, .step = SAVE_SETTLE, .consent = consent };
+    a->saving = (app_save_job){ .b = b, .step = SAVE_SETTLE, .consent = consent, .moves = a->care.moves };
     memcpy(a->saving.to, b->binding.path, sizeof a->saving.to);
     b->resolves = 0;
     b->save = APP_SAVE_RUNNING;
@@ -348,7 +357,7 @@ static void looked(app *a)
     }
     if (!same(&b->binding.expectation, &j->found)) j->needs |= APP_CONSENT_REPLACE;
     if (j->found.presence == FILE_PRESENT && !(j->found.stat.perm & 0200u)) j->needs |= APP_CONSENT_PROTECTED;
-    const app_buffer *draft = dependent(b, &j->found, true);
+    const app_buffer *draft = a->care.off ? NULL : dependent(b, &j->found, true);   /* else it is refused */
     if (draft) j->needs |= APP_CONSENT_DRAFT;
     if (j->needs & APP_CONSENT_REPLACE) app_cover_due(b);   /* its file no longer brings the text back */
     if ((j->needs & ~j->consent) || ((j->needs & APP_CONSENT_REPLACE) && !same(&b->found, &j->found))) {
@@ -378,7 +387,7 @@ static bool other_version(const app *a)
 /* The save would take the bytes of another text: ended, naming that one. */
 static bool refused_for_another(app *a)
 {
-    const app_buffer *other = dependent(a->saving.b, &a->saving.accept, false);
+    const app_buffer *other = rests_on(a->saving.b, &a->saving.accept);
     if (!other) return false;
     app_diagnosis why = app_why(APP_ORIGIN_APP, APP_ERR_OTHER_DEPENDENT);
     why.blocker = other->owner;
@@ -414,8 +423,11 @@ static void admit(app *a)
     switch (e) {
     case SAVECTL_OK: break;
     case SAVECTL_BUSY: return;      /* an undo refers to the file: asked again */
-    case SAVECTL_LIMIT:
-    case SAVECTL_JOURNAL_IO: go(a, SAVE_DIRECT); return;
+    case SAVECTL_JOURNAL_IO:
+        if (journal_state(a->log) != JOURNAL_HEALTHY && !app_journal_down(a)) return;   /* it is repaired, or moves */
+        go(a, SAVE_DIRECT);
+        return;
+    case SAVECTL_LIMIT: go(a, SAVE_DIRECT); return;
     case SAVECTL_CHANGED: go(a, SAVE_LOOK); return;
     case SAVECTL_CLOSED:
     case SAVECTL_SOURCE:
@@ -479,6 +491,11 @@ static void ran(app *a)
     app_result r = unwind(b);
     if (r.status == APP_WAIT) {
         if (app_journal_down(a) && !by_itself(m.phase)) fail(a, app_journal_why(a));
+        return;
+    }
+    if (j->moves != a->care.moves && r.status == APP_OK) {
+        j->moves = a->care.moves;       /* the move cancelled it: once more, from the look at the file */
+        go(a, SAVE_LOOK);
         return;
     }
     if (m.failure.error == SAVECTL_CHANGED && r.status == APP_OK) {
@@ -623,5 +640,5 @@ void app_save_controllers(app *a)
 
 void app_save_service(app *a)
 {
-    if (a->saving.b) step(a);
+    if (a->saving.b && !app_journal_busy(a)) step(a);
 }

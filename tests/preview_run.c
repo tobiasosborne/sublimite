@@ -15,7 +15,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sched.h>
+#include <sys/mount.h>
 #include <sys/prctl.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -418,9 +421,9 @@ static bool shows_caret(int row, int col) { picture p = look(); return caret_at(
 
 static const char *in_root(const char *name)
 {
-    static char path[32][1300];    /* more than one case and its start() use */
+    static char path[256][1300];   /* more than one case and its starts use */
     static int turn;
-    char *p = path[turn++ % 32];
+    char *p = path[turn++ % 256];
     (void)snprintf(p, sizeof path[0], "%s/%s", root, name);
     return p;
 }
@@ -508,6 +511,7 @@ static void launch(const char *const *args)
         (void)setenv("PREVIEW_RUN_FAIL_SAVE", in_root("fail-save"), 1);
         (void)setenv("PREVIEW_RUN_SETTLED", in_root("settled"), 1);
         (void)setenv("PREVIEW_RUN_FULL_DISK", in_root("full-disk"), 1);
+        (void)setenv("PREVIEW_RUN_NO_MEMORY", in_root("no-memory"), 1);
         (void)setenv("PREVIEW_RUN_HOLD_LOOP", in_root("hold-loop"), 1);
         (void)setenv("PREVIEW_RUN_FAIL_READ", in_root("fail-read"), 1);
         (void)setenv("PREVIEW_RUN_HOLD_READ", in_root("hold-read"), 1);
@@ -537,10 +541,12 @@ static int ended(void)
     return WEXITSTATUS(status);
 }
 
+/* Where the editor keeps its journal, in the root. */
+static const char *kept_in = "data/sublimite-v2";
 static unsigned journals(void)
 {
     unsigned n = 0;
-    DIR *d = opendir(in_root("data/sublimite-v2"));
+    DIR *d = opendir(in_root(kept_in));
     CHECK(d);
     for (struct dirent *e; (e = readdir(d));) n += strstr(e->d_name, ".journal") != NULL;
     (void)closedir(d);
@@ -708,17 +714,28 @@ static void wrong_bytes(void)
     quit(0);
 }
 
-/* The disk refuses the journal: said, input refused, save still works. */
+/* Neither the disk nor memory takes the journal. */
+static void no_journal(bool on)
+{
+    static const char *const flags[] = { "no-memory", "full-disk", "fail-sync" };
+    for (int i = 0; i < 3; i++) {
+        if (on) put(in_root(flags[i]), "", 0);
+        else (void)unlink(in_root(flags[i]));
+    }
+}
+
+/* The disk loses the journal, and nothing takes another: said, input refused,
+ * save still works. */
 static void failed_sync(void)
 {
     static const char before[] = "text\n", after[] = "atext\n";
     const char *path = in_root("sync.txt"), *const args[] = { path, NULL };
     put(path, before, LEN(before));
     start(args);
-    put(in_root("fail-sync"), "", 0);
     key('a');
     WAIT_FOR(shows_caret(0, 1));
     linger();
+    no_journal(true);
     uint64_t row = status_hash();
     WAIT_FOR(status_hash() != row);     /* the idle barrier fails, and it says so */
     key('b');
@@ -732,7 +749,7 @@ static void failed_sync(void)
     WAIT_FOR(holds(path, after, LEN(after)));
     linger();
     quit(0);
-    (void)unlink(in_root("fail-sync"));
+    no_journal(false);
 }
 
 static void killed(void)
@@ -2642,7 +2659,7 @@ static void waiting(void)
     quit(0);
 }
 
-/* A full disk tears the record of a letter. The next letter is refused and
+/* A full disk tears the record of a letter, and memory takes no journal. The next letter is refused and
  * does not wait for a repair: the save and the close behind it work. */
 static void full_disk(void)
 {
@@ -2651,7 +2668,7 @@ static void full_disk(void)
     start(args);
     key('a');
     WAIT_FOR(shows_caret(0, 1));
-    put(in_root("full-disk"), "", 0);
+    no_journal(true);
     key('b');
     key('c');
     key(RIGHT);
@@ -2662,20 +2679,436 @@ static void full_disk(void)
     uint64_t before = ticks();
     (void)usleep(1000000);
     CHECK(ticks() - before <= 1);           /* (P) as in idle */
-    CHECK(unlink(in_root("full-disk")) == 0);
+    no_journal(false);
     key('e');                               /* its turn repairs the record of b */
     linger();
     chord(CTRL, 0, 's');
     WAIT_FOR(!holds(path, "atext\n", 6));
     linger();
-    put(in_root("full-disk"), "", 0);
+    no_journal(true);
     key('f');
     key('g');
     close_button();
     linger();
     answer(ENTER);
     CHECK(ended() == 0);
-    (void)unlink(in_root("full-disk"));
+    no_journal(false);
+}
+
+/* ---- the journal's disk --------------------------------------------------
+ * A RAM disk of the case's own, in a mount namespace of this program. */
+static void ram_disk(unsigned mib)
+{
+    static bool apart;
+    if (!apart) {
+        char ids[64];
+        uid_t uid = getuid();
+        gid_t gid = getgid();
+        CHECK(unshare(CLONE_NEWUSER | CLONE_NEWNS) == 0);
+        int n = snprintf(ids, sizeof ids, "%u %u 1\n", (unsigned)uid, (unsigned)uid);
+        put("/proc/self/uid_map", ids, (size_t)n);
+        put("/proc/self/setgroups", "deny", 4);
+        n = snprintf(ids, sizeof ids, "%u %u 1\n", (unsigned)gid, (unsigned)gid);
+        put("/proc/self/gid_map", ids, (size_t)n);
+        CHECK(mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) == 0);
+        CHECK(mkdir(in_root("ram"), 0700) == 0);
+        apart = true;
+    }
+    char size[32];
+    (void)snprintf(size, sizeof size, "size=%um,mode=700", mib);
+    CHECK(mount("tmpfs", in_root("ram"), "tmpfs", MS_NOSUID | MS_NODEV, size) == 0);
+    CHECK(setenv("XDG_DATA_HOME", in_root("ram"), 1) == 0);
+    kept_in = "ram/sublimite-v2";
+}
+
+static void ram_disk_gone(void)
+{
+    CHECK(umount(in_root("ram")) == 0 && setenv("XDG_DATA_HOME", in_root("data"), 1) == 0);
+    kept_in = "data/sublimite-v2";
+}
+
+static void fill_disk(void)
+{
+    static const char page[4096];
+    int fd = open(in_root("ram/ballast"), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+    CHECK(fd >= 0);
+    while (write(fd, page, sizeof page) > 0) { }
+    CHECK(errno == ENOSPC && close(fd) == 0);
+}
+static void free_disk(void) { CHECK(unlink(in_root("ram/ballast")) == 0); }
+
+static const char *journal_path(void) { return in_root("ram/sublimite-v2/session.journal"); }
+static struct stat journal_stat(void)
+{
+    struct stat st;
+    CHECK(stat(journal_path(), &st) == 0);
+    return st;
+}
+
+/* What the window says of the journal; the file of these cases shows it too. */
+#define OFF "Crash recovery is off: the disk is full"
+#define SAVED_OFF "Saved. Crash recovery is off: the disk is full"
+#define OFF_DENIED "Crash recovery is off: access to its file is denied"
+#define TO_MEMORY "The crash journal moves into memory. Typing goes on in a moment"
+#define TO_DISK "The crash journal is written to the disk. Typing goes on in a moment"
+#define UNUSABLE "The recovery file cannot be used and was left as it is: "
+#define ASIDE "The recovery file that could not be used was kept as "
+static const char *const off_says[] = { OFF, SAVED_OFF, OFF_DENIED, TO_MEMORY, TO_DISK, UNUSABLE, ASIDE, ASK_DISCARD };
+static const char *off_file(const char *first)
+{
+    static char text[4][1000];
+    static int turn;
+    char *t = text[turn++ % 4];
+    int n = snprintf(t, sizeof text[0], "%s\n", first);
+    for (size_t i = 0; i < sizeof off_says / sizeof *off_says; i++)
+        n += snprintf(t + n, sizeof text[0] - (size_t)n, "%s\n", off_says[i]);
+    return t;
+}
+static bool tells(const char *message)
+{
+    int row = 0;
+    while (strcmp(off_says[row], message) != 0) CHECK(++row < (int)(sizeof off_says / sizeof *off_says));
+    return says_row(1 + row, (int)strlen(message));
+}
+
+/* (P) As in crash: the barrier follows the last key by a second, and leaves
+ * whole pages. */
+static void on_disk(void) { (void)usleep(1500000); }
+
+/* "a" typed and on the disk, which is then full; "bc" typed. */
+static void fill_while_typing(const char *path)
+{
+    const char *const args[] = { path, NULL };
+    ram_disk(4);
+    put_text(path, off_file(""));
+    start(args);
+    key('a');
+    WAIT_FOR(shows_caret(0, 1));
+    on_disk();
+    fill_disk();
+    key('b');
+    key('c');
+    WAIT_FOR(shows_caret(0, 3));
+    WAIT_FOR(tells(OFF));
+}
+
+/* The disk fills up while somebody types: typing and saving go on, the row
+ * says what is off, and it is on again once there is room. */
+static void disk_fills(void)
+{
+    const char *path = in_root("fills.txt"), *const args[] = { path, NULL };
+    fill_while_typing(path);
+    chord(CTRL, 0, 's');
+    WAIT_FOR(holds_text(path, off_file("abc")));
+    WAIT_FOR(tells(SAVED_OFF));
+    key('d');
+    WAIT_FOR(shows_caret(0, 4));
+    WAIT_FOR(tells(OFF) && !tells(SAVED_OFF));
+    chord(CTRL, 0, 's');
+    WAIT_FOR(tells(SAVED_OFF));
+    free_disk();
+    WAIT_FOR(!tells(OFF));
+    key('e');
+    WAIT_FOR(shows_caret(0, 5));
+    on_disk();
+    killed();
+    start_at(args, 5);
+    CHECK(title_marked());
+    chord(CTRL, 0, 's');
+    WAIT_FOR(holds_text(path, off_file("abcde")));
+    WAIT_FOR(!title_marked());
+    quit(0);
+    ram_disk_gone();
+}
+
+/* Killed while the journal is in memory: the text comes back as it was before
+ * the disk was full, also when it still is; and the editor starts without any
+ * journal on such a disk. */
+static void killed_in_memory(void)
+{
+    const char *path = in_root("full-kill.txt"), *const args[] = { path, NULL };
+    fill_while_typing(path);
+    killed();
+    start_at(args, 1);
+    CHECK(title_marked());
+    key(HOME);                      /* the first message goes */
+    WAIT_FOR(tells(OFF));
+    chord(CTRL, 0, 's');
+    WAIT_FOR(holds_text(path, off_file("a")));
+    WAIT_FOR(tells(SAVED_OFF));
+    quit(0);
+    fill_disk();                    /* what the journal had */
+    start(args);
+    WAIT_FOR(tells(OFF));
+    key('b');
+    WAIT_FOR(shows_caret(0, 1));
+    chord(CTRL, 0, 's');
+    WAIT_FOR(holds_text(path, off_file("ba")));
+    WAIT_FOR(!title_marked());
+    quit(0);
+    ram_disk_gone();
+}
+
+/* The end does not leave unsaved text to a journal in memory: the disk is
+ * offered it once more, and the user is asked. */
+static void quit_in_memory(void)
+{
+    const char *path = in_root("full-quit.txt"), *const args[] = { path, NULL };
+    fill_while_typing(path);
+    chord(CTRL, 0, 'q');
+    WAIT_FOR(tells(ASK_DISCARD));
+    linger();
+    key(ESC);
+    WAIT_FOR(tells(OFF));
+    free_disk();
+    chord(CTRL, 0, 'q');            /* does not wait for the interval */
+    WAIT_FOR(tells(ASK_DISCARD));
+    key(ESC);
+    WAIT_FOR(!tells(ASK_DISCARD));
+    CHECK(!tells(OFF));
+    on_disk();
+    killed();
+    start_at(args, 3);
+    CHECK(title_marked());
+    on_disk();
+    fill_disk();
+    key('d');
+    WAIT_FOR(shows_caret(0, 4));
+    WAIT_FOR(tells(OFF));
+    chord(CTRL, 0, 'q');
+    WAIT_FOR(tells(ASK_DISCARD));
+    chord(CTRL, 0, 's');
+    WAIT_FOR(holds_text(path, off_file("abcd")));
+    WAIT_FOR(tells(SAVED_OFF));
+    quit(0);
+    ram_disk_gone();
+}
+
+/* A journal that cannot be read does not end the start. It is left alone, and
+ * kept beside the new one. */
+static void unusable_journal(void)
+{
+    static const char junk[] = "not a journal that this editor may read";
+    const char *path = in_root("unusable.txt"), *const args[] = { path, NULL };
+    ram_disk(4);
+    CHECK(mkdir(in_root("ram/sublimite-v2"), 0700) == 0);
+    put(journal_path(), junk, LEN(junk));
+    CHECK(chmod(journal_path(), 0) == 0);
+    put_text(path, off_file(""));
+    start(args);
+    WAIT_FOR(tells(UNUSABLE));
+    key('a');
+    WAIT_FOR(shows_caret(0, 1));
+    WAIT_FOR(tells(OFF_DENIED));
+    chord(CTRL, 0, 's');
+    WAIT_FOR(holds_text(path, off_file("a")));
+    WAIT_FOR(!title_marked());
+    key('b');
+    WAIT_FOR(tells(ASIDE));
+    CHECK(shows_caret(0, 2) && journals() == 2);
+    DIR *d = opendir(in_root(kept_in));
+    CHECK(d);
+    unsigned found = 0;
+    for (struct dirent *e; (e = readdir(d));) {
+        char at[1600];
+        if (!strstr(e->d_name, ".journal") || !strcmp(e->d_name, "session.journal")) continue;
+        (void)snprintf(at, sizeof at, "%s/%s", in_root(kept_in), e->d_name);
+        found += chmod(at, 0600) == 0 && holds(at, junk, LEN(junk)) && unlink(at) == 0;
+    }
+    (void)closedir(d);
+    CHECK(found == 1);
+    on_disk();
+    killed();
+    start_at(args, 2);
+    CHECK(title_marked());
+    quit_discard();
+    ram_disk_gone();
+}
+
+/* ---- a large journal, written by the same program without a window ------- */
+
+static size_t netstring(char *out, const void *p, size_t n)
+{
+    size_t head = (size_t)sprintf(out, "%zu:", n);
+    memcpy(out + head, p, n);
+    out[head + n] = ',';
+    return head + n + 1u;
+}
+
+/* One command of up to four fields, answered by as many replies as given. */
+static void say_to(int fd, unsigned replies, int count, const char *const *f, const size_t *n)
+{
+    static unsigned long id;
+    static char body[1 << 20], frame[sizeof body + 16];
+    char digits[24];
+    size_t at = netstring(body, digits, (size_t)sprintf(digits, "%lu", ++id));
+    for (int i = 0; i < count; i++) at += netstring(body + at, f[i], n[i]);
+    size_t all = netstring(frame, body, at);
+    for (size_t sent = 0; sent < all;) {
+        ssize_t k = write(fd, frame + sent, all - sent);
+        CHECK(k > 0);
+        sent += (size_t)k;
+    }
+    while (replies--) {
+        size_t len = 0;
+        char c;
+        while (read(fd, &c, 1) == 1 && c != ':') len = len * 10u + (size_t)(c - '0');
+        CHECK(len && len < sizeof body);
+        for (size_t got = 0; got < len + 1u;) {
+            ssize_t k = read(fd, body + got, len + 1u - got);
+            CHECK(k > 0);
+            got += (size_t)k;
+        }
+        body[len] = 0;
+        CHECK(!strstr(body, "REFUSED") && !strstr(body, "FAILED"));
+    }
+}
+#define TELL(fd, replies, ...) do { const char *f_[] = { __VA_ARGS__ }; size_t n_[4]; \
+    for (size_t i_ = 0; i_ < sizeof f_ / sizeof *f_; i_++) n_[i_] = strlen(f_[i_]); \
+    say_to(fd, replies, (int)(sizeof f_ / sizeof *f_), f_, n_); } while (0)
+
+/* The file of the case, saved, with a journal of that many bytes in which
+ * only the last few pages matter; then killed. */
+static void large_journal(const char *path, off_t want)
+{
+    int pair[2];
+    char fd[16];
+    static char much[900001];
+    put_text(path, off_file(""));
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
+    (void)snprintf(fd, sizeof fd, "%d", pair[1]);
+    editor = fork();
+    CHECK(editor >= 0);
+    if (editor == 0) {
+        (void)prctl(PR_SET_PDEATHSIG, SIGKILL);
+        (void)close(pair[0]);
+        execl(binary, binary, "--headless-fd", fd, (char *)NULL);
+        _exit(127);
+    }
+    (void)close(pair[1]);
+    TELL(pair[0], 1, "OPEN", path);
+    for (;;) {
+        off_t left = want - journal_stat().st_size;
+        if (left < 40000) break;        /* a start adds a few pages */
+        /* A text that has been saved is recorded twice, by its records and by
+         * value, so a half never goes past the end. */
+        size_t n = left > 2000000 ? sizeof much - 1u : (size_t)(left - 32768) / 2u;
+        memset(much, 'm', n);
+        much[n] = 0;
+        TELL(pair[0], 1, "TYPE", much);
+        TELL(pair[0], 1, "UNDO");
+    }
+    TELL(pair[0], 1, "TYPE", "x");
+    TELL(pair[0], 2, "SAVE");
+    on_disk();
+    stop(&editor);
+    (void)close(pair[0]);
+}
+
+static void type_letters(int from, int to)
+{
+    for (int c = from; c < to; c++) key((uint32_t)('a' + c % 26));
+}
+
+static const char *letters(int n)
+{
+    static char text[200];
+    CHECK(n < (int)sizeof text);
+    text[0] = 'x';
+    for (int i = 0; i < n; i++) text[1 + i] = (char)('a' + i % 26);
+    text[1 + n] = 0;
+    return text;
+}
+
+/* The journal reaches the size for a rotation while somebody types. Typing
+ * does not wait for it, a pause lets it end, the journal is small, and every
+ * letter is in the text and survives a kill. */
+static void rotates(void)
+{
+    enum { MIB = 1 << 20 };
+    const char *path = in_root("rotates.txt"), *const args[] = { path, NULL }, *hold = in_root("hold-save");
+    ram_disk(160);
+    large_journal(path, (off_t)64 * MIB);
+    struct stat before = journal_stat();
+    CHECK(before.st_size > (off_t)63 * MIB && before.st_size < (off_t)64 * MIB);
+    start_at(args, 1);
+    put(hold, "", 0);               /* the worker does not end the new image */
+    int n = 0;
+    while (journal_stat().st_size < (off_t)64 * MIB) {
+        CHECK(n < 100);
+        type_letters(n, n + 5);
+        n += 5;
+        WAIT_FOR(shows_caret(0, 1 + n));
+        on_disk();                  /* a page */
+    }
+    WAIT_FOR(access(in_root("ram/sublimite-v2/session.journal.new"), F_OK) == 0);
+    type_letters(n, n + 10);
+    n += 10;
+    WAIT_FOR(shows_caret(0, 1 + n));
+    CHECK(journal_stat().st_ino == before.st_ino);
+    CHECK(unlink(hold) == 0);
+    for (int i = 0; i < 10; i++) {
+        type_letters(n, n + 1);
+        n++;
+        (void)usleep(50000);
+    }
+    WAIT_FOR(journal_stat().st_size < MIB && journal_stat().st_ino != before.st_ino);
+    type_letters(n, n + 10);
+    n += 10;
+    WAIT_FOR(shows_caret(0, 1 + n));
+    (void)printf("rotated while typing: %lld bytes before, %lld after, %d keys\n", (long long)before.st_size,
+                 (long long)journal_stat().st_size, n);
+    on_disk();
+    killed();
+    start_at(args, 1 + n);
+    CHECK(title_marked());
+    chord(CTRL, 0, 's');
+    WAIT_FOR(holds_text(path, off_file(letters(n))));
+    WAIT_FOR(!title_marked());
+    quit(0);
+    ram_disk_gone();
+}
+
+/* A journal large enough for its copy to be noticed. The row says so before
+ * it begins; what is typed during either copy arrives complete and in order,
+ * in the text and after a kill. */
+static void typed_in_copies(void)
+{
+    const char *path = in_root("copies.txt"), *const args[] = { path, NULL }, *hold = in_root("hold-read");
+    ram_disk(48);
+    large_journal(path, (off_t)17 << 20);
+    start_at(args, 1);
+    type_letters(0, 1);
+    on_disk();
+    put(hold, "", 0);
+    fill_disk();
+    type_letters(1, 2);
+    WAIT_FOR(tells(TO_MEMORY));
+    type_letters(2, 20);
+    linger();
+    CHECK(tells(TO_MEMORY) && !shows_caret(0, 21));
+    CHECK(unlink(hold) == 0);
+    WAIT_FOR(shows_caret(0, 21));
+    WAIT_FOR(tells(OFF));
+    put(hold, "", 0);
+    free_disk();
+    WAIT_FOR(tells(TO_DISK));
+    linger();                       /* the row was presented, and the copy runs */
+    type_letters(20, 40);
+    linger();
+    CHECK(tells(TO_DISK) && !shows_caret(0, 41));
+    CHECK(unlink(hold) == 0);
+    WAIT_FOR(shows_caret(0, 41));
+    WAIT_FOR(!tells(OFF) && !tells(TO_DISK));
+    on_disk();
+    killed();
+    start_at(args, 41);
+    CHECK(title_marked());
+    chord(CTRL, 0, 's');
+    WAIT_FOR(holds_text(path, off_file(letters(40))));
+    WAIT_FOR(!title_marked());
+    quit(0);
+    ram_disk_gone();
 }
 
 /* Another program cuts a mapped file short: its text can neither be shown nor
@@ -3035,6 +3468,7 @@ int main(int argc, char **argv)
         CASE(text_moves_on), CASE(measure), CASE(new_file), CASE(save_behind), CASE(slow_quit),
         CASE(pointing), CASE(quick_click), CASE(queued_moves), CASE(hidden_indent), CASE(failed_says), CASE(saved_twice), CASE(changed_twice), CASE(failed_twice),
         CASE(saved_then_closed), CASE(failed_not_closed), CASE(cut_short),
+        CASE(disk_fills), CASE(killed_in_memory), CASE(quit_in_memory), CASE(unusable_journal), CASE(rotates), CASE(typed_in_copies),
         ALONE(typing), ALONE(large), ALONE(idle) };
     unsigned from, to;
     if (argc < 4 || sscanf(argv[3], ":%u-:%u", &from, &to) != 2) {

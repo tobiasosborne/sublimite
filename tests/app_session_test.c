@@ -39,7 +39,7 @@ static void typing(void)
 }
 
 /* A file of which the journal's declaration does not know every byte. */
-enum { MID = 5000, BIG = 200000 };
+enum { MID = 5000, BIG = 1200000 };      /* above JOURNAL_SELF_CONTAINED_LIMIT */
 static char mid[MID + 1], big[BIG + 1];
 static void fill(void)
 {

@@ -120,9 +120,10 @@ static const char *outcome_name(app_save_state s)
     return "SAVE_FAILED";
 }
 
-static const char *journal_state_name(journal_condition c)
+static const char *journal_state_name(const journal *j)
 {
-    switch (c) {
+    if (journal_in_memory(j) && journal_state(j) == JOURNAL_HEALTHY) return "MEMORY";
+    switch (journal_state(j)) {
     case JOURNAL_RECOVERING: return "RECOVERING";
     case JOURNAL_HEALTHY: return "HEALTHY";
     case JOURNAL_GAP: return "GAP";
@@ -153,7 +154,7 @@ static void observe_status(app *a, app_call *call, const app_buffer *b)
     } else {
         for (int i = 0; i < 8; i++) app_reply_text(&r, "");
     }
-    app_reply_text(&r, journal_state_name(journal_state(a->log)));
+    app_reply_text(&r, journal_state_name(a->log));
     why.blocker = 0;
     app_reply_text(&r, app_origin_name(why.origin));
     app_reply_text(&r, app_code_name(why.origin, why.code));
@@ -363,7 +364,8 @@ static app_result execute(app *a, app_command *cmd)
     case APP_LIST: return observe_list(a, &cmd->call);
     case APP_STATUS: case APP_READ: case APP_LINE_BEFORE: case APP_LINE_START:
         return observe(a, cmd);
-    case APP_COMPACT: case APP_KEEP: case APP_RELOAD: case APP_RESOLVE: case APP_SAVE_AS:
+    case APP_COMPACT: return app_journal_compact(a, &cmd->call);
+    case APP_KEEP: case APP_RELOAD: case APP_RESOLVE: case APP_SAVE_AS:
         return app_refuse_app(APP_ERR_UNSUPPORTED);
     case APP_QUIT:
         a->quit = cmd->call;
@@ -394,15 +396,15 @@ static app_result execute(app *a, app_command *cmd)
     return edit_command(a, cmd, b);
 }
 
-/* The head's admitted edit: finish it, or hand it over once the journal
- * holds it, so that the stream stays usable. */
+/* The head's admitted edit: finish it, or hand it over once no journal takes
+ * it, so that the stream stays usable. */
 static void continue_running(app *a, app_command *cmd)
 {
     app_buffer *b = a->running;
     app_result r = app_buffer_continue(b);
     if (app_buffer_editing(b)) {
-        if (journal_state(a->log) == JOURNAL_HEALTHY) {
-            a->moved = true;
+        if (!app_journal_down(a)) {
+            a->moved |= journal_state(a->log) == JOURNAL_HEALTHY;
             return;
         }
         app_send_suspended(a, &cmd->call, app_journal_why(a));
@@ -460,55 +462,6 @@ static void interest(app *a)
     else app_fail(a, app_why(APP_ORIGIN_OS, (int)err));
 }
 
-/* (G) Between two attempts to get a journal back whose image the disk may
- * have lost: each may write a whole image. */
-#define REPAIR_NS UINT64_C(5000000000)
-
-static bool awaits_repair(const app *a)
-{
-    switch (journal_state(a->log)) {
-    case JOURNAL_WRITEBACK_LOST:
-    case JOURNAL_NAME_UNCERTAIN:
-    case JOURNAL_PARENT_PENDING: return true;
-    case JOURNAL_RECOVERING:
-    case JOURNAL_HEALTHY:
-    case JOURNAL_GAP: break;
-    }
-    return false;
-}
-
-/* A gap is repaired by writing the held frame again: once per turn, so that
- * a disk that keeps refusing costs one attempt per event, not a loop. The
- * other failures are attempted again by the clock. */
-static void repair(app *a)
-{
-    if (!a->log) return;
-    bool gap = journal_state(a->log) == JOURNAL_GAP, failed = true;
-    if (!gap && !awaits_repair(a)) {
-        a->repair_failed = false;
-        return;
-    }
-    if (!gap && a->repair_failed && os_now_ns() < a->repair_at) return;
-    switch (journal_reconcile(a->log)) {
-    case JOURNAL_OK:
-        a->moved = true;
-        failed = false;
-        break;
-    case JOURNAL_WAIT:          /* a gap's frame is refused still, or an attempt runs */
-        failed = gap;
-        break;
-    case JOURNAL_SOURCE:
-    case JOURNAL_SUPERSEDED:
-    case JOURNAL_DAMAGED:
-    case JOURNAL_LIMIT:
-    case JOURNAL_NOMEM:
-    case JOURNAL_IO: break;
-    }
-    if (failed != a->repair_failed) a->moved = true;
-    a->repair_failed = failed;
-    if (failed) a->repair_at = os_now_ns() + REPAIR_NS;
-}
-
 /* A broken stream ends with its diagnosis on ID 0, after every command that
  * preceded it. */
 static void end_of_input(app *a)
@@ -539,7 +492,7 @@ app_step_result app_step(app *a)
         if (ev[i].tag == TAG_IPC) app_alone_answer(a);
 
     if (app_conn_read(&a->conn)) a->moved = true;
-    repair(a);
+    app_journal_service(a);
     dispatch(a);
     if (a->window) app_window_step(a->window);
     if (mail) (void)work_mailbox_drain(a->pool, route, a);
@@ -575,8 +528,8 @@ uint64_t app_next_deadline_ns(const app *a)
     if (a->session == SESSION_SERVING && a->barrier == BARRIER_DUE && a->barrier_at < at &&
         journal_state(a->log) == JOURNAL_HEALTHY)
         at = a->barrier_at;
-    if (a->log && a->repair_failed && a->repair_at < at && awaits_repair(a)) at = a->repair_at;
-    return at;
+    uint64_t care = app_journal_deadline_ns(a);
+    return care < at ? care : at;
 }
 
 int app_wait_fd(const app *a) { return os_waitset_fd(&a->wait); }

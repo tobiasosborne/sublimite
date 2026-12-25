@@ -304,18 +304,26 @@ static bool stage(staging *s)
     return true;
 }
 
-static void tell_damage(app *a, const char *name)
+static bool tell_parent(app *a, const char *name)
 {
     app_reply r;
-    if (!a->damaged++) a->damaged_name = name;
-    if (a->conn.state != APP_CONN_OPEN) return;     /* the window tells it */
+    if (a->conn.state != APP_CONN_OPEN) return false;   /* the window tells it */
     app_reply_begin(&r, 0, "EVIDENCE");
     app_reply_text(&r, "DAMAGED");
     app_reply_text(&r, name);
-    if (!app_conn_room(&a->conn, app_reply_size(&r))) return;
+    if (!app_conn_room(&a->conn, app_reply_size(&r))) return false;
     app_conn_reply(&a->conn, &(app_call){ 0 }, &r);
-    a->damaged_told++;
+    return true;
 }
+
+static void tell_damage(app *a, const char *name)
+{
+    if (!a->damaged++) a->damaged_name = name;
+    a->damaged_told += tell_parent(a, name);
+    if (a->care.off) a->care.foreign = true;    /* it is the journal itself, left as it was */
+}
+
+void app_session_aside(app *a, const char *name) { (void)tell_parent(a, name); }
 
 /* Everything in one turn, so that no command meets half a session. */
 static void deliver(app *a)
@@ -368,7 +376,7 @@ static void deliver(app *a)
 
 bool app_session_checking(const app *a, journal_checking *out)
 {
-    return a->session == SESSION_RECOVERING && journal_recovery_checking(a->recovery, out);
+    return a->session == SESSION_RECOVERING && a->recovery && journal_recovery_checking(a->recovery, out);
 }
 
 const char *app_session_damaged(const app *a, size_t *count)
@@ -387,9 +395,31 @@ void app_session_told(app *a)
     a->moved = true;
 }
 
+/* The disk could not be used for the journal: what it holds is read into
+ * memory, and the session serves from there. */
+static void recover_to_memory(app *a)
+{
+    if (journal_close(a->log) != JOURNAL_OK) return;    /* its worker is still at it */
+    a->log = NULL;
+    a->moved = true;
+    journal_err e = journal_recover_to_memory(&a->log, a->journal_path, a->pool, a->reserve, &a->recovery);
+    if (e != JOURNAL_OK) app_fail(a, app_why(APP_ORIGIN_JOURNAL, (int)e));
+}
+
 void app_recover_service(app *a)
 {
+    if (!a->recovery) {
+        recover_to_memory(a);
+        return;
+    }
     journal_result got = journal_request_result(a->recovery);
+    if (got.status == JOURNAL_IO && !a->care.off) {
+        app_journal_in_memory(a, got.native_error);
+        journal_request_release(a->recovery);
+        a->recovery = NULL;
+        recover_to_memory(a);
+        return;
+    }
     switch (got.status) {
     case JOURNAL_WAIT: return;
     case JOURNAL_OK:

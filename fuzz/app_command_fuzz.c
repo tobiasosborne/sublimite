@@ -1,6 +1,7 @@
 /* Random command sequences through the whole application, in this process,
  * against flat bytes: three buffers, their histories, a caret, and now and
- * then a torn journal append. Doubles as in tests/app_test.c. */
+ * then a torn journal append, a disk that is full for a while, so that the
+ * journal moves into memory and back, and a rotation. Doubles as in tests/app_test.c. */
 #include "../tests/support/app_client.h"
 #include "os/os.h"
 
@@ -89,6 +90,25 @@ static void change(model *m, size_t off, size_t del, const char *p, size_t n, ho
     m->top = ++m->at;
 }
 
+/* The one reply of id is either kind. */
+static bool heard(client *c, uint64_t id, const char *kind, const char *other)
+{
+    reply r;
+    CHECK(hear_within(c, &r, CLIENT_PATIENCE_MS) && r.id == id);
+    bool first = !strcmp(r.kind, kind);
+    CHECK(first || !strcmp(r.kind, other));
+    reply_free(&r);
+    return first;
+}
+
+/* The disk of the journal fills up or has room again, and the time of the next
+ * attempt has come. */
+static void turn_disk(void)
+{
+    atomic_store(&app_script_shared->no_room, !atomic_load(&app_script_shared->no_room));
+    atomic_fetch_add(&app_script_shared->later_ns, UINT64_C(5000000000));
+}
+
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 {
     static client base;
@@ -111,7 +131,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
             /* choose a buffer, opening or closing it on the way */
             model *to = &buffers[(what >> 4) % BUFFERS];
             if (to->owner && m == to && (what & 0x80)) {
-                CHECK(num(hear(&c, ask(&c, "CLOSE_DISCARD"), "CLOSED"), 2) == to->owner);
+                /* In memory it cannot promise what CLOSED does, but closes. */
+                (void)heard(&c, ask(&c, "CLOSE_DISCARD"), "CLOSED", "REFUSED");
                 memset(to, 0, sizeof *to);
                 refused(&c, ask(&c, "SWITCH %u", UINT64_C(77777)), "APP", "NO_OWNER");
                 m = NULL;
@@ -131,6 +152,11 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         for (size_t k = 0; k < n; k++) p[k] = "ab\n\tcd"[(what + k * 5u + off) % 6u];
         if (now->n + n > TEXT || m->at + 1 == STATES) continue;
         if (what % 16 == 14) atomic_store(&app_script_shared->torn_appends, 1);
+        if (what % 32 == 13) turn_disk();
+        if (what % 32 == 29) {      /* after the barrier that is due */
+            atomic_fetch_add(&app_script_shared->later_ns, UINT64_C(1000000000));
+            (void)heard(&c, ask(&c, "COMPACT"), "COMPACTED", "REFUSED");
+        }
         switch (what % 7) {
         case 0:
         case 1:
@@ -167,6 +193,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         CHECK(same(&c, m, &m->s[m->at]));
     }
     atomic_store(&app_script_shared->torn_appends, 0);
+    if (atomic_load(&app_script_shared->no_room)) turn_disk();
     for (int k = 0; k < BUFFERS; k++)
         if (buffers[k].owner) CHECK(same(&c, &buffers[k], &buffers[k].s[buffers[k].at]));
     (void)hear(&c, ask(&c, "QUIT"), "CLOSED_SESSION");

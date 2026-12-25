@@ -208,6 +208,125 @@ static void aside(unsigned part)
     }
 }
 
+/* The journal moves into memory, back and into a new image. `least` is what a
+ * start has to find when the command was answered, in the session or in the
+ * file; while the journal is in memory only a save adds to it. */
+static const struct { const char *ask, *least, *most; } trip[] = {
+    { "OPEN", "", "" }, { "TYPE", "1", "1" }, { "FULL", "1", "1" }, { "TYPE", "1", "12" }, { "SAVE", "12", "12" },
+    { "TYPE", "12", "123" }, { "ROOM", "123", "123" }, { "TYPE", "1234", "1234" }, { "COMPACT", "1234", "1234" },
+    { "TYPE", "12345", "12345" },
+};
+enum { TRIPS = sizeof trip / sizeof *trip };
+
+/* false: it died. */
+static bool answered(client *c, uint64_t id, char kind[16], char log[16])
+{
+    reply r = { 0 };
+    do {
+        reply_free(&r);
+        if (!hear_within(c, &r, CLIENT_PATIENCE_MS)) return false;
+        CHECK(r.id == id);
+    } while (!strcmp(r.kind, "ADMITTED"));
+    (void)snprintf(kind, 16, "%s", r.kind);
+    if (log) (void)snprintf(log, 16, "%s", r.field[ST_JOURNAL]);
+    reply_free(&r);
+    return true;
+}
+
+static size_t trip_once(client *c, const char *path, bool covered)
+{
+    size_t done = 0;
+    char digit[2] = "0", kind[16], log[16];
+    for (; done < TRIPS; done++) {
+        const char *what = trip[done].ask;
+        if (!strcmp(what, "FULL")) {
+            if (covered) quiet();       /* the text is there by value */
+            gate(&script->no_room, 1);
+            continue;
+        }
+        if (!strcmp(what, "ROOM")) {
+            gate(&script->no_room, 0);
+            do {
+                atomic_fetch_add(&script->later_ns, UINT64_C(5000000000));
+                quiet();
+                if (!answered(c, ask(c, "STATUS %u", (uint64_t)1), kind, log)) return done;
+            } while (strcmp(log, "HEALTHY") != 0);
+            continue;
+        }
+        if (!strcmp(what, "TYPE")) digit[0]++;
+        if (!answered(c, !strcmp(what, "OPEN") ? ask(c, "OPEN %s", path)
+                         : !strcmp(what, "TYPE") ? ask(c, "TYPE %s", digit) : ask(c, what), kind, NULL)) return done;
+        CHECK(strcmp(kind, "REFUSED") && strcmp(kind, "SUSPENDED") && strcmp(kind, "SAVE_FAILED"));
+    }
+    return done;
+}
+
+static void moves(unsigned part)
+{
+    static const char all[] = "12345";
+    client c;
+    signal(SIGPIPE, SIG_IGN);
+    for (unsigned at = 1 + part;; at += 4) {
+        client_paths(&c, "moves");
+        const char *a = client_file(&c, "a.txt");
+        file_put(a, "|", 1);
+        atomic_store(&script->steps, 0);
+        atomic_store(&script->die_at, at);
+        client_start(&c);
+        size_t done = trip_once(&c, a, part & 1u);
+        gate(&script->no_room, 0);
+        if (done == TRIPS) {
+            atomic_store(&script->die_at, 0);
+            client_quit(&c);
+            (void)fprintf(stderr, "%u steps\n", at);
+            CHECK(at > 25);     /* (P) five keys, a save of ten steps, two new images of five */
+            return;
+        }
+        CHECK(client_wait(&c) == 1000 + SIGKILL);
+        atomic_store(&script->steps, 0);
+        atomic_store(&script->die_at, at % 5);
+        client_start(&c);
+        char kind[16];
+        uint64_t id = ask(&c, "LIST");
+        for (bool more = true; more && answered(&c, id, kind, NULL);) more = strcmp(kind, "END") != 0;
+        quiet();
+        atomic_store(&script->die_at, 0);
+        client_kill(&c);
+        client_start(&c);
+        /* Every text is a true state, and the newest one new enough. */
+        size_t best = 0, n = entry_at(&c, 0).count;
+        bool whole_file = false;
+        for (size_t i = 0; i <= n; i++) {
+            char text[8];
+            bool found = false;
+            /* Not yet by value when the disk was full, and its file has been
+             * saved since: that one is newer. */
+            if (i < n && !strcmp(entry_at(&c, i).kind, "UNRESOLVED")) {
+                CHECK(!(part & 1u) && done > 3 && !file_is(a, "|", 1));
+                continue;
+            }
+            for (size_t k = 0; k < sizeof all && !found; k++) {
+                (void)snprintf(text, sizeof text, "%.*s|", (int)k, all);
+                if (i == n) found = whole_file = file_is(a, text, k + 1);
+                else {
+                    reply r;
+                    id = ask(&c, "READ %u %u %u", entry_at(&c, i).owner, (uint64_t)0, (uint64_t)(k + 1));
+                    CHECK(hear_within(&c, &r, CLIENT_PATIENCE_MS) && r.id == id);
+                    found = !strcmp(r.kind, "BYTES") && !strcmp(r.field[3], text);
+                    reply_free(&r);
+                }
+                if (found && k > best) best = k;
+            }
+            CHECK(found);
+        }
+        size_t least = done ? strlen(trip[done - 1].least) : 0, most = strlen(trip[done].most);
+        if (best < least || best > most)
+            (void)fprintf(stderr, "cut at %u after %zu commands: %zu digits\n", at, done, best);
+        CHECK(whole_file && best >= least && best <= most);
+        client_kill(&c);
+    }
+}
+
 static void cuts_0(void) { cuts(0, false, false); }
 static void cuts_1(void) { cuts(1, false, false); }
 static void cuts_2(void) { cuts(2, false, false); }
@@ -225,6 +344,10 @@ static void aside_0(void) { aside(0); }
 static void aside_1(void) { aside(1); }
 static void aside_2(void) { aside(2); }
 static void aside_3(void) { aside(3); }
+static void moves_0(void) { moves(0); }
+static void moves_1(void) { moves(1); }
+static void moves_2(void) { moves(2); }
+static void moves_3(void) { moves(3); }
 
 int main(int argc, char **argv)
 {
@@ -233,6 +356,7 @@ int main(int argc, char **argv)
         { "torn_0", torn_0 }, { "torn_1", torn_1 }, { "torn_2", torn_2 }, { "torn_3", torn_3 },
         { "maps_0", maps_0 }, { "maps_1", maps_1 }, { "maps_2", maps_2 }, { "maps_3", maps_3 },
         { "aside_0", aside_0 }, { "aside_1", aside_1 }, { "aside_2", aside_2 }, { "aside_3", aside_3 },
+        { "moves_0", moves_0 }, { "moves_1", moves_1 }, { "moves_2", moves_2 }, { "moves_3", moves_3 },
     };
     app_script_map();
     for (size_t i = 0; i < sizeof tests / sizeof *tests; i++) {

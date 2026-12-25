@@ -308,9 +308,8 @@ static app_result edited(app_buffer *b, edit_result r)
     case EDIT_WAIT: return app_wait();
     case EDIT_SUSPENDED: {
         if (app_buffer_editing(b)) return app_ok();
-        /* Not begun, because a record is torn: the next turn completes it, or
-         * the text is refused and stays as it is. */
-        if (journal_state(b->a->log) == JOURNAL_GAP && !app_journal_down(b->a)) return app_wait();
+        /* Not begun: the journal is repaired, or moves, and takes it then. */
+        if (journal_state(b->a->log) != JOURNAL_HEALTHY && !app_journal_down(b->a)) return app_wait();
         app_diagnosis why = app_journal_why(b->a);
         return (app_result){ APP_REFUSED, why };
     }
@@ -949,7 +948,9 @@ static void close_service(app_buffer *b)
         case EFFECT_NONE:
         case EFFECT_DONE: break;
         }
-        app_send_owner(a, &b->call, "CLOSED", b->owner);
+        /* CLOSED promises that the text does not come back. */
+        if (a->care.off) app_send_refused(a, &b->call, app_journal_why(a));
+        else app_send_owner(a, &b->call, "CLOSED", b->owner);
         b->close = CLOSE_RETIRE;
         a->moved = true;
         return;

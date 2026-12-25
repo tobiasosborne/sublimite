@@ -1,5 +1,5 @@
 /* The application's own state, shared by its clusters (app_loop, app_buffers,
- * app_save, app_session). Nothing outside src/app/ includes it. */
+ * app_save, app_session, app_journal). Nothing outside src/app/ includes it. */
 #ifndef APP_PRIVATE_H
 #define APP_PRIVATE_H
 
@@ -62,12 +62,6 @@ typedef struct app_count {
     uint64_t through, adopted;  /* UI */
     uint32_t generation;
 } app_count;
-
-/* STAND-IN until v2-0fv.30 puts the derived constant of this name into
- * journal.h (delete this line then). (G) 64 KiB: without rotation each save
- * may be followed by one more copy of the text in the image, so this bounds
- * the image's growth; a longer draft leans on its file until it is saved. */
-#define JOURNAL_SELF_CONTAINED_LIMIT (UINT64_C(1) << 16)
 
 /* One by-value checkpoint that makes unsaved text independent of its file
  * (wave1-app-spec.md, erratum 9). */
@@ -216,6 +210,7 @@ typedef struct app_save_job {
     piece_snapshot *text;       /* SAVE_DIRECT */
     uint64_t content_id;
     bool bookmarked;            /* edit holds the cutoff of a direct write */
+    uint64_t moves;             /* care's, as this save has allowed for them */
     int err;                    /* file_err */
     os_err native;
     file_save_outcome out;
@@ -228,6 +223,39 @@ typedef enum app_barrier {
     BARRIER_VIEW,               /* the record whose position it will cover */
     BARRIER_SYNC
 } app_barrier;
+
+/* What is done for the crash journal now. */
+typedef enum care_step {
+    CARE_IDLE,                  /* nothing: it serves, on the disk or in memory */
+    CARE_REPAIR,                /* the disk is asked once more */
+    CARE_TELL_LEAVING,          /* the row says what is about to happen */
+    CARE_LEAVING,               /* into memory */
+    CARE_DOWN,                  /* memory is refused too: so is text, until the next attempt */
+    CARE_TELL_RETURNING,
+    CARE_RETURNING              /* back to the disk */
+} care_step;
+
+typedef struct app_care {
+    care_step step;
+    bool off;                   /* crash recovery is: the image is in memory */
+    bool stays;                 /* there is no way back in this session */
+    bool foreign;               /* the file under the journal's name is not this session's to remove */
+    bool hurry;                 /* the end waits for one attempt at the way back */
+    bool told;                  /* the row has said it, or need not */
+    int native;                 /* why the disk was left, an os_err or 0 */
+    uint64_t until;             /* of the wait for the row */
+    uint64_t at, interval;      /* the next attempt at an image, and to the one after */
+    uint64_t moves;             /* into memory, as counted by a save */
+    const char *aside;          /* the foreign image's new name, to be told; the journal's */
+    journal_position seen;      /* the largest end told by a result */
+    uint64_t rotated;           /* the end right after the last rotation; 0 since the start */
+    journal_request *rotation;
+    app_call compact;
+    uint64_t rotate_at, rotate_interval;    /* after a failure */
+    uint64_t blocked, blocked_saves;        /* the buffer that the last rotation could not carry, or 0 */
+    bool covering;                          /* its text is on the way into the image */
+    uint64_t covered, covered_saves;        /* the last one so written */
+} app_care;
 
 /* What the active slot means for input addressed to it. */
 typedef enum app_active_state {
@@ -257,14 +285,15 @@ struct app {
     journal_request *recovery;  /* until its items and its damage are told */
     const char *damaged_name;   /* borrows it: the first image set aside */
     size_t damaged, damaged_told;
-    bool repair_failed;         /* the last attempt; the next one after a loss is at: */
-    uint64_t repair_at;
+    app_care care;
     bool unopened;              /* the end came before the journal was read */
     bool keep_image;            /* it holds text for the next start */
     os_dir journal_dir;         /* and its leaf: this run's image, removed at a clean end */
     char journal_name[OS_NAME_MAX];
+    char journal_path[OS_PATH_MAX];
     app_call quit;
-    bool quit_told;             /* SUSPENDED sent for the present obstacle */
+    bool return_tried;          /* one attempt to have the journal on the disk at the end */
+    bool quit_told;             /* SUSPENDED is sent, once for a QUIT */
     uint64_t drain_version;
     journal_request *final_sync;
     app_barrier barrier;
@@ -350,14 +379,40 @@ void app_view_record(app_buffer *b);
 /* Text changed: a barrier becomes due. */
 void app_session_text(app *a);
 
-/* The record of a torn write cannot be completed, or the disk lost some. */
-bool app_journal_down(const app *a);
+/* Tells the parent, or the window, the name a foreign image has now. */
+void app_session_aside(app *a, const char *name);
+/* The journal's file goes with a session that leaves nothing in it. */
+void app_session_unlink(app *a);
 /* b's text by value, with target and the ID of target's content. OK, WAIT,
  * or REFUSED. */
 app_result app_checkpoint(app_buffer *b, const journal_target *target, uint64_t saved_id,
                           journal_request **out);
 /* Asks for b's text to be made independent of its file. */
 void app_cover_due(app_buffer *b);
+
+/* ---- app_journal ---- */
+void app_journal_service(app *a);
+uint64_t app_journal_deadline_ns(const app *a);
+/* No record can be made, on the disk or in memory: text is refused, and a
+ * save goes to the disk without the journal. */
+bool app_journal_down(const app *a);
+/* The journal takes no record now and will, or go down: text and saves wait. */
+bool app_journal_busy(const app *a);
+/* A result's position and its native error, for the size and the reason. */
+void app_journal_grown(app *a, journal_position at);
+void app_journal_reason(app *a, int native);
+/* The session starts in memory. */
+void app_journal_in_memory(app *a, int native);
+/* One attempt at the way back now, for the end. False: there is none to make. */
+bool app_journal_return(app *a);
+bool app_journal_returning(const app *a);
+/* A copy large enough to be noticed: the row names it before it starts. */
+typedef enum app_copy { APP_COPY_NONE, APP_COPY_TO_MEMORY, APP_COPY_TO_DISK } app_copy;
+app_copy app_journal_copy(const app *a);
+void app_journal_copy_shown(app *a);
+/* COMPACT: takes the call. */
+app_result app_journal_compact(app *a, app_call *call);
+void app_journal_let_go(app *a);
 
 /* ---- app_alone ---- */
 /* The journal's lock. REFUSED with APP_ERR_LOCKED while another editor has it. */
@@ -389,6 +444,8 @@ app_result app_save_settle(app_buffer *b);
 /* ---- app_window ---- */
 /* The input and paint share of a turn. */
 void app_window_step(app_window *w);
+/* Input waits to be taken. */
+bool app_window_input(const app_window *w);
 /* b published c; the window rebases what it holds. */
 void app_window_change(app_window *w, const app_buffer *b, const edit_change *c);
 /* An admitted edit of b ended without effect after its call had returned. */

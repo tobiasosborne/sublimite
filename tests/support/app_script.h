@@ -13,7 +13,11 @@ typedef struct app_script {
     /* faults beneath the real writer */
     _Atomic int hold_sync;      /* the barrier worker waits while set */
     _Atomic int fail_sync;      /* once */
-    _Atomic int torn_appends;   /* that many appends write short */
+    _Atomic int torn_appends;   /* that many appends to the file write short */
+    _Atomic int no_room;        /* the journal's disk is full while set: appends, images, its free space */
+    _Atomic int fail_rename;    /* that many; `renames` counts them too */
+    _Atomic int no_memory;      /* no image in memory while set */
+    _Atomic uint64_t later_ns;  /* the clock is ahead by this much */
     _Atomic int hold_canonical; /* file acquisition waits while set */
     _Atomic int hold_turn;      /* the UI thread waits before its next turn while set */
     _Atomic int hold_rename;    /* a save waits before its rename while set */
@@ -29,6 +33,7 @@ typedef struct app_script {
     _Atomic uint64_t turns, appends, syncs, sync_waiting, repairs;
     _Atomic uint64_t steps;     /* appends, syncs and renames, with those that died */
     _Atomic uint64_t acquire_waiting, turn_waiting, rename_waiting, temp_waiting;
+    _Atomic uint64_t images, renames;   /* images begun in memory */
 } app_script;
 
 extern app_script *app_script_shared;

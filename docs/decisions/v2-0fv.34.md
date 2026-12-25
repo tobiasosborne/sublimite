@@ -2,11 +2,11 @@
 
 Contract: `wave1-app-spec.md`. This file records only what the contract left open.
 
-Compaction waits for rotation (v2-0fv.30). The preview (v2-g1m) is described at the end.
+The preview (v2-g1m) is described at the end.
 
 ## Turn and wait
 
-* One turn: drain the connection, repair the journal once, run the FIFO head once, route pool mail, service
+* One turn: drain the connection, care for the journal once, run the FIFO head once, route pool mail, service
   buffers, saves and session, flush. `app_work_pending` is true when the turn changed something, the pool has mail or
   the journal is runnable. A turn that changed nothing would change nothing when repeated, so the loop sleeps.
 * `app_wait_fd` is added to `app_loop.h`: main has to nest the app's wait set and the signed declarations name no
@@ -17,7 +17,7 @@ Compaction waits for rotation (v2-0fv.30). The preview (v2-g1m) is described at 
   |---|---|
   | the active owner's open | OPENED, or its failure, which refuses the head with OPEN_FAILED |
   | an admitted edit's further slices | its last slice; a journal gap hands it over, reports SUSPENDED and frees the head |
-  | a gap at the admission of a record | repair on any later turn |
+  | a journal that is repaired or moves | the repair or the move; if both fail, the refusal |
   | room for a LIST or READ reply | the parent reading |
 
 ## Commands
@@ -48,8 +48,8 @@ Compaction waits for rotation (v2-0fv.30). The preview (v2-g1m) is described at 
   finds when it runs, and has no signal of its end. So an agreed change replaces the *controller* by one that knows
   exactly the version agreed to. A version that comes after that is a new question.
 * **Cover.** A text whose file no longer brings it back (another program changed it, or a direct save) is written into
-  the journal by value before its file is replaced. Up to 64 KiB (G, `JOURNAL_SELF_CONTAINED_LIMIT`): an image cannot be
-  rotated yet, so a larger one would only fill it. A larger text is saved without cover.
+  the journal by value before its file is replaced. Up to `JOURNAL_SELF_CONTAINED_LIMIT`; a larger text is saved without
+  cover.
 * **Dependents are refused** (`OTHER_DEPENDENT`, naming the owner): a save whose rename takes the file that another text
   still reads. That file is the inode of the text's own mapping, because a recovered text has no `source` and a saved one
   is bound to a newer inode than it reads. Asked at admission, in the fence and before a direct save. A text being closed
@@ -68,16 +68,15 @@ Compaction waits for rotation (v2-0fv.30). The preview (v2-g1m) is described at 
 * **Without a journal a save still works**: `SAVE_DIRECT` is `file_save_write`, with the same look and answers. The
   controller is then `apart` (it does not know the installed version) and is replaced at the next save.
   A kill before the journal works again loses nothing: the next start finds the file's bytes equal. Undo in such a text
-  still names the replaced file; after more typing a kill can leave it a draft. The move into RAM ends that road.
+  still names the replaced file; after more typing a kill can leave it a draft. This takes a full memory now.
 * **`app_save_controllers` runs before everything that waits**, once a turn: a controller that stops signals nobody.
-* **The journal's repair is asked for in every state but HEALTHY and RECOVERING.** A torn frame is tried again once per
-  event. Writeback loss, an uncertain name and a pending parent are tried 5 s (G) after a failed attempt, since an attempt
-  may write a whole image. "The journal is down" is one question, `app_journal_down`.
+* **"The journal is down" is one question**, `app_journal_down`: neither the disk nor memory takes it. Only then is a save
+  direct and an edit refused. While it is repaired or moves, both wait.
 * **A transaction that failed has one way on** and nobody is asked: up to five resolves (P, the longest way out).
 * **A discarded text whose transaction cannot end** is made empty, and only then: by the user's discard, never by an
   error, a time limit or the end of the session.
 * A save waits for the journal's disk, since PREPARED must be durable before the rename. The preview's did not.
-* SAVE_AS, KEEP, RELOAD, RESOLVE and COMPACT are UNSUPPORTED.
+* SAVE_AS, KEEP, RELOAD and RESOLVE are UNSUPPORTED.
 
 ## Recovery
 
@@ -111,8 +110,9 @@ Compaction waits for rotation (v2-0fv.30). The preview (v2-g1m) is described at 
 * **A caret** is clamped to the text and snapped by A34's rule, because its VIEW may be older than the text.
 * **The expectation of a recovered file** is the recorded identity. If the file is not that version, the next save asks.
   This is one `stat` per recovered text on the UI thread.
-* **A refused recovery ends the program** (LIMIT, NOMEM, IO; exit 1). The image may hold the only copy, so nothing is
-  begun in its place. More texts than entries (1016) ends the same way. What this start was asked to open gives way
+* **A recovery without memory ends the program** (NOMEM, and LIMIT, which only a test's limit can give; exit 1). The image
+  may hold the only copy, so nothing is begun in its place. After IO the session starts
+  in memory, see below. More texts than entries (1016) ends the same way. What this start was asked to open gives way
   first.
 * **Damage is told, not repaired.** `EVIDENCE DAMAGED name` on the stream. The copy that recovery made stays until the
   parent or the window has been told (`app_session_told`); a session that ends before it is ABANDONED, so the next
@@ -122,6 +122,44 @@ Compaction waits for rotation (v2-0fv.30). The preview (v2-g1m) is described at 
 * **A full image** (`journal` refuses with LIMIT): the edit is refused and says so; saving and quitting work.
 * **Known remainder**: a kill between a save's temporary file and its rename leaves `.name.sublimite-v2-*.tmp` beside the
   user's file. No record names it, so no start may remove it.
+
+## The care of the journal (v2-0fv.30, v2-a9c; `app_journal.c`)
+
+What is built of section 4 of v2-a9c.md, and what that page leaves to the application.
+
+* **One FSM, one step a turn**: idle, repair, into memory, down, back to the disk; the two copies have a step before them in
+  which the row may say so. Rotation is no step of it, because the journal serves meanwhile.
+* **Into memory at once** when a torn record is refused again, or when a new image cannot be written. The reason is the first
+  native error seen. edit does not pass on that of its own record, so for a gap the free space is asked: less than a page
+  counts as a full disk.
+* **Back every 5 s (G)**, doubled after each IO, only when no save is under way and no input is waiting; else at the next
+  interval. The spare room asked for is the largest unsaved text. After DAMAGED never again.
+* **The row speaks before a copy from 16 MiB on.** (G) 100 ms are noticed; (M) [AC, load 24] 64.6 MiB take 245 ms onto the
+  disk, so 26 MiB take 100 ms; (G) 16 for slower disks. The copy waits for the frame, at most 250 ms (G).
+* **Keys pressed meanwhile wait in the window's ring** and are applied in order. A word deletion whose turn it was is walked
+  again, because its range came from an older layout.
+* **A save that the move cancelled begins once more**, from the look at the file, so that a changed file is asked about.
+* **In memory a draft's file is not replaced at all**, also not after an answer: only the image that the disk refused has the
+  draft. An unsaved text needs no such rule. If its file is replaced, the text that a kill brings back is older than the file.
+* **In memory CLOSE_DISCARD closes and answers REFUSED** with the journal's reason, since CLOSED says that the text does not
+  come back.
+* **The end.** The window offers the disk the journal once more and then asks as always. The stream's QUIT does the same, says
+  SUSPENDED if an unsaved text would be left behind, and tries again by the clock. With nothing unsaved the image goes: it
+  would bring back texts that are saved.
+* **A start whose lock cannot be made for a reason of the disk** (no room, no permission) goes on in memory to its end. Another
+  editor may own the file under the name, so this one never writes or removes it. A lock held by another refuses as before.
+* **Rotation** when the image has grown by `JOURNAL_ROTATION_BUDGET` since the last one; a start counts from 0. It begins when
+  no save, edit, barrier or change of TABS is open or due, so in the first second without a key. Every record admitted while the
+  worker writes makes its work vain. A burst without such a second lets the image grow past the budget. COMPACT asks for one
+  at any size and answers COMPACTED or REFUSED.
+* **After SOURCE** the text named is recorded by value if it can be read without its file, once for each version it was saved
+  as; the next rotation then carries it. If it cannot, the next one waits until that text was saved or closed.
+* **After IO or NOMEM** the next rotation waits 5 s, doubled each time.
+* **A text carried by value loses its saved mark**, so the next start asks about it once although it is saved.
+
+Tests: `tests/app_journal_test.c` (the clock is moved), `moves` in `tests/app_cuts_test.c` (killed at each disk step of a trip
+into memory, back and into a new image), six cases of `check-run` on RAM disks of their own (`unshare` and tmpfs), and a disk
+that fills and empties in `fuzz/app_command_fuzz.c`.
 
 ## One editor
 
@@ -143,9 +181,8 @@ Compaction waits for rotation (v2-0fv.30). The preview (v2-g1m) is described at 
   layout, not for its frame.
 * **Text reaches the page cache with its key and the disk within a second.** The first text since the last barrier starts
   1 s (G); then one VIEW record and one sync cover everything before them. Text typed meanwhile is owed the next one.
-* **A broken journal**: the row says so, every change is refused, and motions, save and quit work ("Saved. Crash recovery
-  is off"). A clean quit then leaves without the writer's own close, which would wait for a repair that cannot come, and
-  removes the image.
+* **A journal that is down**: the row says so, every change is refused, and motions, save and quit work. A clean quit then
+  leaves without the writer's own close, which would wait for a repair that cannot come, and removes the image.
 * **Several texts, no tab bar.** Ctrl+PageDown and Ctrl+PageUp go round all open texts and drafts in session order; with
   more than one the row shows "2/3" before the position. Each keeps its scroll position. A switch withdraws a question,
   because that was about the text left behind. Ctrl+W closes the text shown: a saved one at once, an unsaved one or a
@@ -226,8 +263,8 @@ Compaction waits for rotation (v2-0fv.30). The preview (v2-g1m) is described at 
 * **What the front of the ring may wait for**, and why the end of the wait never stands behind it: the surface (read
   ahead); the renderer's opening, a pending answer (a layout: the reader's wake, and the renderer's or font's before
   it can begin; after 3 failed bindings (G) the motion is given up); the open of the file (its worker and the journal;
-  when the journal cannot record it, keys are dropped); a healthy journal's edit (the journal's own turns). On a
-  journal that is not healthy an edit that must wait is refused, since the repair may never come. One wait has no
+  when the journal is down, keys are dropped); an edit (the journal's own turns, its repair or its move). When the
+  journal is down an edit is refused, since the repair may never come. One wait has no
   bound: an open on a file system that never answers. No text of the user exists then, but a close pressed after a
   letter waits with it.
 * **The close button works more than once.** plat latched CLOSE for the window's life (wave2-plat-spec, terminal cells),
