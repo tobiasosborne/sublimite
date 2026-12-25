@@ -17,6 +17,7 @@ static void (*before_open)(void);  /* runs once, before a source is acquired */
 static void (*before_fetch)(void); /* runs once, before a range is copied */
 static void (*_Atomic during_read)(void); /* runs once on the worker, before a read at during_at */
 static uint64_t during_at;
+static int sources_open;        /* files that a recovery has opened and not closed */
 static _Atomic uint64_t bytes_read; /* by the journal and the file module */
 
 static char steps[64];          /* W written, S synced, R renamed, D directory synced, T cut */
@@ -88,7 +89,16 @@ int __wrap_file_open_begin(file *f, work_pool *p, const char *path, const file_o
     void (*act)(void) = before_open;
     before_open = NULL;
     if (act) act();
-    return __real_file_open_begin(f, p, path, o);
+    int rc = __real_file_open_begin(f, p, path, o);
+    sources_open += rc == FILE_OK;
+    return rc;
+}
+void __real_file_close_finish(file *f);
+void __wrap_file_close_finish(file *f);
+void __wrap_file_close_finish(file *f)
+{
+    sources_open--;
+    __real_file_close_finish(f);
 }
 void __real_journal_recovery_fetch(journal_recovery *r, proof *p, uint64_t offset, size_t n);
 void __wrap_journal_recovery_fetch(journal_recovery *r, proof *p, uint64_t offset, size_t n);
@@ -1168,9 +1178,9 @@ static void t_checking_closed(void)
     }
 }
 
-/* The request goes after any number of turns, at every step of a start on an
- * image with a torn tail, an open save, a copied range and a command group.
- * Either no step touched the image, or the repair ran to its end. */
+/* The request goes at every state a start passes through, on an image with a
+ * torn tail, an open save, a copied range and a command group. The image is
+ * repaired exactly if the repair had begun, and every source file is closed. */
 static void t_abandoned(void)
 {
     place p = place_new();
@@ -1198,23 +1208,40 @@ static void t_abandoned(void)
     session_close(&s);
     uint8_t *bytes = get_file(p.path, &n);
     n -= 3;
-    unsigned kept = 0, repaired = 0;
-    for (int turns = 0; !repaired || turns < 60; turns++) {
-        REQUIRE(turns < 10000);
+    unsigned seen = 0; /* the steps with the worker, then those with the UI */
+    bool over = false;
+    for (unsigned state = 0; !over; state++) {
         put_file(p.path, bytes, n);
+        sources_open = 0;
         s = (session){.r = {.pool = pool, .fd = -1}, .reserve = reserve};
         REQUIRE(journal_recover(&s.r.j, p.path, pool, reserve, &s.recovery) == JOURNAL_OK);
-        for (int i = 0; i < turns && journal_request_result(s.recovery).status == JOURNAL_WAIT; i++) {
-            session_turn(&s);
-            if (i % 2) os_sleep_ns(100000);
+        const journal_recovery *r = journal_request_recovery(s.recovery);
+        recovery_step step = r->step;
+        recovery_lease lease = r->lease;
+        for (unsigned i = 0, half = 0; i < state && !over; half++) {
+            /* A turn in its two halves: mail, then service. */
+            if (half % 2) journal_service(s.r.j);
+            else (void)work_mailbox_drain(pool, session_route, s.r.j);
+            over = journal_request_result(s.recovery).status != JOURNAL_WAIT;
+            if (!over && r->step == step && r->lease == lease) {
+                if (half % 2) os_sleep_ns(20000);
+                continue;
+            }
+            step = r->step;
+            lease = r->lease;
+            i++;
         }
+        const bool lent = lease == LEASE_LENT;
+        if (!over) seen |= 1u << (step + (lent ? 0 : 16));
+        const bool repaired = over || step == STEP_FINISH || (step == STEP_SETTLE && lent);
         session_close(&s);
-        bool same = file_is(p.path, bytes, n);
-        REQUIRE(same || file_is(p.path, bytes, whole)); /* never an image in between */
-        if (same) kept++;
-        else repaired++;
+        REQUIRE(sources_open == 0);
+        REQUIRE(file_is(p.path, bytes, repaired ? whole : n));
     }
-    REQUIRE(kept > 0);
+    const unsigned worker = 1u << STEP_LOAD | 1u << STEP_ACQUIRE | 1u << STEP_FETCH | 1u << STEP_SETTLE,
+                   ui = 1u << STEP_BUFFER | 1u << STEP_CLOSE | 1u << STEP_REPLAY | 1u << STEP_FETCH |
+                        1u << STEP_SETTLE | 1u << STEP_FINISH;
+    REQUIRE((seen & worker) == worker && (seen >> 16 & ui) == ui);
     restart(&s, &p);
     REQUIRE(says(&s, a, "file") && says(&s, b, "12bfile") && says(&s, c, "old") && session_buffer(&s, c)->pending);
     session_close(&s);

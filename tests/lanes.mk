@@ -81,6 +81,7 @@ tests/journal_kill_test.c := san
 tests/journal_ledger_test.c := san tsan
 tests/journal_recover_model_test.c := san tsan
 tests/journal_recover_test.c := san tsan
+tests/journal_save_test.c := san
 tests/journal_test.c := san tsan
 tests/law2_app_paint_test.c := law2
 tests/law2_app_test.c := law2
