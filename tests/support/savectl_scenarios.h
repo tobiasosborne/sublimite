@@ -471,7 +471,7 @@ static inline void expect_protecting(buf *b)
 static inline void s_idle_detection(void)
 {
     TEST("idle detection");
-    buf_open(&r, 0, &a, "idle.txt", "!", false);
+    buf_open(&r, 0, &a, "idle.txt", NULL, false); /* a new name, so no source either */
     type(&a, "old");
     a.hold_barriers_at_protect = true;
     replace_file(a.path, "foreign");
@@ -1015,13 +1015,19 @@ static inline void keep_mail(const work_msg *m, void *ud)
     CHECK(box->n < 32);
     box->m[box->n++] = *m;
 }
+static inline bool slot_in_use(const rig_t *r, uint32_t slot)
+{
+    return atomic_load(&r->pool->slots[slot].busy) != 0;
+}
 static inline void s_messages(void)
 {
     TEST("messages");
     buf_open(&r, 0, &a, "mail.txt", "disk", false);
     static mail first, second;
     first.n = second.n = 0;
+    hold_worker(&r); /* it takes a slot, so that both reloads get the next one */
     CHECK(savectl_reload(a.s) == SAVECTL_OK);
+    release_worker(&r);
     while (first.n == 0 || rig_jobs(&r)) (void)work_mailbox_drain(r.pool, keep_mail, &first);
     savectl_tick(a.s);
     int ours = 0;
@@ -1038,6 +1044,7 @@ static inline void s_messages(void)
     /* The slot of the first acquisition is used again, held, by the second. */
     hold_worker(&r);
     CHECK(savectl_reload(a.s) == SAVECTL_OK);
+    CHECK(slot_in_use(&r, first.m[0].slot_)); /* the same slot, a later epoch */
     for (int i = 0; i < first.n; i++) CHECK(!savectl_receive(a.s, &first.m[i]));
     work_msg alien = {.kind = 1, .slot_ = 63, .epoch_ = 12345};
     CHECK(!savectl_receive(a.s, &alien));
@@ -1056,6 +1063,30 @@ static inline void s_messages(void)
     savectl_options o = buf_options(&a, NULL, &t);
     CHECK(savectl_create(&a.s, &o) == SAVECTL_OK);
     for (int i = 0; i < second.n; i++) CHECK(!savectl_receive(a.s, &second.m[i]));
+    buf_close(&r, 0);
+    rig_stop(&r);
+}
+
+/* The worker is done before the tick that submitted to it goes on. */
+static inline void s_fast_worker(void)
+{
+    TEST("fast worker");
+    buf_open(&r, 0, &a, "fast.txt", "disk", false);
+    type(&a, "x ");
+    submit_waits = true;
+    CHECK(save(&a) == SAVECTL_OK);
+    pump(&r);
+    expect(&a, SAVECTL_IDLE_CLEAN, SAVECTL_SAVED, SAVECTL_OK, false);
+    type(&a, "y ");
+    foreign_at(FILE_STEP_RENAMED, a.path, "foreign");
+    CHECK(save(&a) == SAVECTL_OK);
+    pump(&r);
+    CHECK(phase(&a) == SAVECTL_CONFLICT_CANCEL && savectl_resolve(a.s) == SAVECTL_OK);
+    pump(&r);
+    CHECK(phase(&a) == SAVECTL_IDLE_CHANGED && savectl_keep(a.s) == SAVECTL_OK);
+    pump(&r);
+    CHECK(phase(&a) == SAVECTL_IDLE_CLEAN);
+    submit_waits = false;
     buf_close(&r, 0);
     rig_stop(&r);
 }
@@ -1292,6 +1323,7 @@ static inline void run_scenarios(void)
     s_reload();
     s_close_each_phase();
     s_custody_handovers();
+    s_fast_worker();
     s_two_controllers();
     s_restarts();
     s_states();

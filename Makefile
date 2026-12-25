@@ -326,6 +326,9 @@ $(B)/rel/bench/file_bench: $(B)/rel/bench/file_bench.o $(call libs_of,rel,L2 L1 
 $(B)/rel/bench/journal_bench: $(B)/rel/bench/journal_bench.o $(call libs_of,rel,L2 L1 L0)
 	$(CC_RELEASE) $(REL_F) -pthread $^ $(LDLIBS) -o $@
 
+$(B)/rel/bench/savectl_bench: $(B)/rel/bench/savectl_bench.o $(B)/rel/src/file/file_test_hooks.o $(call libs_of,rel,L2 L1 L0)
+	$(CC_RELEASE) $(REL_F) -pthread $^ $(LDFLAGS_savectl_writer_test) $(LDLIBS) -o $@
+
 $(B)/rel/bench/render_bench: $(B)/rel/bench/render_bench.o $(call libs_of,rel,L3 L2 L1 L0)
 	$(CC_RELEASE) $(REL_F) -pthread $^ $(LDLIBS) -o $@
 

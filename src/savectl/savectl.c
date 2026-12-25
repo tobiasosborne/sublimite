@@ -1047,11 +1047,8 @@ static void issue_finish(savectl *s)
 
 static void issue_cancel(savectl *s)
 {
-    /* Nothing is decided over an append nobody has classified yet. */
-    if (unsettled(s->request[R_PREPARED]) || unsettled(s->request[R_FINISHED])) {
-        s->transport = BLOCKED;
-        return;
-    }
+    /* A possible PREPARED or FINISHED is a gap: append answers WAIT below, and
+     * the next tick comes back here with the record classified. */
     if (s->request[R_PREPARED] != NULL && effect_of(s->request[R_PREPARED]) == FAILED) {
         /* PREPARED never reached the image: there is no token to cancel. */
         settle(s, s->phase == SAVECTL_RECOVERY_PENDING_CLEAN ? SAVECTL_IDLE_CLEAN
@@ -1287,9 +1284,10 @@ static bool step(savectl *s, bool *wrote)
     }
     case READY:
     case BLOCKED: {
-        bool record = class_of(s->op) == CLASS_RECORD;
-        if (record && *wrote) return false; /* one record per turn (A28) */
         operation op = s->op;
+        bool record = class_of(op) == CLASS_RECORD;
+        /* One record per turn (A28), also when a job ends within the turn. */
+        if (record && *wrote) return false;
         issue(s);
         *wrote = *wrote || (record && s->transport == RUNNING);
         return s->transport != BLOCKED || s->op != op;
@@ -1642,7 +1640,8 @@ void savectl_close_begin(savectl *s)
 savectl_err savectl_destroy(savectl *s)
 {
     ASSERT(s != NULL);
-    if (s->closing != SAVECTL_CLOSE_PENDING || s->transport != IDLE || s->cutoff != NULL ||
+    /* A token always has an operation, so an idle slot owes nothing. */
+    if (s->closing != SAVECTL_CLOSE_PENDING || s->transport != IDLE ||
         s->source != NULL || s->retired != NULL ||
         (s->phase != SAVECTL_IDLE_CLEAN && s->phase != SAVECTL_IDLE_CHANGED))
         return SAVECTL_BUSY;

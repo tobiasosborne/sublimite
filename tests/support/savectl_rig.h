@@ -37,6 +37,7 @@ typedef enum rename_fault { RENAME_OK, RENAME_REFUSED, RENAME_LOST } rename_faul
 static _Atomic int fault_rename; /* rename_fault, once */
 static _Atomic unsigned renames, submits;
 static _Thread_local bool on_ui;
+static bool submit_waits; /* a worker so fast that its job ends within the turn */
 
 #ifdef SAVECTL_NO_SYNC /* the fuzzer judges order, not durability */
 #define SYNC(real) (0 ? (real) : OS_OK)
@@ -87,7 +88,9 @@ work_handle __wrap_work_submit(work_pool *p, work_job job)
 {
     if (atomic_load(&fault_submit) > 0) { atomic_fetch_sub(&fault_submit, 1); return (work_handle){0, 0}; }
     atomic_fetch_add(&submits, 1);
-    return __real_work_submit(p, job);
+    work_handle h = __real_work_submit(p, job);
+    while (submit_waits && !work_handle_finished(p, h)) os_sleep_ns(1000);
+    return h;
 }
 
 /* A gate stops the worker. Either at a step of file_temp_*, or in the first
@@ -369,6 +372,17 @@ static inline bool rig_jobs(const rig_t *r)
         if (atomic_load(&r->pool->slots[i].busy) != 0) return true;
     return false;
 }
+/* Records and checkpoints that the controllers have had accepted. */
+static inline unsigned records_asked(const rig_t *r)
+{
+    unsigned n = 0;
+#ifndef SAVECTL_REAL_WRITER
+    n = sj_look(r->log).records;
+#endif
+    for (int i = 0; i < 2; i++)
+        if (r->bufs[i] != NULL) n += r->bufs[i]->checkpoints;
+    return n;
+}
 /* Turns until nothing can move without the test: no runnable part, and no
  * job, or a job that the test holds. */
 static inline void pump(rig_t *r)
@@ -381,7 +395,11 @@ static inline void pump(rig_t *r)
         (void)work_mailbox_drain(r->pool, rig_route, r);
         journal_service(r->log);
         for (int i = 0; i < 2; i++)
-            if (r->bufs[i] != NULL && r->bufs[i]->s != NULL) savectl_tick(r->bufs[i]->s);
+            if (r->bufs[i] != NULL && r->bufs[i]->s != NULL) {
+                unsigned before = records_asked(r);
+                savectl_tick(r->bufs[i]->s);
+                CHECK(records_asked(r) <= before + 1); /* A28: one record a turn */
+            }
         bool more = work_mailbox_pending(r->pool) || journal_runnable(r->log);
         for (int i = 0; i < 2; i++)
             if (r->bufs[i] != NULL && r->bufs[i]->s != NULL)
