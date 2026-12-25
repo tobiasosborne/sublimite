@@ -1,0 +1,60 @@
+# v2-4tr.4 · XShm presenter
+
+The renderer takes the caller's X11 lease through the signed `render_driver_xshm` descriptor. It uses one owner thread,
+one size-sealed memfd staging image and one retained server pixmap. The UI publishes and retracts render commands and
+consumes typed notices. XCB stays on the presentation owner. STOP can call `os_socket_abort` on the pinned socket without
+entering XCB. The caller still owns the lease and the window.
+
+| Contract | Implementation |
+|---|---|
+| Pixels | One scalar reference and one SSE2 R8 resolve, with exact integer rounding. The scroll samples resolved RGB across source-row and overscan boundaries. Physical margins and untransformed cells outside the text clip are retained, and the opaque fixed RGB region wins last. Missing or older tile versions have no ink. |
+| Damage | Common scene apply supplies the damage footprint. Raster paints its vertical interval as full client rows and sends them with one PutImage, or sends zero uploads for empty damage. The full retained pixmap is the Present source even after a discard. |
+| Evidence | One COPY Present per accepted flight. The upload-order Sync fence is triggered after PutImage, awaited, then queried on the same connection. The matched query reply records T5. Complete authenticates extension, observer, window, serial, kind and mode. Idle additionally authenticates the pixmap. A zero target MSC imposes no numerical constraint on the server's reported MSC. The protocol does not identify a clock domain for UST, so this backend emits untimed PRESENTED. All notices become visible after the command claim is released. |
+| Reuse | A successful flight waits for both the matched triggered fence and matched Present Idle. Those separately release the shared image and server pixmap. An abandoned connection loses access to both local resources. If a stopped server still owns the shared file, recovery uses a fresh anonymous file, never that backing. |
+| Loss | One LOST for the failed live epoch, after matched request errors, disconnect or an expired native obligation. Established-socket STOP aborts the pinned transport immediately and waits for physical owner release. The Xvfb close cases enforce the signed one-second exit handoff (G, PE2). A later full frame reconnects and reinstalls the atlas. The pre-socket handshake exception is below. |
+| Lease | The native binding outlives render close. The renderer never maps, destroys or changes geometry of the leased window. Its StructureNotify selection and Present observer belong to its own connection. |
+
+The memfd API is `os_shared_map_create` / `os_shared_map_release`. Linux prepays the extent through fallocate and seals
+growth, shrinkage and further seal changes. The returned descriptor has separate ownership from the mapping. XCB consumes
+the descriptor for AttachFd. At setup raster validates the fixed extension replies and bounds the variable visual setup
+counts by the bytes in the setup. It requires MIT-SHM 1.2, Present, Sync 3.1 fences and a 32-bpp TrueColor visual with the
+native RGB8 masks used by the window. It stores the declared pitch when SHM can express it as a 16-bit pixel count. For
+other legal declared pitches, it stages into a tight native view within the same prepaid byte limit. The supported masks
+permit direct integer RGB readback. A wider color visual would need a separate pixel-encoding decision.
+
+An initially triggered device fence is required. Sync ResetFence returns BadMatch on an untriggered fence, which the
+first live test observed. AwaitFence before QueryFence provides a real trigger witness even if X delays the trigger to
+wait for rendering. There are no UI X calls, worker pool, palette cache or streaming variant. Production source is
+538 lines in the driver and 143 in the kernel (M, `wc -l` on the bead sources).
+
+## Gates and open questions
+
+- `make check` returns 2 in `check-symbols`. The required public spelling and source module are explicit in the signed
+  render spec. `tools/check_symbols.py` currently classifies `render_driver_xshm` as a render-owned definition and rejects
+  the raster archive member. The exhibit is `build/raster-make-check.log`. The window factory encountered the equivalent
+  conflict for `plat_open` and has a narrow exception. The scope of this bead does not include editing that checker.
+- A cold `xcb_connect` can block before libxcb exposes its descriptor. If the server is stopped after the window lease is
+  bound and before raster connects, opening returns WAIT and a subsequent close still returns WAIT at the one-second
+  handoff. Resuming Xvfb makes close complete. `build/raster-repro/opening_stop.c` reproduces this with a real SIGSTOP,
+  and `build/raster-opening-stop.log` records it. The same setup interval exists on reconnect. PE2 explicitly permits
+  the window's cold open to wait, but the raster brief also asks for bounded STOP. Achieving that bound in this interval
+  requires a cancellable authenticated X connection setup that can publish a pinned descriptor before the setup reply.
+- The tests cover the standard Xvfb visual and the absence of the required SHM version. Other native TrueColor mask
+  layouts, authenticated remote X transports and compositor-specific Present behavior were outside the live tests.
+
+## Measurement
+
+Release build on AC, BAT0 Not charging, load1 2.24 to 2.67 (M, from `raster_bench`). Each row summarizes 100 identical-size
+samples (P, minimum for a whole-percent empirical p99) after initial provisioning. Time is microseconds, p50/p99.
+The 640×480 Xvfb display clips the visible copy. Client, staging and pixmap dimensions are the full sizes listed.
+“Accepted” is the first UI timestamp after submit returned, so the owner can already be runnable. The bench writes only
+stdout and exited 0.
+
+| Client | Damage | UI submit | Accepted → T4 | Accepted → T5 |
+|---|---|---:|---:|---:|
+| 1920×1200 | One row | 6.361 / 11.053 | 123.012 / 219.947 | 263.914 / 369.996 |
+| 1920×1200 | Full | 86.281 / 103.559 | 5320.158 / 5707.463 | 6852.112 / 7323.535 |
+| 3840×2160 | One row | 7.901 / 13.131 | 208.505 / 267.562 | 309.745 / 424.971 |
+| 3840×2160 | Full | 305.849 / 361.149 | 20954.959 / 23922.782 | 26360.802 / 30182.401 |
+
+Both full-frame results miss the signed 5 ms G3 target. The bead keeps row work on the single owner.

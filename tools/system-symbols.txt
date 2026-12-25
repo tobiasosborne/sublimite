@@ -282,3 +282,42 @@ __memmove_chk font # fortified GSUB lookup and glyph-array shifts
 _setjmp font # establish the outline boundary
 sqrt font # donor outline subdivision and transform
 strncasecmp font # compare requested and returned family names as in v1
+
+# v2-4tr.4. Linux descriptor-backed shared pixmap upload and the XCB owner.
+fallocate os # prepay backing for the anonymous shared image
+memfd_create os # anonymous, sealable shared file
+free raster # native replies, errors and events allocated by XCB
+xcb_change_window_attributes_checked raster # observe destruction of the leased window
+xcb_connect raster # private presentation connection
+xcb_connection_has_error raster # native transport health
+xcb_create_gc_checked raster # upload graphics context
+xcb_create_pixmap raster # retained presentation drawable
+xcb_disconnect raster # retire all connection-owned resources
+xcb_flush raster # submit one ordered upload, fence and Present batch
+xcb_free_pixmap raster # replace retained backing after idle
+xcb_generate_id raster # unique connection-owned resource IDs
+xcb_get_extension_data raster # validate native capabilities
+xcb_get_file_descriptor raster # owner wait set and cancellable socket
+xcb_get_setup raster # bounded native visual inspection
+xcb_poll_for_event raster # owner-side native event intake
+xcb_poll_for_queued_event raster # drain events enqueued while reading the fence reply
+xcb_poll_for_reply raster # nonblocking matched device fence query
+xcb_present_id raster # Present extension metadata
+xcb_present_pixmap raster # present the retained full scene
+xcb_present_query_version raster # check Present support
+xcb_present_query_version_reply raster # check Present support
+xcb_present_select_input_checked raster # private Complete and Idle observer
+xcb_request_check raster # validate cold native provisioning
+xcb_shm_attach_fd_checked raster # transfer the shared staging descriptor
+xcb_shm_id raster # MIT-SHM extension metadata
+xcb_shm_put_image raster # upload complete physical rows
+xcb_shm_query_version raster # require AttachFd from MIT-SHM 1.2
+xcb_shm_query_version_reply raster # require AttachFd from MIT-SHM 1.2
+xcb_sync_await_fence raster # order the fence query after its trigger
+xcb_sync_create_fence_checked raster # provision the upload device fence
+xcb_sync_id raster # Sync extension metadata
+xcb_sync_initialize raster # require Sync fences
+xcb_sync_initialize_reply raster # require Sync fences
+xcb_sync_query_fence raster # ask for positive device completion evidence
+xcb_sync_reset_fence raster # disarm the preceding retired fence
+xcb_sync_trigger_fence raster # order the fence after SHM uploads

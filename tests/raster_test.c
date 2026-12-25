@@ -49,7 +49,7 @@ static void pixels(raster_fixture *x)
     raster_scene s = {.binding = &f->binding, .view = {.cells = f->cells[0], .installed = tiles, .region_rgb = rgb},
         .atlas = atlas[0], .tile_stride = RF_TILE,
         .alpha = x->target.u.x11.argb ? UINT32_C(0xff000000) : 0};
-    /* One pass through each patch type per seed, with periodic full packets. */
+    /* Two passes through each patch type, with periodic full packets. */
     for (uint32_t i = 0; i < 24; ++i) {
         bool full = i % 12 == 0;
         rf_offer(f, full ? RENDER_FULL : RENDER_PATCH);
@@ -66,7 +66,7 @@ static void pixels(raster_fixture *x)
             /* Cursor/strip, margins, region replacement/move/removal, no
              * damage, clip movement, or an overscan-only row update. */
             switch (i % 12) {
-            case 1: case 4: case 9: {
+            case 1: case 4: {
                 uint32_t y = random_value(&seed) % RF_ROWS;
                 f->offer.run_count = 1;
                 f->runs[0] = (render_strip){y, 1};
@@ -82,10 +82,28 @@ static void pixels(raster_fixture *x)
                     f->rgb[k] = random_value(&seed);
                 break;
             case 6: f->offer.region = RENDER_REMOVE; break;
-            case 7: break;
+            case 7:
+                rf_notify(f, 0, 155);
+                rf_wide(f, RF_ROWS - 1, f->tiles[0].image);
+                f->offer.run_count = 1;
+                f->runs[0] = (render_strip){RF_ROWS - 1, 1};
+                f->offer.tile_descriptors = 1;
+                f->offer.tile_bytes = RF_TILE;
+                tiles[RF_SHEET] = (render_resident){f->tiles[0].image.version, 2 * RF_W, RF_H, 0};
+                memset(atlas[RF_SHEET], 155, RF_TILE);
+                break;
             case 8: case 10:
                 f->offer.scroll.clip = clips[random_value(&seed) % 3u];
                 f->offer.scroll.origin_y_q8 = -(int64_t)(random_value(&seed) % (RF_H * RENDER_Q8_ONE));
+                break;
+            case 9:
+                /* Installing the next version invalidates the unchanged
+                 * wide cell, whose old version must now sample no ink. */
+                rf_notify(f, 0, 226);
+                f->offer.tile_descriptors = 1;
+                f->offer.tile_bytes = RF_TILE;
+                tiles[RF_SHEET].version = f->tiles[0].image.version;
+                memset(atlas[RF_SHEET], 226, RF_TILE);
                 break;
             case 11:
                 f->offer.overscan_dirty = true;
@@ -105,8 +123,52 @@ static void pixels(raster_fixture *x)
         s.background = f->offer.background;
         render_frame_id id;
         ASSERT(rf_submit(f, &id, NULL) == RENDER_OK);
-        (void)raster_finish(f, RENDER_NOTICE_PRESENTED);
+        render_counters done = raster_finish_mode(f, RENDER_NOTICE_PRESENTED, true);
+        if (done.presentation == RENDER_DISCARDED) {
+            f->offer.stamp.base = done.accepted;
+            ++f->offer.stamp.composition;
+            f->offer.mode = RENDER_PATCH;
+            f->offer.run_count = 0;
+            f->offer.overscan_dirty = false;
+            f->offer.region = RENDER_KEEP;
+            ASSERT(rf_submit(f, &id, NULL) == RENDER_OK);
+            (void)raster_finish(f, RENDER_NOTICE_PRESENTED);
+        }
         compare_window(x, &s);
+    }
+}
+
+static void resize_rebind_close(raster_fixture *x)
+{
+    render_fixture *f = &x->f;
+    uint32_t seed = 97;
+    for (uint32_t y = 0; y <= RF_ROWS; ++y) random_row(f, y, &seed);
+    /* Cover both candidate adoption and cancellation directly after
+     * publication, across all combinations of the spare margin sizes. */
+    for (uint32_t i = 0; i < 12; ++i) {
+        uint32_t size[] = {RF_COLS * RF_W + 1u + i % RF_W, RF_ROWS * RF_H + 1u + (i / RF_W) % RF_H};
+        if (f->binding.client_width != size[0] || f->binding.client_height != size[1]) {
+            xcb_void_cookie_t cookie = xcb_configure_window_checked(x->probe, x->target.u.x11.window,
+                XCB_CONFIG_WINDOW_WIDTH | XCB_CONFIG_WINDOW_HEIGHT, size);
+            xcb_generic_error_t *e = xcb_request_check(x->probe, cookie);
+            ASSERT(!e);
+            plat_surface s;
+            do { s = raster_surface(x->window, true); } while (s.pixel_w != size[0] || s.pixel_h != size[1]);
+            f->binding.geometry = s.id.serial;
+        }
+        f->binding.client_width = size[0];
+        f->binding.client_height = size[1];
+        f->binding.target_stride = size[0] * sizeof(uint32_t) + (i % 3u == 1 ? sizeof(uint32_t) : i % 3u == 2);
+        ASSERT(render_bind(f->r, &f->binding, &f->sheet, NULL) == RENDER_OK);
+        rf_offer(f, RENDER_FULL);
+        render_frame_id id;
+        ASSERT(rf_submit(f, &id, NULL) == RENDER_OK);
+        if (random_value(&seed) % 3u == 0) {
+            raster_fixture_close(x);
+            ASSERT(raster_fixture_open(x) == RENDER_OK);
+        } else {
+            (void)raster_finish_mode(f, RENDER_NOTICE_PRESENTED, true);
+        }
     }
 }
 
@@ -117,6 +179,7 @@ int main(void)
     raster_fixture_window(&x);
     ASSERT(raster_fixture_open(&x) == RENDER_OK);
     pixels(&x);
+    resize_rebind_close(&x);
     raster_fixture_release(&x);
     puts("raster_test: retained XShm pixels match full model redraws");
     return 0;

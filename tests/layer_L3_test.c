@@ -9,6 +9,9 @@ static bool public_null_progress(void)
     rf_init(&f);
     ASSERT(base_arena_init(&f.arena, (RF_ROWS + 1u) * os_page_size()) == 0);
     ASSERT(os_wake_init(&f.wake) == OS_OK);
+    render_setup xshm = f.setup;
+    xshm.driver = render_driver_xshm();
+    ASSERT(render_open(&f.arena, &xshm, &f.r) == RENDER_UNSUPPORTED && !f.r);
     ASSERT(render_open(&f.arena, &f.setup, &f.r) == RENDER_OK);
     ASSERT(render_bind(f.r, &f.binding, &f.sheet, NULL) == RENDER_OK);
 

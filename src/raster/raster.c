@@ -78,9 +78,10 @@ static const void *raster_take_bytes(const uint8_t **at, size_t *left, size_t n)
 
 static bool raster_visual(const xcb_setup_t *s, const plat_native_target *t, int screen)
 {
-    if (!s || screen < 0 || screen >= s->roots_len) return false;
+    if (!s || screen < 0) return false;
     size_t bytes = 8u + (size_t)s->length * 4u;
-    if (bytes < sizeof *s || s->image_byte_order != XCB_IMAGE_ORDER_LSB_FIRST) return false;
+    if (bytes < sizeof *s || screen >= s->roots_len || s->image_byte_order != XCB_IMAGE_ORDER_LSB_FIRST)
+        return false;
     const uint8_t *at = (const uint8_t *)(s + 1);
     bytes -= sizeof *s;
     if (!raster_take_bytes(&at, &bytes, ((size_t)s->vendor_len + 3u) & ~(size_t)3u)) return false;
@@ -269,6 +270,8 @@ static bool raster_event(raster *r, const xcb_generic_event_t *event)
          * full_sequence word. PresentComplete has just the extra MSC. */
         if (ge->length != 2 || e->event != r->events || e->window != window || e->serial != f->id.frame ||
             e->kind != XCB_PRESENT_COMPLETE_KIND_PIXMAP || f->display != RENDER_WAIT_DISPLAY) return true;
+        /* target_msc=0 leaves the server's MSC unconstrained. NotifyMSC
+         * events cannot satisfy this obligation, even with the same serial. */
         switch (e->mode) {
         case XCB_PRESENT_COMPLETE_MODE_COPY:
         case XCB_PRESENT_COMPLETE_MODE_FLIP:
@@ -370,7 +373,8 @@ static bool raster_wait(raster *r, uint64_t deadline)
 static void raster_lose(raster *r, render_frame_id id)
 {
     raster_disconnect(r);
-    if (!id.epoch || id.epoch == r->failed_epoch) return;
+    if (!id.epoch || id.epoch == r->failed_epoch ||
+        atomic_load_explicit(&r->control, memory_order_acquire) != RASTER_RUNNING) return;
     r->failed_epoch = id.epoch;
     render_notice lost = {.kind = RENDER_NOTICE_LOST, .id = id};
     raster_publish(r, &lost, 1);
@@ -395,7 +399,7 @@ static void raster_frame(raster *r, const render_packet *p)
                 rc = raster_poll(r, &batch[count]);
                 if (rc == RENDER_OK) {
                     ++count;
-                } else if (rc != RENDER_WAIT || !raster_wait(r, deadline)) {
+                } else if (rc != RENDER_WAIT || os_now_ns() >= deadline || !raster_wait(r, deadline)) {
                     break;
                 }
             }

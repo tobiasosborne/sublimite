@@ -176,3 +176,5 @@ tabs_step v2-4tr.5 # Ctrl+Tab and Ctrl+Shift+Tab.
 tabs_release v2-4tr.5 # The Ctrl release that ends the cycle.
 tabs_strip v2-4tr.5 # app_paint draws the strip row.
 tabs_hit v2-4tr.5 # L5 maps a pointer column to a tab.
+
+render_driver_xshm wave2-render-spec # Backend-facing public factory for the XShm owner.

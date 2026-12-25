@@ -56,6 +56,11 @@ static inline void raster_fixture_window(raster_fixture *x)
     ASSERT(os_wake_init(&f->wake) == OS_OK);
     f->binding.surface = s.id.incarnation;
     f->binding.geometry = s.id.serial;
+    /* A spare physical cell admits both exact and padded pitches on resize. */
+    f->setup.limits.client_width += RF_W;
+    f->setup.limits.client_height += RF_H;
+    f->setup.limits.target_bytes = (f->setup.limits.client_width + 1u) *
+        sizeof(uint32_t) * f->setup.limits.client_height;
     f->setup.driver = render_driver_xshm();
     f->setup.native = x->lease;
 }
@@ -103,7 +108,7 @@ static inline void raster_fixture_release(raster_fixture *x)
     }
 }
 
-static inline render_counters raster_finish(render_fixture *f, render_notice_kind terminal)
+static inline render_counters raster_finish_mode(render_fixture *f, render_notice_kind terminal, bool allow_discard)
 {
     uint64_t deadline = os_now_ns() + RF_OWNER_DEADLINE_NS;
     unsigned seen[RENDER_NOTICE_LOST + 1] = {0};
@@ -114,11 +119,17 @@ static inline render_counters raster_finish(render_fixture *f, render_notice_kin
         render_notice n;
         while (pending.feedback.take(pending.feedback.ctx, &n)) {
             ASSERT(++seen[n.kind] == 1);
+            if (n.kind != RENDER_NOTICE_ISSUED && n.kind != RENDER_NOTICE_DEVICE_DONE &&
+                n.kind != terminal && !(allow_discard && n.kind == RENDER_NOTICE_DISCARDED)) {
+                fprintf(stderr, "raster frame %u, epoch %llu: notice %d, expected %d\n",
+                        n.id.frame, (unsigned long long)n.id.epoch, n.kind, terminal);
+                ASSERT(false);
+            }
             ASSERT(render_event(f->r, &n) == (n.kind == RENDER_NOTICE_LOST ? RENDER_LOST : RENDER_OK));
         }
         render_counters c;
         render_stats(f->r, &c);
-        if (seen[terminal]) {
+        if (seen[terminal] || (allow_discard && seen[RENDER_NOTICE_DISCARDED])) {
             if (terminal != RENDER_NOTICE_LOST) {
                 ASSERT(seen[RENDER_NOTICE_ISSUED] && seen[RENDER_NOTICE_DEVICE_DONE]);
                 ASSERT(c.state == RENDER_IDLE && c.t4 && c.t5 >= c.t4);
@@ -127,6 +138,11 @@ static inline render_counters raster_finish(render_fixture *f, render_notice_kin
         }
         ASSERT(rf_wait_wake(&f->wake, deadline));
     }
+}
+
+static inline render_counters raster_finish(render_fixture *f, render_notice_kind terminal)
+{
+    return raster_finish_mode(f, terminal, false);
 }
 
 #endif
