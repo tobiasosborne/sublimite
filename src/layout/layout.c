@@ -1641,11 +1641,11 @@ layout_result layout_step(layout *l, size_t credit, viewport_answer *answer, lay
         return LAYOUT_STALE;
     if (l->rank_wait)
         return LAYOUT_WAIT;
-    if (!credit)
-        return l->reader_wait ? LAYOUT_WAIT : LAYOUT_MORE;
     retire_reader(l);
     if (l->reader_wait && (l->io == IO_ACTIVE || l->io == IO_ABANDONED))
         return LAYOUT_WAIT;
+    if (!credit)
+        return LAYOUT_MORE;
     l->reader_wait = false;
     l->indexed = false;
     credit = (size_t)minimum(credit, minimum(l->limits.quantum, UTF8_GRAPHEME_BUDGET));
@@ -1683,8 +1683,10 @@ layout_result layout_step(layout *l, size_t credit, viewport_answer *answer, lay
                 same_geometry(l->input.geometry, old->geometry) &&
                 l->answer.top.byte == old->answer.top.byte && frame_equal(l->frame, old->view.frame) &&
                 l->answer.top.hscroll_cols == old->answer.top.hscroll_cols;
-            l->reuse_rows = same_picture && (l->input.update == LAYOUT_RELABEL ||
-                (l->input.update == LAYOUT_DECORATE && !l->band_follow));
+            /* A follow command still needs its reveal, also when only the
+             * rank of its unpresented frame is new. */
+            l->reuse_rows = same_picture && !l->band_follow &&
+                (l->input.update == LAYOUT_RELABEL || l->input.update == LAYOUT_DECORATE);
             l->phase = l->frame.layout_rows && l->columns ? PH_BAND : PH_VALIDATE;
             if (l->reuse_rows && old->real) {
                 p->real = old->real;

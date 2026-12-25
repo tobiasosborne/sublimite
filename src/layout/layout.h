@@ -95,13 +95,16 @@ layout_result layout_open(base_arena *, layout_limits, work_pool *navigation_rea
  * EDIT after a BIND of new text rebuilds all rows. Supply a caret on a cluster
  * edge (A34). An interior caret paints on its containing cluster.
  * RELABEL for a suspended rank request requires the same key and intent serial
- * and a strictly larger rank_serial, or returns STALE. */
+ * and a strictly larger rank_serial, or returns STALE. RELABEL repeats the
+ * request's action. Once its frame is presented, relabel with RESTORE and the
+ * answer's top, or a follow command brings a scrolled-off caret back. */
 layout_result layout_begin(layout *, const layout_input *);
 
 /* Advance by up to the shared credit and the admitted quantum. Zero
  * credit performs no work. Outputs are written only on READY. MORE means
  * call again now. WAIT means wait for the navigation reader, a newer rank
- * observation via RELABEL, or a superseding begin. Both retain cursors
+ * observation via RELABEL, or a superseding begin. After a wake of a shared
+ * reader, step every layout on it. Both retain cursors
  * and candidate storage. STALE/CONFLICT/CAPACITY preserve the accepted view. */
 layout_result layout_step(layout *, size_t credit, viewport_answer *, layout_view *candidate);
 

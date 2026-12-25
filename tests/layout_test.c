@@ -3,6 +3,7 @@
 #include "piece_harness.h"
 
 #include <assert.h>
+#include <poll.h>
 #include <stdio.h>
 #include <sched.h>
 #include <semaphore.h>
@@ -584,6 +585,11 @@ static void reader_wait_case(layout *l, piece_reserve *reserve, work_pool *reade
 
     if (mode == RESUME_READ) {
         assert(sem_post(&delayed.resume) == 0);
+        /* The reader's one wake is spent here. A zero credit step must not hide it (E11). */
+        struct pollfd wake = {.fd = os_wake_fd(work_pool_wake(reader)), .events = POLLIN};
+        assert(poll(&wake, 1, -1) == 1);
+        work_mailbox_drain(reader, unexpected_mail, NULL);
+        assert(layout_step(l, 0, &answer, &view) == LAYOUT_MORE);
         finish(l, 2, &answer, &view);
         assert(view.key.buffer == 7);
         layout_cancel(l);
@@ -1288,6 +1294,73 @@ static void relabel_gutter(layout *l, piece_reserve *r)
     ph_map_unref(&map);
 }
 
+/* A larger rank for the same request, before its frame is presented, must not
+ * cost the scroll that brings the caret into view. */
+static void relabel_follow(layout *l, piece_reserve *r)
+{
+    uint8_t text[1200];
+    for (size_t i = 0; i < 400; ++i)
+        text[i] = i % 2 ? '\n' : 'a';
+    memset(text + 400, 'x', sizeof text - 400);
+    text[600] = '\n';
+    piece_tree *tree = copy_text(r, text, sizeof text);
+    piece_snapshot *s = take(tree);
+    static const struct {
+        viewport_action action;
+        uint64_t top, caret;
+    } cases[] = {
+        {VIEWPORT_DOWN, 0, 18}, {VIEWPORT_UP, 100, 100}, {VIEWPORT_END, 400, 400},
+        {VIEWPORT_DOC_END, 0, 18},
+        {VIEWPORT_DOC_END, 0, sizeof text}, /* Caret does not move, but was scrolled away. */
+        {VIEWPORT_FOLLOW, 0, 100},
+    };
+    enum { PLAIN, WHILE_FILLING, AFTER_READY, MODES };
+    for (unsigned wrap = 0; wrap < 2; ++wrap) for (size_t c = 0; c < sizeof cases / sizeof *cases; ++c) {
+        viewport_answer want = {0};
+        for (int mode = PLAIN; mode < MODES; ++mode) {
+            layout_input in = review_input(s, 10, 10, wrap != 0);
+            viewport_answer a;
+            layout_view v;
+            in.intent.action = VIEWPORT_RESTORE;
+            in.intent.origin.top.byte = cases[c].top;
+            in.intent.selection.caret = in.intent.selection.mark = cases[c].caret;
+            review_step(l, &in, &a, &v);
+            assert(layout_present(l, &v));
+            in.intent.action = cases[c].action;
+            in.intent.serial = 2;
+            in.update = LAYOUT_DECORATE;
+            assert(layout_begin(l, &in) == LAYOUT_READY);
+            layout_result result;
+            do
+                result = layout_step(l, mode == WHILE_FILLING ? 20 : UTF8_GRAPHEME_BUDGET, &a, &v);
+            while (result == LAYOUT_MORE &&
+                   !(mode == WHILE_FILLING && layout_test_meter(l).rank_queries));
+            assert(result == (mode == WHILE_FILLING ? LAYOUT_MORE : LAYOUT_READY));
+            if (mode != PLAIN) {
+                in.update = LAYOUT_RELABEL;
+                in.source.rank_serial = 2;
+                review_step(l, &in, &a, &v);
+            }
+            bool caret = false;
+            layout_row row;
+            for (uint32_t y = 0; layout_row_at(&v, y, &row); ++y)
+                for (uint32_t x = 0; x < 10; ++x)
+                    caret |= (row.cells[x].attrs & RENDER_ATTR_CURSOR) != 0;
+            if (mode == PLAIN)
+                want = a;
+            if (!caret || a.top.byte != want.top.byte || a.top.hscroll_cols != want.top.hscroll_cols ||
+                a.selection.caret != want.selection.caret) {
+                fprintf(stderr, "relabel: wrap %u case %zu mode %d: caret %s, top %llu, expected %llu\n",
+                        wrap, c, mode, caret ? "seen" : "off screen", PH_U(a.top.byte), PH_U(want.top.byte));
+                assert(false);
+            }
+            layout_cancel(l);
+        }
+    }
+    piece_snapshot_release(s);
+    piece_close(tree);
+}
+
 int main(int argc, char **argv)
 {
     base_arena arena;
@@ -1309,6 +1382,7 @@ int main(int argc, char **argv)
             long_clip_typing(l, reserve);
             clip_grid_proof(l, reserve);
         }
+        else if (strcmp(argv[1], "M7") == 0) relabel_follow(l, reserve);
         else if (strcmp(argv[1], "E11") == 0) {
             reader_wait_case(l, reserve, &reader, RESUME_READ);
             late_rank(l, reserve);
@@ -1326,6 +1400,7 @@ int main(int argc, char **argv)
     long_clip_typing(l, reserve);
     clip_grid_proof(l, reserve);
     relabel_gutter(l, reserve);
+    relabel_follow(l, reserve);
     const uint8_t short_text[] = "ab\r\ncd\n";
     compare_flat(l, reserve, short_text, sizeof short_text - 1, 0, 0, 1);
     const uint8_t wrap_text[] = "  abc de    f\tgh\n\xff" "A\xcc\x81\n";

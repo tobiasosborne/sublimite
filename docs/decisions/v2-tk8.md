@@ -39,3 +39,14 @@ The local tests exercise the layout boundary using the piece and render modules.
 - EDIT uses minimum reveal regardless of the previous presentation. The paste witness also covers edits beyond two pages.
 - A cached LF-free proof applies only within its nominal grid block. Clip replay keeps its certified end and loads only the prefix needed by column lookup and paint. The 4 MB, 80 by 40 witness counted 6,522,445 raw bytes before and 3,901,005 after, against S4's 5,308,740. A paired release run of 20 keys averaged 84.555 ms before and 5.924 ms after (M), with battery Not charging and load1 3.74 to 3.93. The acceptance limit is a byte count.
 - Reader completion, a newer rank observation, and superseding input each release a wait. Repeated calls during a held read or rank wait leave the work counters unchanged. Close waits for physical reader retirement.
+
+## Fixes at the landing (coordinator)
+The re-check of 5ee58b5 found two faults that the correction had added. Both tests are in tests/layout_test.c and failed
+first.
+
+- **M7.** RELABEL reused the displayed rows and so skipped the reveal of a follow command whose frame was not presented
+  yet: DOWN on the last row left the caret below the window. Now a follow command never reuses rows. The reviewer's
+  proposal, to reuse them when the caret has not moved, still fails for DOC_END with the caret already at end of file and
+  scrolled off screen. The cost is a full emission for that one frame.
+- **M8.** A step with zero credit returned WAIT although the reader had finished and its wake was spent. The reader is
+  now retired before the credit is tested.
