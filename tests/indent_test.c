@@ -342,10 +342,21 @@ static void v1_cases(void)
     struct { const char *s; indent_kind kind; indent_eol eol; unsigned width; } det[] = {
         {"", INDENT_SPACES, INDENT_LF, 4}, {"x\n \t \r\n", INDENT_SPACES, INDENT_LF, 4},
         {"  a\r\n    b\r\n", INDENT_SPACES, INDENT_CRLF, 2}, {"    a\n        b", INDENT_SPACES, INDENT_LF, 4},
-        {"\ta\n\t b\n  c", INDENT_TABS, INDENT_LF, 2}, {"\ta\n  b", INDENT_SPACES, INDENT_LF, 2},
-        {"   a\n      b", INDENT_SPACES, INDENT_LF, 3}, {" a", INDENT_SPACES, INDENT_LF, 1},
+        {"\ta\n\t b\n  c", INDENT_TABS, INDENT_LF, 4}, {"\ta\n  b", INDENT_SPACES, INDENT_LF, 4},
+        {"a\n\tb\n  c", INDENT_SPACES, INDENT_LF, 2}, /* a line with a tab is skipped too */
+        {"   a\n      b", INDENT_SPACES, INDENT_LF, 3},
+        /* v2: the most frequent change between consecutive lines, from 2 up. */
+        {"/* one\n * two\n * three\n */\nint f(void)\n{\n    if (x) {\n        /* a\n         * b\n         */\n        g();\n    }\n}\n",
+         INDENT_SPACES, INDENT_LF, 4},
+        {"/* one\n * two\n */\nif x\n  y\n    z\n", INDENT_SPACES, INDENT_LF, 2},
+        {"/* one\n * two\n * three\n */\n/*\n * four\n */\n", INDENT_SPACES, INDENT_LF, 4},
+        {" a", INDENT_SPACES, INDENT_LF, 4}, {"a\n b\n  c\n", INDENT_SPACES, INDENT_LF, 4},
+        {"a\n   b\nc\n  d\ne\n", INDENT_SPACES, INDENT_LF, 2}, /* a tie: the smaller */
+        {"a\n        b\nc\n  d\n     e\n", INDENT_SPACES, INDENT_LF, 8},
+        {"a\n        b\n\n        c\nd\n  e\n", INDENT_SPACES, INDENT_LF, 8}, /* blank lines are skipped */
+        {"a\n                b\n", INDENT_SPACES, INDENT_LF, 16}, {"a\n                 b\n", INDENT_SPACES, INDENT_LF, 4},
         /* v2: "nonblank" means a byte other than SP, TAB, CR (v1 counted "  \r " as content). */
-        {"\t\r \n  a\n", INDENT_SPACES, INDENT_LF, 2},
+        {"b\n\t\r \n  a\n", INDENT_SPACES, INDENT_LF, 2},
         /* v2: the line break votes; a tie chooses LF. */
         {"a\r\nb\r\nc\n", INDENT_SPACES, INDENT_CRLF, 4}, {"a\r\nb\n", INDENT_SPACES, INDENT_LF, 4},
         {"\r\n", INDENT_SPACES, INDENT_CRLF, 4},

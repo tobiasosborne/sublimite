@@ -1,0 +1,102 @@
+# v2-0fv.34: minimal application layer, choices made while building it
+
+Contract: `wave1-app-spec.md`. This file records only what the contract left open.
+
+Parts 1 and 2 are complete at commit `b0f70603`. Parts 3 to 5 (recovery, compaction, protected save) wait on branch
+`t3/minimal-app-parts-3-5` for v2-0fv.29, .30 and .32. The preview (v2-g1m) is described at the end.
+
+## Turn and wait
+
+* One turn: drain the connection, repair the journal once, run the FIFO head once, route pool mail, service
+  buffers, saves and session, flush. `app_work_pending` is true when the turn changed something, the pool has mail or
+  the journal is runnable. A turn that changed nothing would change nothing when repeated, so the loop sleeps.
+* `app_wait_fd` is added to `app_loop.h`: main has to nest the app's wait set and the signed declarations name no
+  accessor.
+* The head waits (a command stays first in the FIFO and nothing overtakes it) only for these, each with its end:
+
+  | Waits for | Ended by |
+  |---|---|
+  | the active owner's open | OPENED, or its failure, which refuses the head with OPEN_FAILED |
+  | an admitted edit's further slices | its last slice; a journal gap hands it over, reports SUSPENDED and frees the head |
+  | a gap at the admission of a record | repair on any later turn |
+  | room for a LIST or READ reply | the parent reading |
+
+## Commands
+
+* A command keeps its call (id and prepaid reply credits) until its final reply. Three credits of 512 bytes are taken
+  before the command enters the FIFO, so no effect can lack room for its answer.
+* A failed open that was active leaves the active slot in OPEN_FAILED: input is refused until SWITCH, NEW or OPEN.
+* An edit the journal holds torn is answered SUSPENDED, then APPLY when the image has it whole. Meanwhile further
+  edits of that owner are refused; other commands run.
+* A decode refusal is answered in FIFO order, so replies to commands that complete at once stay in order.
+* LIST whose reply exceeds half the connection buffer is refused with CAPACITY.
+
+## Caret
+
+* `app_caret_snap` is the one rule of A34. It snaps forward: what is typed next follows what was typed last. Callers:
+  SELECT, every published change (typing, plans, undo, redo), and clicks.
+
+## Counting and maintenance
+
+* The newline table of a mapped original is owned by its job, one message per chunk, adopted only at an idle boundary.
+* `edit_maintain`'s `more` is kept per buffer; a published change sets it again.
+
+## Preview (v2-g1m)
+
+* **The window is a second client of `app_buffers`.** `app_window.c` turns events into the same calls the stream makes.
+  One loop serves both. A motion is answered by the frame it causes, so input behind a motion waits for that frame.
+* **A fresh journal per run**, `preview-<clock>.journal` in v2's data directory, created exclusively. It is opened with
+  `journal/writer.h`, whose header keeps it to the journal and its tests: the brief orders this exception, and
+  `journal_recover` replaces it. A clean end removes the image, a crash leaves it. Nothing reads it yet, which is what
+  the title says.
+* **Text reaches the page cache with its key and the disk within a second.** The first text since the last barrier starts
+  1 s (G); then one VIEW record and one sync cover everything before them. Text typed meanwhile is owed the next one.
+* **A broken journal**: the row says so, every change is refused, and motions, save and quit work. A clean quit then
+  leaves without the writer's own close, which would wait for a repair that cannot come, and removes the image.
+* **Save** is `file_save_write` on a worker, against the state the file had when it was opened or last saved. When the
+  file changed, the worker looks at it again and a request with consent replaces exactly that state. It is never forced,
+  so a third change in between is refused again. No journal record tells of the save until savectl does it.
+* **Consent is the same request again, received after an accepted frame that shows the question** (`window_ask`):
+  close over unsaved text, save over another program's change, save over a file whose owner may not write (its mode is
+  kept). A consent holds for what was asked: a file both changed and protected asks twice, and a newer change asks
+  again. The command stream has one parent that decides, so its SAVE agrees to the mode at once. The question lives as long as its message, so any command
+  withdraws it. A held key is one request. Where the text cannot be painted, the window's title is the frame.
+* **A save asked for while one runs follows it**, without consent, when the first left something unsaved or failed. A
+  close that waits, waits for both.
+* **A name without a file is an empty text bound to it**, expected absent; a file that appears first is a change like any
+  other, and a directory that does not exist is told by the save. Anything else that cannot be opened leaves an untitled text, and the title claims no name.
+* **An outcome is told by its count, not by its state** (`saves_ended`): a save can start and end between two looks, and
+  two in a row can end alike. The other comparisons in `outcomes` and `title` are of states that are shown, where only
+  the latest counts; a failed open is a state that the next open leaves; the stream answers each command by its call.
+* **A new character is a repaint, a new message too.** A frame that is already begun shows what held then, so whatever
+  changes behind it asks for another (`FRAME_AGAIN`).
+* **A mapped file changed by another program** can no longer be painted, and the status row belongs to the same frame. So
+  the window's title says it. Each key tries once more; nothing repeats by itself. `check-run` has the case with a small
+  file, on a machine the preloaded library makes look small.
+* **The size may change before the window is built.** The lease is the first startup step, because it alone names a size
+  and plat refuses an old one as STALE. plat numbers a size and queues its event under one lock, so the newer one is on
+  its way and is the retry.
+* **Size, damage and the loss of the display overtake input; input and close keep their order.** `receive` reads plat
+  dry into a ring of plat's own capacity (P: 256, one paused, one close). A full ring stops listening to plat, which
+  would otherwise wake every wait. Taking nothing from the ring is no progress, so a waiting editor sleeps.
+* **No command waits for a size.** A window with less than two chrome rows and one of text is bound as if it had them,
+  and the server clips. Without a frame a motion gets no answer and everything behind it waits.
+* **What the front of the ring may wait for**, and why the end of the wait never stands behind it:
+  the surface (read ahead); the renderer's opening, a pending answer (a frame: reader's, renderer's or font's wake; after
+  3 failed bindings (G) the motion is given up); the open of the file (its worker and the journal; when the journal
+  cannot record it, keys are dropped); a healthy journal's edit (the journal's own turns). On a journal that is not
+  healthy an edit that must wait is refused, since the repair may never come. One wait has no bound: an open on a file
+  system that never answers. No text of the user exists then, but a close pressed after a letter waits with it.
+* **The close button works more than once.** plat latched CLOSE for the window's life (wave2-plat-spec, terminal cells),
+  which assumes that a close is never refused. It is now latched until it is read.
+* **Closing has a limit of 2 s (G)** from the moment the window begins to shut, twice plat's own. Past it the memory that
+  other threads may still touch is left to the end of the process.
+* **The font size in the row is the one in use**: `config_settings.note` ends before the size, because `--font-size` and
+  the limits of the display come after it. Ctrl+0 returns to the size at the start.
+* **`--trace PATH`** records every key's receipt and submit and counts allocations between them, in the shipped binary.
+  `check-run` uses it for Law 2 and G1. Without the option nothing is recorded or counted.
+* **Small changes in lower layers**, each with its test: `os_dir_create` (nothing else makes the data directory),
+  `PLAT_TITLE` (the mark of unsaved text), and in font: only a space may be blank, and C1 controls are no text.
+
+Not there: clipboard, open, find, tabs, wrapping, syntax colours, bidirectional and shaped text, crash recovery. The first
+four say so in the status row.

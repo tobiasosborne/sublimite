@@ -47,6 +47,7 @@ struct journal_request {
     claim seal;
     journal_cutoff *payer;  /* whose credit seal is; NULL: free capacity */
     journal_request *next;
+    journal_recovery *recovery; /* the recovery request's items */
 };
 
 /* Ordered by id: ids are allocated upward and never retired. */
@@ -59,18 +60,6 @@ typedef struct owner {
     struct journal_command *command;
     struct checkpoint *checkpoint;  /* the producer with write authority */
 } owner;
-
-typedef enum source_state {
-    SOURCE_CLAIMED,     /* a capture's fresh key, no declaration yet */
-    SOURCE_DECLARING,   /* declaration issued, not visible */
-    SOURCE_STAGED,      /* installed declaration awaiting FINISHED */
-    SOURCE_ACTIVE,
-    SOURCE_ABANDONED
-} source_state;
-typedef struct source {
-    journal_generation decl;        /* flags are the live restore policy */
-    source_state state;
-} source;
 
 struct journal_command {
     journal *j;
@@ -97,9 +86,6 @@ typedef enum checkpoint_state {
     CHECKPOINT_COMMIT,      /* ready */
     CHECKPOINT_REVOKED      /* authority gone, a worker still holds the batch */
 } checkpoint_state;
-/* Worker-private between submission and delivery: a delivery refused by a
- * full mailbox is repeated, not the work. */
-typedef enum job_phase { JOB_RUN, JOB_DELIVER } job_phase;
 
 typedef struct checkpoint {
     journal *j;
@@ -132,7 +118,7 @@ struct journal_cutoff {
     journal *j;
     owner *who;
     cutoff_phase phase;
-    uint64_t key;                   /* also the token */
+    uint64_t key, token;
     uint64_t sequence;              /* s */
     claim claim;
     uint32_t seals, slots;          /* barriers' PADs and requests left in claim */
@@ -167,6 +153,8 @@ typedef struct effect {
     bool by_reference;
     journal_request *request;
 } effect;
+/* PENDING: recovery has not handed over the image yet. */
+typedef enum image_state { IMAGE_PENDING, IMAGE_OPEN } image_state;
 /* Two failures that can coexist and are repaired separately. */
 typedef enum append_state { APPEND_CLEAR, APPEND_HELD } append_state;
 typedef enum writeback_state { WRITEBACK_INTACT, WRITEBACK_LOST } writeback_state;
@@ -177,8 +165,11 @@ struct journal {
     size_t owners, sources;
     base_pool requests, commands, checkpoints, cutoffs;
     work_pool *pool;
+    image_state image_state;
     os_file image;
     os_identity inode;
+    journal_recovery *recovery;     /* until its request has a result */
+    journal_request *recovery_request;
     uint64_t byte_limit;
     uint64_t generation_high_water, buffer_high_water;
     journal_position end;           /* where the next record goes */
@@ -262,7 +253,10 @@ static journal_request *request_new(journal *j, claim *from)
 
 static void request_drop(journal_request *q)
 {
-    if (--q->refs == 0) base_pool_put(&q->j->requests, q);
+    if (--q->refs) return;
+    journal *j = q->j;
+    if (q->recovery) journal_recovery_free(q->recovery);
+    base_pool_put(&j->requests, q);
 }
 
 static void request_finish(journal_request *q, journal_err status, journal_publication publication,
@@ -513,6 +507,10 @@ static journal_err admission(const journal *j)
     case APPEND_HELD: return JOURNAL_WAIT;
     case APPEND_CLEAR: break;
     }
+    switch (j->image_state) {
+    case IMAGE_PENDING: return JOURNAL_WAIT;
+    case IMAGE_OPEN: break;
+    }
     return JOURNAL_OK;
 }
 
@@ -527,17 +525,9 @@ static bool record_held(const journal *j, const owner *who)
 journal_condition journal_state(const journal *j)
 {
     ASSERT(j != NULL);
-    switch (admission(j)) {
-    case JOURNAL_OK: return JOURNAL_HEALTHY;
-    case JOURNAL_WAIT: return JOURNAL_GAP;
-    case JOURNAL_IO:
-    case JOURNAL_SUPERSEDED:
-    case JOURNAL_LIMIT:
-    case JOURNAL_NOMEM:
-    case JOURNAL_SOURCE:
-    case JOURNAL_DAMAGED: break;
-    }
-    return JOURNAL_WRITEBACK_LOST;
+    if (j->writeback == WRITEBACK_LOST) return JOURNAL_WRITEBACK_LOST;
+    if (j->append == APPEND_HELD) return JOURNAL_GAP;
+    return j->image_state == IMAGE_PENDING ? JOURNAL_RECOVERING : JOURNAL_HEALTHY;
 }
 
 journal_err journal_reconcile(journal *j)
@@ -558,6 +548,7 @@ journal_append_cost journal_writer_append_cost(const journal *j) { return j->cos
 journal_err journal_new_owner(journal *j, uint64_t *id)
 {
     ASSERT(j != NULL && id != NULL);
+    if (j->image_state == IMAGE_PENDING) return JOURNAL_WAIT; /* the high-water is not known yet */
     if (j->buffer_high_water == UINT64_MAX) return JOURNAL_LIMIT;
     owner *who = base_arena_alloc(&j->owner_table, sizeof *who, _Alignof(owner));
     if (!who) return JOURNAL_LIMIT;
@@ -610,6 +601,14 @@ static journal_cutoff *cutoff_find(const journal *j, uint64_t key)
 {
     journal_cutoff *c = j->live_cutoffs;
     while (c && c->key != key) c = c->next;
+    return c;
+}
+
+/* A token is unique only with its owner: another writer may have chosen it. */
+static journal_cutoff *cutoff_of(const journal *j, const owner *who, uint64_t token)
+{
+    journal_cutoff *c = j->live_cutoffs;
+    while (c && (c->who != who || c->token != token)) c = c->next;
     return c;
 }
 
@@ -671,7 +670,7 @@ journal_err journal_append(journal *j, const journal_record *r, journal_request 
     case JOURNAL_REC_SAVE:
         err = journal_save_decode(&f, &save);
         ASSERT(err == JOURNAL_CODEC_OK);
-        cut = cutoff_find(j, save.token);
+        cut = cutoff_of(j, who, save.token);
         step = save_step(cut, who, &save);
         break;
     case JOURNAL_REC_BASE:
@@ -835,6 +834,19 @@ journal_request *journal_command_final(journal_command *c)
 
 /* ---- capture ---- */
 
+/* (P) Section 6: the installed GENERATION if it is still to come, then
+ * FINISHED, which is longer than CANCELLED for any path. */
+static claim closing_claim(size_t destination_bytes, bool declaration)
+{
+    claim c = {JOURNAL_HEADER_BYTES + 40u + destination_bytes, 1, 1};
+    if (declaration) {
+        c.bytes += JOURNAL_HEADER_BYTES + 72u + destination_bytes;
+        c.sequences++;
+        c.requests++;
+    }
+    return c;
+}
+
 journal_err journal_capture(journal *j, uint64_t id, uint64_t displaced_key, size_t destination_bytes,
                             journal_capture_info *info, journal_cutoff **out)
 {
@@ -849,10 +861,9 @@ journal_err journal_capture(journal *j, uint64_t id, uint64_t displaced_key, siz
     ASSERT(!displaced_key || (displaced && displaced->state == SOURCE_ACTIVE));
     bool embargo = displaced && !(displaced->decl.flags & JOURNAL_GENERATION_VALUE_ONLY);
     if (embargo && provisional_reference(j, displaced_key)) return JOURNAL_WAIT;
-    /* (P) Section 6: the installed GENERATION, then FINISHED, which is longer
-     * than CANCELLED for any path; and a seal for each barrier. */
-    claim want = {(JOURNAL_HEADER_BYTES + 72u + destination_bytes) +
-                      (JOURNAL_HEADER_BYTES + 40u + destination_bytes) + BARRIERS * PAD_MAX, 2, 2 + BARRIERS};
+    claim want = closing_claim(destination_bytes, true);
+    want.bytes += BARRIERS * PAD_MAX;
+    want.requests += BARRIERS;
     if (embargo) {
         want.bytes += JOURNAL_HEADER_BYTES + 72u + displaced->decl.location_len;
         want.sequences++;
@@ -867,12 +878,13 @@ journal_err journal_capture(journal *j, uint64_t id, uint64_t displaced_key, siz
         return JOURNAL_LIMIT;
     }
     /* The fresh key is unique in the lineage, so it serves as the token. */
-    *c = (journal_cutoff){.j = j, .who = who, .key = fresh->decl.key, .claim = got,
+    *c = (journal_cutoff){.j = j, .who = who, .key = fresh->decl.key, .token = fresh->decl.key,
+                          .claim = got,
                           .seals = BARRIERS, .slots = BARRIERS,
                           .sequence = who->boundary.sequence};
     LIST_PUSH(j->live_cutoffs, c);
     *info = (journal_capture_info){.position = who->boundary, .prior_key = who->origin_key,
-                                   .token = c->key, .new_key = c->key};
+                                   .token = c->token, .new_key = c->key};
     *out = c;
     if (embargo) {
         displaced->decl.flags |= JOURNAL_GENERATION_VALUE_ONLY;
@@ -1269,6 +1281,7 @@ static void barrier_received(journal *j)
 bool journal_receive(journal *j, const work_msg *m)
 {
     ASSERT(j != NULL && m != NULL);
+    if (j->recovery) return journal_recovery_receive(j->recovery, m);
     journal *to;
     checkpoint *p;
     if (m->kind != JOURNAL_MAIL) return false;
@@ -1294,6 +1307,7 @@ bool journal_receive(journal *j, const work_msg *m)
 void journal_service(journal *j)
 {
     ASSERT(j != NULL);
+    if (j->recovery) journal_recovery_service(j->recovery);
     if (admission(j) != JOURNAL_OK) return;
     /* One record of the checkpoint class. Every producer visited moves behind
      * the others, so ready instances take turns. */
@@ -1310,6 +1324,7 @@ void journal_service(journal *j)
 bool journal_runnable(const journal *j)
 {
     ASSERT(j != NULL);
+    if (j->recovery) return journal_recovery_runnable(j->recovery);
     if (admission(j) != JOURNAL_OK) return false;
     if (j->barrier_state == BARRIER_SEALED || (j->barrier_state == BARRIER_IDLE && j->syncs)) return true;
     for (const checkpoint *p = j->ready_first; p; p = p->next) {
@@ -1341,25 +1356,16 @@ static void release_storage(journal *j)
     base_arena_free(&memory);
 }
 
-journal_err journal_writer_open(journal **out, os_file *image, const journal_writer_start *start,
-                                work_pool *pool)
+journal_err journal_writer_new(journal **out, work_pool *pool)
 {
-    ASSERT(out != NULL && image != NULL && start != NULL && pool != NULL);
-    ASSERT(start->file_end >= JOURNAL_PREAMBLE_BYTES && start->file_end <= start->byte_limit &&
-           start->byte_limit <= (uint64_t)INT64_MAX);
-    os_stat st;
-    if (os_file_stat(image, &st) != OS_OK) return JOURNAL_IO;
+    ASSERT(out != NULL && pool != NULL);
     base_arena memory = {0};
     /* (P) Three allocations, each padded by less than its alignment. */
     size_t align = _Alignof(max_align_t);
     if (base_arena_init(&memory, sizeof(journal) + JOURNAL_MAX_RECORD_BYTES + GENERATION_MAX + 3 * align))
         return JOURNAL_NOMEM;
     journal *j = base_arena_alloc(&memory, sizeof *j, align);
-    *j = (journal){.pool = pool, .image = *image, .inode = st.id, .byte_limit = start->byte_limit,
-                   .generation_high_water = start->generation_high_water,
-                   .buffer_high_water = start->buffer_high_water,
-                   .end = {.image_epoch = 1, .sequence = start->sequence, .file_end = start->file_end},
-                   .durable = {.image_epoch = 1}};
+    *j = (journal){.pool = pool, .image = OS_FILE_INIT, .byte_limit = INT64_MAX};
     j->frame = base_arena_alloc(&memory, JOURNAL_MAX_RECORD_BYTES, align);
     j->scratch = base_arena_alloc(&memory, GENERATION_MAX, align);
     j->memory = memory;
@@ -1373,10 +1379,121 @@ journal_err journal_writer_open(journal **out, os_file *image, const journal_wri
         release_storage(j);
         return JOURNAL_NOMEM;
     }
-    *image = (os_file)OS_FILE_INIT;
     *out = j;
     return JOURNAL_OK;
 }
+
+/* Each open save gets back what it still needs to end: its closing records
+ * and the terminal's barrier first, for all of them, then further barriers as
+ * far as the image has room. Any of the three may have been spent before the
+ * crash, and the last one is never spent by anything but the terminal (A37). */
+static bool restore_credits(journal *j, const journal_known *known)
+{
+    for (unsigned round = 0; round < BARRIERS; round++) {
+        for (size_t i = 0; i < known->save_count; i++) {
+            journal_cutoff *c = known->saves[i].cutoff;
+            claim want = {PAD_MAX, 0, 1}, got;
+            if (!claim_take(j, &got, want)) {
+                if (round) return true;
+                return false;
+            }
+            claim_move(&c->claim, &got, want);
+            c->seals++;
+            c->slots++;
+        }
+    }
+    return true;
+}
+
+journal_err journal_writer_restore(journal *j, const journal_writer_start *start, const journal_known *known)
+{
+    ASSERT(j != NULL && start != NULL && known != NULL && j->image_state == IMAGE_PENDING);
+    ASSERT(start->file_end >= JOURNAL_PREAMBLE_BYTES && start->byte_limit <= (uint64_t)INT64_MAX);
+    if (start->file_end > start->byte_limit || known->owner_count > OWNERS_MAX ||
+        known->source_count > OWNERS_MAX) return JOURNAL_LIMIT;
+    j->byte_limit = start->byte_limit;
+    j->generation_high_water = start->generation_high_water;
+    j->buffer_high_water = start->buffer_high_water;
+    j->end = (journal_position){.image_epoch = 1, .sequence = start->sequence, .file_end = start->file_end};
+    j->durable = (journal_position){.image_epoch = 1};
+    for (size_t i = 0; i < known->owner_count; i++) {
+        const journal_known_owner *k = &known->owners[i];
+        owner *who = base_arena_alloc(&j->owner_table, sizeof *who, _Alignof(owner));
+        ASSERT(who != NULL);
+        /* Decisions and references matter only to checkpoints of this process,
+         * and each of those begins after the recovered prefix. */
+        *who = (owner){.id = k->id, .boundary = k->boundary, .origin_key = k->origin_key};
+        who->boundary.image_epoch = 1;
+        j->owners++;
+    }
+    for (size_t i = 0; i < known->source_count; i++) {
+        source *s = base_arena_alloc(&j->source_table, sizeof *s, _Alignof(source));
+        ASSERT(s != NULL);
+        *s = known->sources[i];
+        if (s->decl.location_len) source_describe(j, s, &known->sources[i].decl);
+        j->sources++;
+    }
+    for (size_t i = 0; i < known->save_count; i++) {
+        journal_known_save *k = &known->saves[i];
+        claim got;
+        if (!claim_take(j, &got, closing_claim(k->destination_bytes, true)))
+            return JOURNAL_LIMIT;
+        journal_cutoff *c = base_pool_get(&j->cutoffs);
+        ASSERT(c != NULL); /* one per owner */
+        *c = (journal_cutoff){.j = j, .who = owner_find(j, k->owner), .phase = CUTOFF_PREPARED, .key = k->key,
+                              .token = k->token, .sequence = k->sequence, .claim = got};
+        LIST_PUSH(j->live_cutoffs, c);
+        k->cutoff = c;
+    }
+    return restore_credits(j, known) ? JOURNAL_OK : JOURNAL_LIMIT;
+}
+
+journal_err journal_writer_adopt(journal *j, os_file *image)
+{
+    ASSERT(j != NULL && image != NULL && j->image_state == IMAGE_PENDING);
+    os_stat st;
+    if (os_file_stat(image, &st) != OS_OK) return JOURNAL_IO;
+    j->inode = st.id;
+    j->image = *image;
+    *image = (os_file)OS_FILE_INIT;
+    j->image_state = IMAGE_OPEN;
+    return JOURNAL_OK;
+}
+
+journal_err journal_writer_open(journal **out, os_file *image, const journal_writer_start *start,
+                                work_pool *pool)
+{
+    journal *j = NULL;
+    journal_err e = journal_writer_new(&j, pool);
+    if (e != JOURNAL_OK) return e;
+    e = journal_writer_restore(j, start, &(journal_known){0});
+    if (e == JOURNAL_OK) e = journal_writer_adopt(j, image);
+    if (e == JOURNAL_OK) *out = j;
+    else release_storage(j);
+    return e;
+}
+
+journal_request *journal_writer_recovering(journal *j, journal_recovery *r)
+{
+    claim one;
+    bool taken = claim_take(j, &one, (claim){.requests = 1});
+    ASSERT(taken); /* the writer is new */
+    j->recovery = r;
+    j->recovery_request = request_new(j, &one);
+    j->recovery_request->recovery = r;
+    return j->recovery_request;
+}
+
+void journal_writer_recovered(journal *j, journal_err status, os_err native_error)
+{
+    journal_request *q = j->recovery_request;
+    j->recovery = NULL;
+    j->recovery_request = NULL;
+    q->result.native_error = (int)native_error;
+    request_finish(q, status, JOURNAL_ABSENT_EFFECT, (journal_position){0});
+}
+
+journal_recovery *journal_request_recovery(const journal_request *q) { return q->recovery; }
 
 journal_err journal_close(journal *j)
 {

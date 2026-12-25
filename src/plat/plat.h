@@ -56,13 +56,14 @@ typedef struct {
     plat_backend backend; const char *title; uint32_t initial_w_px, initial_h_px;
 } plat_config;
 typedef enum { PLAT_MAP, PLAT_ACTIVATE, PLAT_THEME, PLAT_CURSOR,
-               PLAT_BLINK_TIMER, PLAT_KEY_REPEAT } plat_window_op;
+               PLAT_BLINK_TIMER, PLAT_KEY_REPEAT, PLAT_TITLE } plat_window_op;
 typedef enum { PLAT_CURSOR_DEFAULT, PLAT_CURSOR_TEXT } plat_cursor;
 typedef struct {
     plat_window_op op;
     union { struct { const char *token, *startup_id; } activation;
             bool dark; plat_cursor cursor; uint32_t blink_ms;
-            struct { uint32_t delay_ms, rate_hz; } repeat; } u;
+            struct { uint32_t delay_ms, rate_hz; } repeat;
+            const char *title; /* copied; under IPC_ACTIVATION_CAP bytes */ } u;
 } plat_window_cmd;
 
 plat_result plat_open(plat **out, const plat_config *cfg);

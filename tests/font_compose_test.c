@@ -35,6 +35,19 @@ static void test_caps(base_arena *scratch, font_family *family)
     font_key space = {BYTES(" "), 1, FONT_TEXT};
     memset(pixels, 0xab, sizeof pixels);
     assert(font_compose(scratch, family, space, pixels, width + 1, extent) == FONT_EMPTY);
+    /* Only a space may be blank: whatever else leaves no ink wants the marker. */
+    const font_key hidden[] = {
+        {BYTES("\xf3\xa0\x80\x81"), 1, FONT_TEXT},    /* U+E0001 */
+        {BYTES("\xe2\x80\x8b"), 1, FONT_TEXT},        /* U+200B */
+        {BYTES("\xc2\xad"), 1, FONT_TEXT},            /* U+00AD */
+        {BYTES("\xe2\x80\xae"), 1, FONT_TEXT},        /* U+202E */
+        {BYTES("\xef\xbb\xbf"), 1, FONT_TEXT},        /* U+FEFF */
+    };
+    for (size_t i = 0; i < sizeof hidden / sizeof *hidden; ++i)
+        assert(font_compose(scratch, family, hidden[i], pixels, width + 1, extent) == FONT_MISSING);
+    /* A control is no text, though a symbol font may have a picture there. */
+    const font_key c1 = {BYTES("\xc2\x85"), 1, FONT_TEXT};
+    assert(font_compose(scratch, family, c1, pixels, width + 1, extent) == FONT_INVALID);
     for (size_t y = 0; y < h; ++y) {
         assert(!ink(pixels + y * (width + 1), width));
         assert(pixels[y * (width + 1) + width] == 0xab);
