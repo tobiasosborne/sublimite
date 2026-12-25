@@ -195,6 +195,7 @@ struct journal {
     journal_recovery *recovery;     /* until its request has a result */
     journal_request *recovery_request;
     uint64_t byte_limit;
+    uint64_t refused;               /* bytes of the last claim the limit did not admit; 0: none */
     uint64_t generation_high_water, buffer_high_water;
     journal_position end;           /* where the next record goes */
     journal_position durable;
@@ -230,9 +231,12 @@ static void put64(uint8_t *p, uint64_t v)
 
 static bool claim_take(journal *j, claim *out, claim want)
 {
-    if (want.bytes > j->byte_limit - j->end.file_end - j->reserved.bytes ||
-        want.sequences > UINT64_MAX - j->end.sequence - j->reserved.sequences ||
+    if (want.sequences > UINT64_MAX - j->end.sequence - j->reserved.sequences ||
         want.requests > j->requests.capacity - j->requests.live - j->reserved.requests) return false;
+    if (want.bytes > j->byte_limit - j->end.file_end - j->reserved.bytes) {
+        j->refused = want.bytes;
+        return false;
+    }
     j->reserved.bytes += want.bytes;
     j->reserved.sequences += want.sequences;
     j->reserved.requests += want.requests;
@@ -634,7 +638,7 @@ static void candidate_drop(journal *j)
     candidate *c = j->candidate;
     j->candidate = NULL;
     if (!c) return;
-    os_file_close(&c->file);
+    journal_candidate_discard(c);
     base_arena memory = c->memory; /* holds c itself */
     base_arena_free(&memory);
 }
@@ -754,6 +758,19 @@ static journal_err switch_drive(journal *j)
     return JOURNAL_WAIT;
 }
 
+/* The image is at its limit and cannot be replaced by a smaller one now: what
+ * is open pins it, or rotation just said that a buffer cannot be carried. The
+ * limit is only a number, so it gives way by the claim it refused. */
+static journal_err make_room(journal *j)
+{
+    if (!j->refused || !(j->live_cutoffs || j->live_commands)) return JOURNAL_OK;
+    uint64_t taken = j->end.file_end + j->reserved.bytes;
+    if (j->refused > (uint64_t)INT64_MAX - taken) return JOURNAL_LIMIT;
+    if (j->byte_limit < taken + j->refused) j->byte_limit = taken + j->refused;
+    j->refused = 0;
+    return JOURNAL_OK;
+}
+
 journal_err journal_reconcile(journal *j)
 {
     ASSERT(j != NULL);
@@ -764,7 +781,8 @@ journal_err journal_reconcile(journal *j)
         j->append = APPEND_CLEAR;
         publish(j);
     }
-    return admission(j);
+    journal_err e = admission(j);
+    return e == JOURNAL_OK ? make_room(j) : e;
 }
 
 journal_append_cost journal_writer_append_cost(const journal *j) { return j->cost; }
@@ -1368,9 +1386,11 @@ journal_err journal_checkpoint_request(journal *j, uint64_t id, piece_snapshot *
 static bool barrier_fund(journal *j, claim want, journal_cutoff *payer, uint32_t *credits, uint32_t kept,
                          claim *out, journal_cutoff **paid)
 {
+    uint64_t refused = j->refused;
     *paid = NULL;
     if (claim_take(j, out, want)) return true;
     if (!payer || payer->phase == CUTOFF_CAPTURED || *credits <= kept) return false;
+    j->refused = refused; /* paid for: nobody was refused */
     (*credits)--;
     *out = (claim){0};
     claim_move(out, &payer->claim, want);
@@ -1684,7 +1704,9 @@ journal_err journal_writer_restore(journal *j, const journal_writer_start *start
         LIST_PUSH(j->live_cutoffs, c);
         k->cutoff = c;
     }
-    return restore_credits(j, known) ? JOURNAL_OK : JOURNAL_LIMIT;
+    bool funded = restore_credits(j, known);
+    j->refused = 0; /* no caller was */
+    return funded ? JOURNAL_OK : JOURNAL_LIMIT;
 }
 
 journal_err journal_writer_adopt(journal *j, os_file *image)

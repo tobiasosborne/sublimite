@@ -203,6 +203,15 @@ static void alive_lost(alive *l)
     lose_writeback(&l->s, l->old, tear_a_key, l);
 }
 
+/* A candidate that never got the name leaves no file: on a full disk it would
+ * keep the last free bytes. */
+static bool no_leftover(const place *p)
+{
+    char name[256];
+    REQUIRE(snprintf(name, sizeof name, "%s.new", p->path) < (int)sizeof name);
+    return access(name, F_OK) != 0;
+}
+
 static uint64_t judged_a, judged_b;
 static void after_mend(session *t)
 {
@@ -299,6 +308,7 @@ static void t_lost_steps(void)
             REQUIRE(journal_command_begin(l.s.r.j, l.b, (journal_member_claim){0}, JOURNAL_REC_INSERT, 9, &c) ==
                     (at == 'D' ? JOURNAL_WAIT : JOURNAL_IO));
             judge(&l.p, before_mend);
+            REQUIRE(no_leftover(&l.p));
             REQUIRE(mend(&l.s) == 0);
         }
         alive_ends(&l);
@@ -406,12 +416,197 @@ static void t_lost_again(void)
     place_remove(&l.p);
 }
 
+/* ---- a full image while something is open ---- */
+
+enum { FULL = 16384 };  /* (G) bytes the writer may promise: a few pages */
+
+static uint64_t judged_c;
+static bool judged_open;
+static char judged_text[8];
+static void full_look(session *t)
+{
+    REQUIRE(says(t, judged_a, judged_text));
+    REQUIRE((session_buffer(t, judged_a)->pending != NULL) == judged_open);
+    REQUIRE(session_buffer(t, judged_c)->tree != NULL);
+}
+
+static journal_err try_key(session *s, uint64_t owner)
+{
+    journal_command *c = NULL;
+    journal_err e = journal_command_begin(s->r.j, owner, (journal_member_claim){0}, JOURNAL_REC_INSERT, 9, &c);
+    if (e != JOURNAL_OK) return e;
+    fill_insert(c, 0, "x", 1);
+    journal_request_release(journal_command_final(c));
+    return JOURNAL_OK;
+}
+
+typedef struct full { session s; place p; uint64_t a, c; char file[256]; saving v; } full;
+
+/* Buffer a with "abc" and a captured save, buffer c typed on until it is told LIMIT. */
+static void full_begin(full *l, bool prepared)
+{
+    l->p = place_new();
+    session_start(&l->s, pool, reserve, l->p.path, FULL);
+    rig *r = &l->s.r;
+    l->a = rig_owner(r);
+    l->c = rig_owner(r);
+    submit_insert(r, l->a, 0, "abc");
+    REQUIRE(snprintf(l->file, sizeof l->file, "%s/text", l->p.dir) < (int)sizeof l->file);
+    saving_begin(r, &l->v, l->a, 0, l->file, "abc", 3, 7);
+    if (prepared) (void)saving_prepared(r, &l->v);
+    while (try_key(&l->s, l->c) == JOURNAL_OK) continue;
+    REQUIRE(try_key(&l->s, l->c) == JOURNAL_LIMIT);
+    judged_a = l->a;
+    judged_c = l->c;
+    judged_open = prepared;
+    memcpy(judged_text, "abc", 4);
+    judge(&l->p, full_look);
+}
+
+/* Any barrier the save pays for, through what is there now. */
+static void full_sync(full *l, journal_position at)
+{
+    journal_request *y = NULL;
+    REQUIRE(journal_sync(l->s.r.j, l->v.cutoff, at, &y) == JOURNAL_OK);
+    REQUIRE(session_finish(&l->s, y).publication == JOURNAL_DURABLE);
+}
+
+/* The save ends in what it reserved, then a start finds the larger image whole. */
+static void full_finish(full *l)
+{
+    rig *r = &l->s.r;
+    REQUIRE(rename(l->v.temp, l->v.path) == 0);
+    (void)saving_declared(r, &l->v);
+    full_sync(l, saving_finished(r, &l->v).position);
+    judged_open = false;
+    judge(&l->p, full_look);
+    journal_cutoff_release(l->v.cutoff);
+}
+
+static void full_end(full *l)
+{
+    session_close(&l->s);
+    session_start(&l->s, pool, reserve, l->p.path, 0); /* and it goes on */
+    REQUIRE(l->s.result.status == JOURNAL_OK && try_key(&l->s, l->a) == JOURNAL_OK);
+    session_close(&l->s);
+    place_remove(&l->p);
+}
+
+/* reconcile makes room for the refused claim and not a byte more. */
+static void full_raise(full *l)
+{
+    REQUIRE(journal_state(l->s.r.j) == JOURNAL_HEALTHY);
+    REQUIRE(journal_reconcile(l->s.r.j) == JOURNAL_OK);
+}
+
+static void t_full_prepared(void)
+{
+    full l;
+    full_begin(&l, false);
+    uint8_t p[136 + 256];
+    size_t n = 0;
+    journal_save save = {.phase = JOURNAL_SAVE_PREPARED, .token = l.v.info.token};
+    save.prepared = (struct journal_save_prepared){
+        .new_key = l.v.info.new_key, .snapshot_sequence = l.v.info.position.sequence, .saved_content_id = 7,
+        .witness = l.v.witness, .path = (const uint8_t *)l.v.path, .path_len = strlen(l.v.path)};
+    REQUIRE(journal_save_encode(p, sizeof p, &n, &save) == JOURNAL_CODEC_OK);
+    journal_record rec = {.type = JOURNAL_REC_SAVE, .owner = l.a, .payload = p, .payload_len = n};
+    journal_request *q = NULL;
+    REQUIRE(journal_append(l.s.r.j, &rec, &q) == JOURNAL_LIMIT);
+    full_raise(&l);
+    REQUIRE(journal_append(l.s.r.j, &rec, &q) == JOURNAL_OK);
+    REQUIRE(try_key(&l.s, l.c) == JOURNAL_LIMIT);
+    full_sync(&l, journal_request_result(q).position);
+    journal_request_release(q);
+    judged_open = true;
+    judge(&l.p, full_look);
+    full_finish(&l);
+    full_end(&l);
+}
+
+static void t_full_conflict(void)
+{
+    full l;
+    full_begin(&l, true);
+    rig *r = &l.s.r;
+    put_file(l.v.path, "foreign", 7);
+    piece_tree *t = NULL;
+    piece_snapshot *snap = NULL;
+    journal_request *q = NULL;
+    static uint8_t large[3 * FULL];
+    memset(large, 'L', sizeof large);
+    REQUIRE(piece_open_copy(reserve, large, sizeof large, &t) == PIECE_OK && piece_snapshot_take(t, &snap) == PIECE_OK);
+    journal_checkpoint_goal goal = {.current_id = 9};
+    REQUIRE(journal_checkpoint_request(r->j, l.a, snap, goal, NULL, NULL, NULL, &q) == JOURNAL_LIMIT);
+    full_raise(&l);
+    REQUIRE(journal_checkpoint_request(r->j, l.a, snap, goal, NULL, NULL, NULL, &q) == JOURNAL_OK);
+    REQUIRE(try_key(&l.s, l.c) == JOURNAL_LIMIT);
+    journal_result got = session_finish(&l.s, q);
+    REQUIRE(got.status == JOURNAL_OK);
+    full_sync(&l, got.position);
+    full_sync(&l, submit_cancelled(r, l.a, l.v.info.token, got.position.sequence, 0).position);
+    journal_cutoff_release(l.v.cutoff);
+    piece_snapshot_release(snap);
+    piece_close(t);
+    session_close(&l.s);
+    session_start(&l.s, pool, reserve, l.p.path, 0);
+    REQUIRE(l.s.result.status == JOURNAL_OK && text_is(&l.s, l.a, large, sizeof large));
+    REQUIRE(session_buffer(&l.s, l.a)->pending == NULL);
+    full_end(&l);
+}
+
+/* From PREPARED on nothing else can take what the terminal needs. */
+static void t_full_terminal(void)
+{
+    full l;
+    full_begin(&l, true);
+    full_finish(&l);
+    REQUIRE(try_key(&l.s, l.c) == JOURNAL_OK || try_key(&l.s, l.c) == JOURNAL_LIMIT);
+    full_end(&l);
+}
+
+/* With nothing open an ordinary rotation is the answer, and an image that the
+ * disk refuses to grow is another matter altogether. */
+static void t_full_not_raised(void)
+{
+    full l;
+    full_begin(&l, false);
+    journal_cutoff_release(l.v.cutoff);
+    while (try_key(&l.s, l.c) == JOURNAL_OK) continue;
+    for (int i = 0; i < 3; i++) {
+        REQUIRE(journal_reconcile(l.s.r.j) == JOURNAL_OK);
+        REQUIRE(try_key(&l.s, l.c) == JOURNAL_LIMIT);
+    }
+    judged_open = false;
+    judge(&l.p, full_look);
+    full_end(&l);
+
+    l.p = place_new();
+    session_start(&l.s, pool, reserve, l.p.path, FULL);
+    l.a = rig_owner(&l.s.r);
+    l.c = rig_owner(&l.s.r);
+    journal_command *group = NULL;
+    REQUIRE(group_begin(&l.s.r, l.a, 1, &group) == JOURNAL_OK);
+    tear_next = true;
+    journal_request *q = key(&l.s.r, l.c, 0, 'n');
+    REQUIRE(journal_state(l.s.r.j) == JOURNAL_GAP && try_key(&l.s, l.c) == JOURNAL_WAIT);
+    REQUIRE(journal_reconcile(l.s.r.j) == JOURNAL_OK);
+    REQUIRE(journal_request_result(q).status == JOURNAL_OK);
+    journal_request_release(q);
+    size_t keys = 0;
+    while (try_key(&l.s, l.c) == JOURNAL_OK) keys++;
+    REQUIRE(keys < FULL / 41); /* (P) 41 bytes a key */
+    journal_command_abort(group);
+    full_end(&l);
+}
+
 int main(void)
 {
     static const struct { const char *name; void (*run)(void); } all[] = {
         {"lost", t_lost}, {"lost_steps", t_lost_steps}, {"lost_unreadable", t_lost_unreadable},
         {"lost_refused", t_lost_refused}, {"lost_name", t_lost_name}, {"lost_given_up", t_lost_given_up},
-        {"lost_again", t_lost_again},
+        {"lost_again", t_lost_again}, {"full_prepared", t_full_prepared}, {"full_conflict", t_full_conflict},
+        {"full_terminal", t_full_terminal}, {"full_not_raised", t_full_not_raised},
     };
     const char *only = getenv("ONLY");
     pool = fixture_pool();

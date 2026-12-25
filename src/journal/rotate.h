@@ -34,5 +34,8 @@ void journal_candidate_name(const char *leaf, char out[OS_NAME_MAX]);
  * ever written with one value, so a record that decodes in its place is the one
  * that was written there; an image that does not read back is refused. */
 void journal_candidate_copy(candidate *c);
+/* Closes a candidate that will not get the name, and removes its file: on a
+ * full disk it would keep the last free bytes. Nothing to do without a file. */
+void journal_candidate_discard(candidate *c);
 
 #endif

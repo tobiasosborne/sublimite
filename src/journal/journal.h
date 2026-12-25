@@ -1372,6 +1372,11 @@ void journal_request_release(journal_request *request);
  * recovery in progress, pending parent barrier, then healthy. Clearing
  * one obligation reveals any remaining obligation. A stale completion
  * never clears a newer failure.
+ *
+ * After a LIMIT that rotation cannot cure, because a cutoff or command is
+ * open or the last rotation ended with SOURCE, reconcile raises the limit by
+ * the room for the refused claim; the next ordinary rotation makes the image
+ * small. A disk that is full is not this case: its record is a gap.
  */
 typedef enum journal_condition {
     JOURNAL_RECOVERING, JOURNAL_HEALTHY, JOURNAL_GAP, JOURNAL_WRITEBACK_LOST,

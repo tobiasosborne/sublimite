@@ -82,6 +82,15 @@ static os_err seal(candidate *c)
     return put(c, c->window, n);
 }
 
+void journal_candidate_discard(candidate *c)
+{
+    char name[OS_NAME_MAX];
+    if (!os_file_is_open(&c->file)) return;
+    os_file_close(&c->file);
+    journal_candidate_name(c->leaf, name);
+    (void)os_unlink_at(c->dir, name); /* if not, the next candidate or start does it */
+}
+
 void journal_candidate_copy(candidate *c)
 {
     char name[OS_NAME_MAX];
@@ -95,5 +104,5 @@ void journal_candidate_copy(candidate *c)
     if (c->err == OS_OK) c->err = os_file_sync(&c->file);
     if (c->err == OS_OK) c->err = os_file_stat(&c->file, &st);
     c->inode = st.id;
-    if (c->err != OS_OK) os_file_close(&c->file);
+    if (c->err != OS_OK) journal_candidate_discard(c);
 }

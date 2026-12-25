@@ -35,3 +35,17 @@ What a kill can leave: `<leaf>.new`, which the next start unlinks and the next s
 Not covered: on file systems where pages that failed to be written read back as good (dirty pages marked clean, still
 cached), the copy is right. Where they read back as the older disk content, the CRC refuses the copy and the journal
 stays suspended. That second case needs text from RAM and has its own bead.
+
+A candidate that does not get the name removes its file, at a failed step or when it is given up: on a full disk a partial
+copy would keep the last free bytes (found by savectl's author).
+
+## 2. A full image while something is open (A40)
+
+- `claim_take` notes the bytes of the last claim that the limit refused. `journal_reconcile` raises the limit so that this
+  claim fits and nothing else does: new limit = end + every promise + the refused bytes (P). Promised credits stay promises.
+- It does so only while a cutoff or a command is open, or after a rotation that ended with SOURCE. Otherwise LIMIT stands
+  and rotation is the answer.
+- A barrier that a cutoff's credit pays for was not refused, so it raises nothing.
+- ENOSPC and every other failed write leave a held frame. That is a gap, not a LIMIT, and the number does not move.
+- LIMIT cannot occur at the terminal record: from PREPARED on its bytes, request and barrier are reserved (A37). The test
+  fills the image to the last byte and ends the save without a raise.
