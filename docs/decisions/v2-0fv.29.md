@@ -12,7 +12,8 @@ module and those messages are its own. Call `journal_service` each turn as alway
 &item)`. Status OK, SOURCE (some text unresolved) and DAMAGED (an image was set aside) all yield a session. Every other
 status yields no item, has lost nothing on disk, and leaves a journal that only `journal_close` accepts. After LIMIT, IO
 (a full disk too) or NOMEM, L5 shows the journal's path and offers a retry on it. It never starts a fresh journal on
-that path: the image there holds the only copy of the text.
+that path: the image there holds the only copy of the text. What to show during a long check, and how to close during
+it: `v2-5ps.md` section 2.
 
 Items come in this order: the damage EVIDENCE, one per image set aside and not yet reported; then each BUFFER, an
 unresolved one followed at once by its own EVIDENCE; then the CONTROLs by position in the image. Names, images and
@@ -21,7 +22,7 @@ payloads live until `q` is released. EVIDENCE names no owner: its place in the o
 | Item | Owner | Must do |
 |---|---|---|
 | BUFFER, tree set | L5, then edit | Take the tree; it has no undo history. `current_id` is its text now. `saved_id` is 0 (unknown, so dirty) or an id whose file was verified during this start. Equal ids mean clean. |
-| BUFFER, tree NULL | L5 | Nothing may be shown as this buffer's text. Keep the owner id. The EVIDENCE that follows says why: SOURCE (its file is gone or changed) or LIMIT (no fault slot; the next start can succeed). Offer what the journal holds, see below. **Was anything typed?** `current_id` equals the content id in the buffer's newest BASE or FINISHED control exactly when nothing was typed since. On a BASE match reload the file from disk. On a FINISHED match reload it and tell the user that the file changed after the save. Without a match there is unsaved text. |
+| BUFFER, tree NULL | L5 | Nothing may be shown as this buffer's text. Keep the owner id. The EVIDENCE that follows says why: SOURCE (its file is gone or changed; which of them: `v2-5ps.md` section 2) or LIMIT (no fault slot; the next start can succeed). Offer what the journal holds, see below. Keep the owner in TABS, or no later start delivers it. **Was anything typed?** `current_id` equals the content id in the buffer's newest BASE or FINISHED control exactly when nothing was typed since. On a BASE match reload the file from disk. On a FINISHED match reload it and tell the user that the file changed after the save. Without a match there is unsaved text. |
 | BUFFER, `pending` set | savectl | An open save. The matching CONTROL is the SAVE(PREPARED) of this owner. Hand its path and witness to `file_temp_recover`. On a match: append GENERATION with PREPARED's new key from the file as it is now, always, then FINISHED, then `journal_sync(j, pending, position, ..)`, then `journal_cutoff_release`. On FILE_ERR_CHANGED or NOTREG with a tree: a checkpoint first, then CANCELLED naming it. BUFFER does not say which origin the tree stands on, and a CANCELLED with checkpoint 0 would remove the last one if that is this PREPARED. **With a NULL tree: keep the cutoff and write no CANCELLED** until a checkpoint of the buffer exists or the user discards the text. A file on an unmounted drive reads as CHANGED too, and CANCELLED would remove the last origin of the text for good. On FILE_ERR_IO keep the cutoff and retry. |
 | CONTROL TABS | L5 | The order and the kept-closed buffers. A buffer that TABS leaves out and that was silent afterwards is not delivered. One that only TABS names comes as an empty BUFFER. |
 | CONTROL VIEW, TARGET, BASE, SAVE | L5, savectl | Apply in the order given; a later one wins. |
@@ -53,7 +54,8 @@ find the owner, walk `commands` through `next_owner_command`, and show the bytes
 - **One rule for the text.** Origins newest first. One serves if it covers the newest BASE, its file proves itself, and
   a dry run of the commands after it succeeds, with every range on a proven file. The dry run is why a half-applied text
   cannot exist: after it, only memory can refuse. Without a BASE the empty text at sequence 0 is the last origin.
-- **One kind of proof.** A declared generation: strict identity with ctime, and its prefix CRC. The temp of an open
+- **Two kinds of proof.** A declared generation: strict identity with ctime, and its prefix CRC; if ctime alone moved, the
+  whole content instead, where the image knows its CRC (`v2-5ps.md`). The temp of an open
   PREPARED: inode, size and the CRC of the whole content, since our own rename moved the times. The bytes are read
   between two observations of one descriptor. The file module's baseline must equal the proven identity when the tree is
   opened; otherwise the proof is withdrawn and the choice is made again.
@@ -79,10 +81,10 @@ find the owner, walk `commands` through `next_owner_command`, and show the bytes
   costs a prompt, a wrong "clean" could cost text.
 - **An open save comes back right after PREPARED**, with its key claimed and undeclared, even if the image has a staged
   GENERATION. Its owner has to look at the file again anyway, and the file's ctime may have moved since. This needed one
-  correction in the header and the reader (sections 2 and 7): a newer staged declaration replaces an older one.
+  correction in the header and the reader (sections 2 and 7): a newer staged declaration of the same file replaces an older one (A39, `v2-t30.md`).
   Counter-example to the old text: the process dies after GENERATION, somebody changes the file's mode, the next session
-  declares and finishes. The old rule kept the first declaration, whose ctime never proves again, so the start after
-  that called a text unresolved that lay whole in the file. An active declaration is still never replaced.
+  declares and finishes. The old rule kept the first declaration, whose ctime was gone, so the start after that called
+  a text unresolved that lay whole in the file. An active declaration is still never replaced.
 - **A terminal ends its own PREPARED only.** Of two open saves on one buffer the newest is handed out.
 - **Fresh ids** are numbered past every id a complete record mentions, across all buffers.
 - **A37.** Recovery funds, for every open save, GENERATION, FINISHED and one barrier. If those do
