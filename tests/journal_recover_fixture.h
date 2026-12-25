@@ -107,13 +107,9 @@ static inline journal_result session_finish(session *s, journal_request *q)
     return got;
 }
 
-/* Starts recovery and takes every item. limit 0: none. */
-static inline void session_start(session *s, work_pool *pool, piece_reserve *reserve, const char *path,
-                                 uint64_t limit)
+/* The recovery has begun: takes every item. */
+static inline void session_take(session *s, const char *path)
 {
-    *s = (session){.r = {.pool = pool, .fd = -1}, .reserve = reserve};
-    REQUIRE((limit ? journal_recover_within(&s->r.j, path, pool, reserve, limit, &s->recovery)
-                   : journal_recover(&s->r.j, path, pool, reserve, &s->recovery)) == JOURNAL_OK);
     REQUIRE(journal_request_result(s->recovery).status == JOURNAL_WAIT);
     REQUIRE(journal_state(s->r.j) == JOURNAL_RECOVERING);
     s->result = session_wait(s, s->recovery);
@@ -148,6 +144,16 @@ static inline void session_start(session *s, work_pool *pool, piece_reserve *res
     }
     for (size_t i = 0; i < s->buffers; i++) REQUIRE((s->buffer[i].tree == NULL) == s->buffer[i].explained);
     s->r.fd = open(path, O_RDWR | O_CLOEXEC);
+}
+
+/* Starts recovery and takes every item. limit 0: none. */
+static inline void session_start(session *s, work_pool *pool, piece_reserve *reserve, const char *path,
+                                 uint64_t limit)
+{
+    *s = (session){.r = {.pool = pool, .fd = -1}, .reserve = reserve};
+    REQUIRE((limit ? journal_recover_within(&s->r.j, path, pool, reserve, limit, &s->recovery)
+                   : journal_recover(&s->r.j, path, pool, reserve, &s->recovery)) == JOURNAL_OK);
+    session_take(s, path);
 }
 
 static inline found_buffer *session_buffer(session *s, uint64_t owner)
@@ -225,11 +231,15 @@ static inline journal_generation generation_of(const char *path, uint64_t key)
                                 .location = (const uint8_t *)path, .location_len = strlen(path)};
 }
 
+/* What a suite does when a record of submit is held; NULL: that is a failure. */
+static void (*submit_held)(rig *r);
+
 static inline journal_result submit(rig *r, journal_record_type type, uint64_t owner, const uint8_t *p, size_t n)
 {
     journal_request *q = NULL;
     journal_record rec = {.type = type, .owner = owner, .payload = p, .payload_len = n};
     REQUIRE(journal_append(r->j, &rec, &q) == JOURNAL_OK);
+    if (submit_held && journal_request_result(q).status == JOURNAL_WAIT) submit_held(r);
     journal_result got = journal_request_result(q);
     REQUIRE(got.status == JOURNAL_OK);
     journal_request_release(q);

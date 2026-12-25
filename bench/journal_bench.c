@@ -1,12 +1,15 @@
 /* Journal writer bench (v2-0fv.28, measurement 1 of A35): how long does a key
  * wait for its append, at a typist's pace, through the real writer? And what
- * does the one-page literal limit cost a checkpoint? Prints observations and
+ * does the one-page literal limit cost a checkpoint? And how long after a key is
+ * a text of JOURNAL_SELF_CONTAINED_LIMIT durable by value (v2-0fv.30)? Prints observations and
  * exits 0; docs/decisions/v2-0fv.28.md reads them.
  *
  *   journal_bench [--idle S] [--capped S] [--fsync S] [--checkpoint RUNS]
- *                 [--cap-mib MIB]
+ *                 [--small RUNS] [--move MIB] [--cap-mib MIB]
  *
- * Each option replaces the default set by the arms named. --capped: a child
+ * Each option replaces the default set by the arms named. --move, never in the
+ * default set: how long typing waits while an image of MIB moves into memory
+ * (v2-a9c), read from the page cache, and back to the disk. --capped: a child
  * writes 200 MiB/s. --fsync: a child writes one page and syncs it, in a loop.
  * The bench owns its children: they die with it and it reaps them. Every byte
  * it or a child writes is counted before it is written; at the cap the arm
@@ -251,11 +254,118 @@ static void checkpoints(unsigned runs)
     piece_reserve_destroy(reserve);
 }
 
+/* Calls again until the image is where it should be. Keys wait as long, and
+ * one call of the UI thread must not take that long itself. */
+static void moving(rig *r, bool back, double size)
+{
+    stamp(back ? "the image moves back to the disk" : "the image moves into memory");
+    uint64_t start = os_now_ns(), longest = 0;
+    for (;;) {
+        uint64_t from = os_now_ns();
+        journal_err e = back ? journal_to_disk(r->j, 0) : journal_to_memory(r->j);
+        if (e == JOURNAL_WAIT) rig_turn(r);
+        uint64_t took = os_now_ns() - from;
+        if (took > longest) longest = took;
+        if (e == JOURNAL_OK) break;
+        REQUIRE(e == JOURNAL_WAIT);
+        if (!journal_runnable(r->j)) os_sleep_ns(20000);
+    }
+    double took = (double)(os_now_ns() - start) / 1e9;
+    printf("  image of %.1f MiB: typing waits %.1f ms (%.0f MiB/s), longest UI turn %.1f us\n",
+           size, took * 1e3, size / took, us(longest));
+}
+
+static void move(unsigned mib)
+{
+    static uint8_t text[JOURNAL_LITERAL_LIMIT];
+    memset(text, 'm', sizeof text);
+    rig r;
+    rig_open(&r, pool, 0);
+    uint64_t owner = rig_owner(&r), at = 0;
+    for (; at < mib * MIB; at += sizeof text) {
+        if (!may_write(8 + JOURNAL_HEADER_BYTES + sizeof text)) return;
+        journal_command *c = key_begin(&r, owner, sizeof text);
+        fill_insert(c, at, text, sizeof text);
+        journal_request_release(journal_command_final(c));
+    }
+    struct stat st;
+    REQUIRE(fstat(r.fd, &st) == 0);
+    double size = (double)st.st_size / (double)MIB;
+    os_dir dir;
+    REQUIRE(os_dir_open(&dir, "build") == OS_OK);
+    journal_writer_name(r.j, &dir, "journal-bench-move", (os_identity){0});
+    moving(&r, false, size);
+    if (may_write((uint64_t)st.st_size + JOURNAL_PAGE_BYTES)) {
+        moving(&r, true, size);
+        REQUIRE(unlink("build/journal-bench-move") == 0);
+    }
+    stamp("after");
+    rig_close(&r);
+}
+
+/* From the edit's record to the durable COMMIT of the checkpoint it calls for,
+ * with a key every millisecond between the literals: (P) 100 times the typist
+ * above, whose gaps are longer than all of this takes. A tracked number; the limit does not come from it. */
+static void small_texts(unsigned runs)
+{
+    static uint8_t text[JOURNAL_SELF_CONTAINED_LIMIT];
+    for (size_t i = 0; i < sizeof text; i++) text[i] = (uint8_t)(i * 31 >> 3);
+    piece_reserve *reserve;
+    piece_tree *t;
+    piece_snapshot *s;
+    REQUIRE(piece_reserve_create(&reserve) == PIECE_OK);
+    REQUIRE(piece_open_copy(reserve, text, sizeof text, &t) == PIECE_OK);
+    REQUIRE(piece_snapshot_take(t, &s) == PIECE_OK);
+    stamp("text at the self-contained limit, under typing");
+    size_t n = 0, keys = 0;
+    uint64_t visible = 0, longest = 0;
+    for (; n < runs && n < MAX_KEYS && may_write(sizeof text + sizeof text / 50); n++) {
+        rig r;
+        rig_open(&r, pool, 0);
+        uint64_t owner = rig_owner(&r);
+        uint64_t start = os_now_ns(), next = start + MS;
+        journal_request *q = NULL, *y = NULL;
+        journal_request_release(key(&r, owner, 0, 'k'));
+        REQUIRE(journal_checkpoint_request(r.j, owner, s, (journal_checkpoint_goal){.current_id = 1}, NULL,
+                                           NULL, NULL, &q) == JOURNAL_OK);
+        for (;;) {
+            rig_turn(&r);
+            if (!y && journal_request_result(q).status != JOURNAL_WAIT) {
+                visible += os_now_ns() - start;
+                REQUIRE(journal_sync(r.j, NULL, journal_request_result(q).position, &y) == JOURNAL_OK);
+            }
+            if (y && journal_request_result(y).status != JOURNAL_WAIT) break;
+            uint64_t now = os_now_ns();
+            if (now >= next) {
+                journal_request_release(key(&r, owner, 0, 'k'));
+                uint64_t took = os_now_ns() - now;
+                if (took > longest) longest = took;
+                next = now + MS;
+                keys++;
+            }
+            if (!journal_runnable(r.j)) os_sleep_ns(MS / 10);
+        }
+        samples[n] = os_now_ns() - start;
+        journal_request_release(q);
+        journal_request_release(y);
+        rig_close(&r);
+    }
+    if (n) {
+        qsort(samples, n, sizeof samples[0], by_value);
+        printf("  %zu runs, %zu keys meanwhile, longest %.1f us; visible after %.2f ms (mean); durable p50=%.2f ms "
+               "p99=%.2f ms max=%.2f ms\n", n, keys, us(longest), us(visible) / (double)n / 1e3,
+               us(samples[n / 2]) / 1e3, us(samples[n * 99 / 100]) / 1e3, us(samples[n - 1]) / 1e3);
+    }
+    piece_snapshot_release(s);
+    piece_close(t);
+    piece_reserve_destroy(reserve);
+}
+
 int main(int argc, char **argv)
 {
     /* (P) At 10 keys/s 40 s is 400 keys, and (40 + 3) s x 200 MiB/s is 8.4 GiB;
      * 400 s is 4,000 keys, so that 1 in 1,000 is four events. */
-    unsigned idle = 60, capped = 40, looped = 400, runs = 3, cap_mib = CAP_MIB_DEFAULT;
+    unsigned idle = 60, capped = 40, looped = 400, runs = 3, small = 40, moved = 0, cap_mib = CAP_MIB_DEFAULT;
     bool chosen = false;
     for (int i = 1; i + 1 < argc; i += 2) {
         unsigned v = (unsigned)strtoul(argv[i + 1], NULL, 10);
@@ -263,12 +373,14 @@ int main(int argc, char **argv)
             cap_mib = v;
             continue;
         }
-        if (!chosen) idle = capped = looped = runs = 0;
+        if (!chosen) idle = capped = looped = runs = small = 0;
         chosen = true;
         if (strcmp(argv[i], "--idle") == 0) idle = v;
         else if (strcmp(argv[i], "--capped") == 0) capped = v;
         else if (strcmp(argv[i], "--fsync") == 0) looped = v;
         else if (strcmp(argv[i], "--checkpoint") == 0) runs = v;
+        else if (strcmp(argv[i], "--move") == 0) moved = v;
+        else if (strcmp(argv[i], "--small") == 0) small = v;
     }
     cap = cap_mib * MIB;
     counts = mmap(NULL, sizeof *counts, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
@@ -278,6 +390,8 @@ int main(int argc, char **argv)
     if (capped) typing(LOAD_CAPPED, capped);
     if (looped) typing(LOAD_FSYNC, looped);
     if (runs) checkpoints(runs);
+    if (moved) move(moved);
+    if (small) small_texts(small);
     printf("total bytes written: %.1f MiB of a %u MiB cap\n",
            (double)atomic_load(&counts->bytes) / (double)MIB, cap_mib);
     return 0;

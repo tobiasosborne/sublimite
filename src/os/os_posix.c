@@ -19,6 +19,7 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/timerfd.h>
 #include <sys/un.h>
 #include <sys/wait.h>
@@ -432,6 +433,12 @@ os_err os_file_set_size(os_file *f, uint64_t size)
     RETRY(rc, ftruncate(f->fd, (off_t)size));
     return rc ? fail() : OS_OK;
 }
+os_err os_file_memory(os_file *out)
+{
+    *out = (os_file){memfd_create(EDIT_APP_ID "-file", MFD_CLOEXEC)};
+    return out->fd < 0 ? fail() : OS_OK;
+}
+
 os_err os_file_sync(os_file *f)
 {
     int rc;
@@ -526,6 +533,16 @@ os_err os_dir_sync(os_dir *d)
     return synced ? fail() : OS_OK;
 }
 
+os_err os_dir_space(const os_dir *d, uint64_t *bytes)
+{
+    struct statvfs s;
+    int rc;
+    RETRY(rc, fstatvfs(d->fd, &s));
+    if (rc) return fail();
+    if (__builtin_mul_overflow((uint64_t)s.f_bavail, (uint64_t)s.f_frsize, bytes)) *bytes = UINT64_MAX;
+    return OS_OK;
+}
+
 os_err os_stat_at(const os_dir *dir, const char *name, unsigned flags, os_stat *st)
 {
     if (bad_name(name)) return fail_with(OS_E_INVAL);
@@ -561,7 +578,9 @@ static os_err rename_fds(int from_fd, const char *from, int to_fd, const char *t
         RETRY(rc, renameat(from_fd, from, to_fd, to));
         break;
     case OS_RENAME_NOREPLACE:
-        RETRY(rc, renameat2(from_fd, from, to_fd, to, RENAME_NOREPLACE));
+    case OS_RENAME_EXCHANGE:
+        RETRY(rc, renameat2(from_fd, from, to_fd, to,
+                            mode == OS_RENAME_EXCHANGE ? RENAME_EXCHANGE : RENAME_NOREPLACE));
         /* Some filesystems reject the flag with EINVAL. */
         if (rc && errno == EINVAL) return OS_E_NOTSUP;
         break;

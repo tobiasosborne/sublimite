@@ -11,6 +11,7 @@
 #include <string.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -531,6 +532,16 @@ static void case_dirs(void)
     OK(os_rename_at(&sub, "moved", &d, "back", OS_RENAME_REPLACE));
     CHECK(content_at(&d, "back", "AAAA"));
 
+    /* EXCHANGE: both names stay, each with the other's file. One free name
+     * is not enough. */
+    put_at(&d, "other", "O");
+    OK(os_rename_at(&d, "back", &d, "other", OS_RENAME_EXCHANGE));
+    CHECK(content_at(&d, "back", "O") && content_at(&d, "other", "AAAA"));
+    EXPECT(os_rename_at(&d, "back", &d, "free", OS_RENAME_EXCHANGE), OS_E_NOENT);
+    OK(os_rename_at(&d, "other", &d, "back", OS_RENAME_EXCHANGE));
+    OK(os_unlink_at(&d, "other"));
+    CHECK(content_at(&d, "back", "AAAA"));
+
     /* Unlink of an open file: the name goes at once (and is reusable), the
      * open handle still reads the data. */
     put_at(&d, "victim", "still here");
@@ -564,6 +575,11 @@ static void case_dirs(void)
     os_dir_close(&parent);
 
     OK(os_dir_sync(&d));
+    uint64_t space = 0;
+    OK(os_dir_space(&d, &space));
+    struct statvfs fs;
+    CHECK(statvfs(root, &fs) == 0 && space > 0 && space <= (uint64_t)fs.f_blocks * fs.f_frsize);
+    CHECK(os_dir_space(&(os_dir)OS_DIR_INIT, &space) != OS_OK);
 
     /* Anonymous file: usable, and its name is gone before the call returns. */
     os_file anon = OS_FILE_INIT;

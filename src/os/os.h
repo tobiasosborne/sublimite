@@ -211,6 +211,10 @@ typedef enum os_lock { OS_LOCK_SHARED = 1, OS_LOCK_EXCLUSIVE = 2 } os_lock;
 os_err os_file_try_lock(os_file *f, os_lock kind);
 void os_file_unlock(os_file *f);
 os_file os_file_from_fd(int fd);  /* Adopts it with its existing flags. */
+/* An empty file without a name whose bytes are memory of this machine, open
+ * for reading and writing. Every call on a file works on it; a sync has
+ * nothing to do. It goes with its last descriptor, or with the process. */
+os_err os_file_memory(os_file *out);
 
 /* A pinned directory. Renaming the directory leaves the handle on the same
  * object. The *_at calls take one name component ("." names the directory). */
@@ -224,6 +228,9 @@ void os_dir_close(os_dir *d);
 os_err os_dir_create(const char *path);
 /* Flushes completed namespace changes through fsync on the directory. */
 os_err os_dir_sync(os_dir *d);
+/* Bytes that this user may still write on the directory's filesystem, as it
+ * says; a quota or another writer can leave less. */
+os_err os_dir_space(const os_dir *d, uint64_t *bytes);
 
 enum { OS_STAT_NOFOLLOW = 1u << 0 };
 os_err os_stat_at(const os_dir *dir, const char *name, unsigned flags, os_stat *st);
@@ -236,9 +243,12 @@ os_err os_file_open_anon(os_file *out, const os_dir *dir);
 os_err os_unlink_at(const os_dir *dir, const char *name);
 
 /* Atomic rename. REPLACE leaves holders of the old target on its old
- * contents. NOREPLACE returns OS_E_EXIST if the target exists and
- * OS_E_NOTSUP if the filesystem cannot provide atomic exclusion. */
-typedef enum os_rename_mode { OS_RENAME_REPLACE = 1, OS_RENAME_NOREPLACE = 2 } os_rename_mode;
+ * contents. NOREPLACE returns OS_E_EXIST if the target exists. EXCHANGE gives
+ * two existing names each other's file. These two return OS_E_NOTSUP if the
+ * filesystem cannot do it in one step. */
+typedef enum os_rename_mode {
+    OS_RENAME_REPLACE = 1, OS_RENAME_NOREPLACE = 2, OS_RENAME_EXCHANGE = 3
+} os_rename_mode;
 os_err os_rename_at(const os_dir *from_dir, const char *from, const os_dir *to_dir,
                     const char *to, os_rename_mode mode);
 

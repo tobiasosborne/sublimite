@@ -1,13 +1,15 @@
 /* libFuzzer target for the journal writer (v2-0fv.28). The input is a script
  * of calls by three buffers: keys, groups, by-reference restores, sources,
  * saves, checkpoints, barriers, mail, torn writes, a full worker pool and a
- * failed sync, in any order the header allows. A plain byte array per buffer
+ * failed sync, and the moves of the image into memory and back (v2-a9c), in
+ * any order the header allows. A plain byte array per buffer
  * says what the text is. After a torn write and at the end, the landed reader
  * replays the image, and every origin it offers must lead to that text:
  *   - what was reported VISIBLE is there, what is held or aborted is not;
  *   - a checkpoint, a BASE and a finished save all agree with the commands;
  *   - the image is a valid prefix whatever interleaving wrote it.
- * The image is a memfd: runs write no byte to a disk (A36). */
+ * Every image is a memfd, also those with a name on the disk: runs write no
+ * byte to a disk (A36). */
 #include "../tests/journal_fixture.h"
 
 #include <sys/mman.h>
@@ -44,6 +46,53 @@ work_handle __wrap_work_submit(work_pool *p, work_job job)
     bool refuse = refuse_submit;
     refuse_submit = false;
     return refuse ? (work_handle){0, 0} : __real_work_submit(p, job);
+}
+
+/* The disk of a switch: a new file is a memfd, and its names are only said to
+ * change. Every candidate made here comes to serve before anyone looks. */
+static int newest = -1;
+static unsigned candidates;
+static void made(const os_file *f)
+{
+    if (newest >= 0) close(newest);
+    newest = fcntl(f->fd, F_DUPFD_CLOEXEC, 0);
+    REQUIRE(newest >= 0);
+    candidates++;
+}
+os_err __real_os_file_memory(os_file *out);
+os_err __wrap_os_file_memory(os_file *out)
+{
+    os_err e = __real_os_file_memory(out);
+    REQUIRE(e == OS_OK);
+    made(out);
+    return e;
+}
+os_err __wrap_os_file_open_at(os_file *out, const os_dir *dir, const char *name, unsigned flags)
+{
+    (void)dir;
+    REQUIRE((flags & OS_OPEN_CREATE) && !strcmp(name, "journal.new"));
+    return __wrap_os_file_memory(out);
+}
+os_err __wrap_os_rename_at(const os_dir *a, const char *from, const os_dir *b, const char *to, os_rename_mode m)
+{
+    (void)a, (void)b;
+    REQUIRE(m == OS_RENAME_REPLACE && !strcmp(from, "journal.new") && !strcmp(to, "journal"));
+    return OS_OK;
+}
+os_err __wrap_os_stat_at(const os_dir *dir, const char *name, unsigned flags, os_stat *st)
+{
+    (void)dir, (void)name, (void)flags, (void)st;
+    return OS_E_NOENT;
+}
+os_err __wrap_os_unlink_at(const os_dir *dir, const char *name)
+{
+    (void)dir, (void)name;
+    return OS_E_NOENT;
+}
+os_err __wrap_os_dir_sync(os_dir *d)
+{
+    (void)d;
+    return OS_OK;
 }
 
 /* ---- the model ---- */
@@ -121,7 +170,7 @@ static void judge(void)
 {
     static text got;
     image im;
-    image_read(&im, r.fd);
+    image_read(&im, newest >= 0 ? newest : r.fd);
     if (journal_state(r.j) != JOURNAL_GAP)
         REQUIRE(im.err == JOURNAL_CODEC_OK && im.plan.prefix.valid_bytes == im.size);
     for (size_t i = 0; i < OWNERS; i++) {
@@ -435,9 +484,26 @@ static void barrier(const buffer *b)
     if (through.file_end && journal_sync(r.j, b->cut, through, &q) == JOURNAL_OK) keep(q);
 }
 
+/* A switch is driven to its end: nothing here fails for good but the sync. A
+ * record torn once more is held and not a switch; a checkpoint's can tear in the
+ * very turn that ends one. */
 static void mend(void)
 {
-    if (journal_reconcile(r.j) != JOURNAL_WAIT) before_of = NULL;
+    journal_err e;
+    unsigned was = candidates;
+    while ((e = journal_reconcile(r.j)) == JOURNAL_WAIT && journal_state(r.j) != JOURNAL_GAP) rig_turn(&r);
+    if (e != JOURNAL_WAIT || candidates != was) before_of = NULL; /* a new image has the held record */
+}
+static void move(void)
+{
+    bool back = journal_in_memory(r.j);
+    journal_err e;
+    do {
+        e = back ? journal_to_disk(r.j, 0) : journal_to_memory(r.j);
+        if (e == JOURNAL_WAIT) rig_turn(&r);
+    } while (e == JOURNAL_WAIT);
+    REQUIRE(e == JOURNAL_OK && journal_in_memory(r.j) == !back);
+    before_of = NULL;
 }
 
 static void step(uint8_t op, uint8_t arg)
@@ -462,6 +528,7 @@ static void step(uint8_t op, uint8_t arg)
     case 15:
         if (arg % 8 == 0) refuse_submit = true;
         else if (arg == 255) fail_sync = true;
+        else if (arg % 8 == 1) move();
         else for (int i = 0; i < 8; i++) rig_turn(&r);
         break;
     }
@@ -479,6 +546,10 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     /* (G) 256 calls reach every pair of states; more only slows a run. */
     if (size < 1 || size > 513) return 0;
     rig_open_fd(&r, pool, memfd_create("journal", MFD_CLOEXEC), limits[data[0] % 4]);
+    os_dir here;
+    REQUIRE(os_dir_open(&here, ".") == OS_OK);
+    journal_writer_name(r.j, &here, "journal", (os_identity){0});
+    newest = -1;
     tear = 0;
     refuse_submit = false;
     fail_sync = false;
@@ -501,6 +572,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     }
     tear = 0;
     refuse_submit = false;
+    fail_sync = false;
     mend();
     for (size_t i = 0; i < OWNERS; i++) {
         if (buffers[i].command) journal_command_abort(buffers[i].command);
@@ -510,5 +582,6 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     judge();
     for (size_t i = 0; i < live_count; i++) journal_request_release(live[i]);
     rig_close(&r);
+    if (newest >= 0) close(newest);
     return 0;
 }

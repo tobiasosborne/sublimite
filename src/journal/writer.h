@@ -13,11 +13,15 @@ uint32_t journal_crc32c_extend(uint32_t crc, const uint8_t *data, size_t len);
  * full mailbox is repeated, not the work. */
 typedef enum job_phase { JOB_RUN, JOB_DELIVER } job_phase;
 
+/* Where the image that serves is: under its name, or without one in memory
+ * (v2-a9c). */
+typedef enum image_place { IMAGE_ON_DISK, IMAGE_IN_MEMORY } image_place;
+
 /* An image certified through file_end, whose last non-PAD record is sequence
  * (0: none). The high-waters cover every key and buffer id the image
  * mentions. byte_limit is the largest file end the writer may promise to any
- * producer: at most INT64_MAX (P: the signed file offset of pwrite). Rotation
- * passes its budget here. */
+ * producer: at most INT64_MAX (P: the signed file offset of pwrite). A rotated
+ * image gets as much again after its last record. */
 typedef struct journal_writer_start {
     uint64_t generation_high_water, buffer_high_water;
     uint64_t sequence, file_end, byte_limit;
@@ -41,7 +45,8 @@ typedef struct source {
  * right after PREPARED: GENERATION, then the terminal, are still to come. */
 typedef struct journal_known_owner {
     uint64_t id, origin_key;
-    journal_position boundary;      /* file_end 0: no text yet */
+    journal_position boundary;      /* file_end 0: no command yet */
+    bool text;                      /* the image says what its text is */
 } journal_known_owner;
 typedef struct journal_known_save {
     uint64_t owner, token, key, sequence;
@@ -64,14 +69,19 @@ typedef struct journal_known {
  * only. JOURNAL_IO when the descriptor cannot be identified. */
 journal_err journal_writer_new(journal **out, work_pool *pool);
 journal_err journal_writer_restore(journal *j, const journal_writer_start *start, const journal_known *known);
-journal_err journal_writer_adopt(journal *j, os_file *image);
+journal_err journal_writer_adopt(journal *j, os_file *image, image_place place);
+/* Takes over *dir, where the adopted image has the name leaf. Without it the
+ * writer cannot put another image in its place: a lost writeback stays. For an
+ * image in memory, whole is the file it was read from, if it holds everything
+ * that one did; zero: no such file. */
+void journal_writer_name(journal *j, os_dir *dir, const char *leaf, os_identity whole);
 
 /* The three steps for an image without a session. Takes over *image on OK. */
 journal_err journal_writer_open(journal **out, os_file *image,
                                 const journal_writer_start *start, work_pool *pool);
 
 /* journal_recover with the byte_limit above. The public call has no limit but
- * the file offset space; rotation will pass its budget here. */
+ * the file offset space. */
 journal_err journal_recover_within(journal **out, const char *path, work_pool *pool, piece_reserve *reserve,
                                    uint64_t byte_limit, journal_request **recovery);
 

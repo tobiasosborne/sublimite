@@ -962,9 +962,7 @@ size_t journal_plan_workspace_size(size_t records, size_t buffers,
                                    size_t keys, size_t tokens);
 
 /* ---- Runtime (signed: docs/decisions/wave1-journal-wire-amendment.md, with
- * L5 errata 2, 5 and 8 of wave1-app-spec.md and A37 of wave0-plan-amendments.md) --
- * journal_rotate (L2-2b-3) has no definition yet, so a caller that arrives
- * before it fails at link.
+ * L5 errata 2, 5, 8 and 9 of wave1-app-spec.md and A37 of wave0-plan-amendments.md)
  */
 typedef struct journal journal;
 typedef struct journal_command journal_command;
@@ -982,7 +980,8 @@ typedef struct journal_request journal_request;
  * through completion and retirement. Diagnostics preserve the native OS failure.
  *
  * OK means this call succeeded. WAIT means service or a dependency must
- * progress. SUPERSEDED identifies a retired checkpoint request. LIMIT
+ * progress. SUPERSEDED identifies a retired checkpoint request or a
+ * rotation that newer records overtook. LIMIT
  * covers checked capacity/sequence exhaustion, NOMEM a refused storage
  * claim, SOURCE failed validation, DAMAGED preserved recovery evidence,
  * and IO a storage failure. Accepted asynchronous operations return OK
@@ -1099,6 +1098,16 @@ typedef struct journal_recovery_item {
 } journal_recovery_item;
 journal_err journal_recover(journal **out, const char *path, work_pool *pool,
                             piece_reserve *reserve, journal_request **recovery);
+/* The same start for an image that journal_recover could not use (IO): it only
+ * reads what is on the disk, and the writer serves from memory from the first
+ * record on (journal_to_memory). What the image holds is delivered as always,
+ * open saves included. An image that is damaged, or not readable to its end,
+ * gives what is whole in front, and one DAMAGED evidence with the journal's
+ * own path: it stays there as it is. Size 0 if nothing of it can be read; the
+ * session then begins empty. Copies set aside earlier are left to the next
+ * start on the disk. NOMEM is the refusal that remains. */
+journal_err journal_recover_to_memory(journal **out, const char *path, work_pool *pool,
+                                      piece_reserve *reserve, journal_request **recovery);
 bool journal_recovery_checking(const journal_request *recovery, journal_checking *out);
 bool journal_recovery_next(journal_request *recovery, journal_recovery_item *out);
 /* Close returns WAIT and preserves the writer while any request lives,
@@ -1306,6 +1315,30 @@ journal_err journal_checkpoint_request(journal *j, uint64_t owner,
                                       piece_validate_fn validate, void *ctx,
                                       journal_request **out);
 
+/* Whole-text/delta split at the v1 parity pin. Reduce only if one such
+ * framed checkpoint plus the stated margin exceeds the rotation budget.
+ * (G) Pin: FILE_PREFIX_MAX, 1 MiB, of v1's src/file/file.h: up to that size
+ * v1 journals a text whole, above it by reference (checkpoint.c).
+ * (P) Framed: 1,048,576 B in 259 literals of at most 4,056 B with 40 B of
+ * frame each, and 132 B for BEGIN, descriptor and COMMIT: 1,059,068 B, 1.6 %
+ * of JOURNAL_ROTATION_BUDGET. The margin is that 63 of them fit into one
+ * budget, so the size is not reduced.
+ *
+ * After the first acknowledged edit whose published text length is at most
+ * JOURNAL_SELF_CONTAINED_LIMIT and whose recovery still depends on a source,
+ * the session retains its validated snapshot, IDs and intended TARGET. After
+ * submit request an ordinary by-value checkpoint and sync through its visible
+ * COMMIT. Secure an independent suffix from BEGIN, including Undo between
+ * literal records. For a restart-resolvable ORIGINAL, settle any provisional
+ * reference to its key and publish its monotone VALUE_ONLY redeclaration
+ * before BEGIN. ADD and materialized private bytes emit literals. If edits
+ * advanced the boundary, take the current matching snapshot and IDs at BEGIN.
+ * Recheck eligibility and source on change. Retain the protection obligation
+ * on a refused claim and retry on progress. A newer qualifying boundary can
+ * satisfy it. First becoming small on a later ACK qualifies. Use the existing
+ * checkpoint slot. The edit ACK does not wait for this covering sync. */
+#define JOURNAL_SELF_CONTAINED_LIMIT UINT64_C(1048576)
+
 /* A receipt is for one sealed image and the absolute end actually
  * submitted on its held file descriptor. sync requests durability at
  * least through a position returned by the writer. Seal the current
@@ -1372,6 +1405,11 @@ void journal_request_release(journal_request *request);
  * recovery in progress, pending parent barrier, then healthy. Clearing
  * one obligation reveals any remaining obligation. A stale completion
  * never clears a newer failure.
+ *
+ * After a LIMIT that rotation cannot cure, because a cutoff or command is
+ * open or the last rotation ended with SOURCE, reconcile raises the limit by
+ * the room for the refused claim; the next ordinary rotation makes the image
+ * small. A disk that is full is not this case: its record is a gap.
  */
 typedef enum journal_condition {
     JOURNAL_RECOVERING, JOURNAL_HEALTHY, JOURNAL_GAP, JOURNAL_WRITEBACK_LOST,
@@ -1379,6 +1417,48 @@ typedef enum journal_condition {
 } journal_condition;
 journal_condition journal_state(const journal *j);
 journal_err journal_reconcile(journal *j);
+
+/* The disk refuses the image: go on without it (A40, v2-a9c). A worker copies
+ * the image, with the frame it may miss, into memory, and the writer serves
+ * from there, healthy. Positions, tokens, commands and requests go on; the
+ * held record is published once and every waiting barrier is answered.
+ *
+ * The file under the journal's name stays as it is, not one byte written. It
+ * is a true earlier state of every text, and what a kill leaves. So while
+ * journal_in_memory is true, DURABLE means only that the record is in memory.
+ *
+ * Call it again like reconcile until it says OK: the image is in memory. WAIT:
+ * under way, or a worker still has the named image, or recovery is not over.
+ * NOMEM, IO (the image does not read back): reported once, the journal is as it
+ * was, and the next call tries again. In memory journal_reconcile repairs in
+ * memory, and a LIMIT gives way with nothing open too, since no rotation comes.
+ */
+journal_err journal_to_memory(journal *j);
+bool journal_in_memory(const journal *j);
+
+/* The way back: a worker copies the image out of memory beside the journal,
+ * the UI gives it the journal's name, and a worker syncs the directory. What
+ * was typed meanwhile is in it, and everything goes on as after the way in.
+ * Call it again until it does not say WAIT; typing waits as long.
+ *
+ * OK: the image is on the disk, and DURABLE means that again. Whatever else
+ * it says it says once, and the next call tries again. LIMIT: the disk has no
+ * room for the image and spare bytes more, and nothing was written. NOMEM: no
+ * memory for the attempt. IO: is journal_in_memory still true, then nothing has
+ * changed, but the whole image may have been written for it, so leave time
+ * before the next call. Is it false, then only the directory does not sync:
+ * typing waits until a call says OK or journal_to_memory has moved the image.
+ *
+ * The file under the name is replaced only if this session has taken over all
+ * it holds. Any other one gets a name of its own beside the journal, in the
+ * step that gives the image its name (journal_kept_aside). DAMAGED: that cannot
+ * be done, or the journal has no directory. There is no way back in this
+ * session then, and every later call says so.
+ */
+journal_err journal_to_disk(journal *j, uint64_t spare);
+/* The name, in the journal's directory, that a file under the journal's name
+ * got on the way back, for the user to be told. NULL: none had to. */
+const char *journal_kept_aside(const journal *j);
 
 /* The shared dispatcher routes immutable messages here, including stale
  * ones requiring retirement. Each turn serves input first, then advances
@@ -1418,8 +1498,55 @@ bool journal_runnable(const journal *j);
  * credits its sealed position after the parent barrier. WAIT at admission
  * leaves the compaction with the session to retry. Reconciliation of writeback loss
  * while ACKs are suspended is exceptional recovery. A routine save,
- * cancellation, Keep or conflict never requests an image switch.
+ * cancellation, Keep or conflict never requests an image switch. While the
+ * image is in memory there is nothing to compact on the disk: SUPERSEDED at
+ * admission, and growth is no reason either.
+ *
+ * The request ends OK and DURABLE, or the old image stays, whole and in use:
+ *   SUPERSEDED  records or barriers were admitted meanwhile, or a file changed.
+ *   SOURCE      one buffer cannot be carried over, because its text depends on
+ *               a file that does not prove itself as recorded. If the text can
+ *               be read without the file, ask for a checkpoint of it by value
+ *               and rotate again.
+ *   IO, NOMEM   the new image could not be made.
+ * Rotate again only when something changed: the file is proven again, a
+ * checkpoint of the buffer landed, TABS leaves the buffer out, or, after
+ * SUPERSEDED, typing went quiet.
+ *
+ * A rotation is due when the image has grown by JOURNAL_ROTATION_BUDGET since
+ * the last one that ended OK, counted from its size right after it. A start
+ * does not know that size and counts from 0. Results report the size as
+ * position.file_end. After SOURCE or SUPERSEDED growth alone is no reason.
+ *
+ * What a rotation leaves behind: saves (their file is declared again under
+ * its key and is the buffer's BASE), buffers that the newest TABS leaves out,
+ * and declarations that no carried record needs. So afterwards SOURCE from journal_append means that the key is
+ * forgotten: ask journal_source_key again. A command, a capture or a control
+ * for a buffer left behind gets SOURCE until a BASE or a checkpoint gives it a
+ * text. A saved file longer than its prefix keeps no CRC of its whole content:
+ * if its ctime moves later, recovery cannot tell why (journal_recover).
+ *
+ * The exception to section 6: this declaration may differ from the older
+ * image's in mtime and ctime, if the file is proven. Proven means that its
+ * identity matches strictly, or that its whole content was read through one
+ * descriptor, matched a whole-content witness of the old image, and was
+ * observed the same before and after. A stat alone never brings new times in.
+ *
+ * rotation_blocked: true after SOURCE, and out names the buffer and the file.
+ * path_len 0 means that no single file is to blame. path is not terminated and
+ * borrows the request through its release. False for every other request, also
+ * while it runs; out is untouched.
  */
+/* (G) v1's log budget at the parity pin (journal.h there: "default 64 MiB log
+ * budget; checkpoint adds its size"). A trigger for the session and no limit:
+ * no record is refused because of it. */
+#define JOURNAL_ROTATION_BUDGET ((uint64_t)64 << 20)
 journal_err journal_rotate(journal *j, journal_request **out);
+typedef struct journal_blocked {
+    uint64_t owner;
+    const uint8_t *path;
+    size_t path_len;
+} journal_blocked;
+bool journal_rotation_blocked(const journal_request *rotation, journal_blocked *out);
 
 #endif

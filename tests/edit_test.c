@@ -836,10 +836,9 @@ static void t_lost(void)
         quiescent(f.j);
         ECHECK(edit_select(f.edit, (edit_selection_state){.active = {1, 1}}) == EDIT_OK);
         ECHECK(edit_replace(f.edit, EDIT_TYPE, (edit_splice){0, 0, key, 1}, 0) == EDIT_SUSPENDED);
-        if (ej_fresh_image(f.j)) {
-            if (undo) replay(f.edit, UNDO_REPLAY_UNDO);
-            else retry_compound(&f);
-        }
+        ECHECK(ej_fresh_image(f.j));
+        if (undo) replay(f.edit, UNDO_REPLAY_UNDO);
+        else retry_compound(&f);
         ef_close(&f);
     }
 }
@@ -969,10 +968,12 @@ static void t_trace(void)
 
 static void t_fence(void)
 {
-    for (size_t grouped = 0; grouped <= 1; grouped++) {
+    for (size_t grouped = 0; grouped <= 1; grouped++)
+    for (size_t lost = 0; lost <= 1; lost++) { /* the writeback, while the final record is torn */
         edit_fixture f;
         ef_open(&f, seed, 2, undo_default_cap_bytes(), small_journal());
         edit_boundary old = boundary(f.edit, EDIT_IDLE);
+        if (lost) ej_doomed(f.j);
         ej_short(f.j, grouped ? JOURNAL_REC_COMMAND_COMMIT : JOURNAL_REC_INSERT);
         edit_result r = grouped ? apply_compound(f.edit) :
             edit_replace(f.edit, EDIT_TYPE, (edit_splice){0, 0, key, 1}, 0);
@@ -982,6 +983,12 @@ static void t_fence(void)
         ECHECK(edit_continue(f.edit, 0) == EDIT_SUSPENDED);
         journal_text(f.j, seed, 2, seed, 2);
         ECHECK(ej_info(f.j).finals == 1 && ej_info(f.j).requests == 1);
+        if (lost) {
+            ej_health(f.j, JOURNAL_WRITEBACK_LOST);
+            ECHECK(edit_continue(f.edit, 0) == EDIT_SUSPENDED);
+            unchanged(f.edit, old, EDIT_FINAL_PENDING);
+            ECHECK(ej_fresh_image(f.j));
+        }
         ECHECK(journal_reconcile(f.j) == JOURNAL_OK);
         ECHECK(edit_continue(f.edit, 0) == EDIT_OK);
         edit_change change = ef_submit(f.edit);
