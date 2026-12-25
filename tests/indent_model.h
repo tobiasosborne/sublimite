@@ -271,15 +271,10 @@ static size_t model_trailing(const uint8_t *p, uint64_t n, uint64_t lo, uint64_t
     return count;
 }
 
-static uint64_t model_gcd(uint64_t a, uint64_t b)
-{
-    while (b) { uint64_t r = a % b; a = b; b = r; }
-    return a;
-}
-
 static indent_style model_detect(const uint8_t *p, uint64_t n)
 {
-    uint64_t m = n > INDENT_PREFIX_BYTES ? INDENT_PREFIX_BYTES : n, tabs = 0, spaces = 0, g = 0, crlf = 0, lf = 0;
+    uint64_t m = n > INDENT_PREFIX_BYTES ? INDENT_PREFIX_BYTES : n, tabs = 0, spaces = 0, crlf = 0, lf = 0;
+    uint64_t changes[INDENT_MAX_WIDTH + 1] = {0}, before = UINT64_MAX, width = INDENT_DEFAULT_WIDTH, most = 0;
     for (uint64_t i = 0; i < m; i++)
         if (p[i] == '\n') {
             if (i > 0 && p[i - 1] == '\r') crlf++;
@@ -296,12 +291,19 @@ static indent_style model_detect(const uint8_t *p, uint64_t n)
         for (uint64_t i = s; i < e; i++) solid = solid || !(model_ws(p[i]) || p[i] == '\r');
         if (lead && solid) {
             if (tab) tabs++;
-            else { spaces++; g = model_gcd(g, lead); }
+            else spaces++;
+        }
+        if (solid && !tab) {
+            uint64_t d = before == UINT64_MAX ? 0 : lead > before ? lead - before : before - lead;
+            if (d >= 2 && d <= INDENT_MAX_WIDTH) changes[d]++;
+            before = lead;
         }
         s = e + 1;
     }
+    for (uint64_t d = 2; d <= INDENT_MAX_WIDTH; d++)
+        if (changes[d] > most) { most = changes[d]; width = d; }
     return (indent_style){tabs > spaces ? INDENT_TABS : INDENT_SPACES, crlf > lf ? INDENT_CRLF : INDENT_LF,
-                          (uint8_t)(g >= 1 && g <= INDENT_MAX_WIDTH ? g : INDENT_DEFAULT_WIDTH)};
+                          (uint8_t)width};
 }
 
 #endif

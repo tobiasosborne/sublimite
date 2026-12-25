@@ -249,17 +249,12 @@ size_t indent_trailing_ws(const indent_text *t, uint64_t lo, uint64_t hi, indent
  * other than SP/TAB/CR was seen. */
 typedef enum phase { PHASE_LEAD, PHASE_BLANK, PHASE_BODY } phase;
 
-typedef struct votes { uint64_t tabs, spaces, gcd, crlf, lf; } votes;
-
-static uint64_t gcd(uint64_t a, uint64_t b)
-{
-    while (b) {
-        uint64_t r = a % b;
-        a = b;
-        b = r;
-    }
-    return a;
-}
+/* before is the indentation of the last line that counted for the width, or
+ * UINT64_MAX; change[d] counts the steps of d spaces from one to the next. */
+typedef struct votes {
+    uint64_t tabs, spaces, crlf, lf, before;
+    uint32_t change[INDENT_MAX_WIDTH + 1]; /* at most a step a byte of the prefix */
+} votes;
 
 static void vote(votes *v, phase ph, uint64_t lead, indent_kind kind)
 {
@@ -268,17 +263,35 @@ static void vote(votes *v, phase ph, uint64_t lead, indent_kind kind)
     case PHASE_BLANK: return;
     case PHASE_BODY: break;
     }
-    if (!lead) return;
     switch (kind) {
-    case INDENT_TABS: v->tabs++; break;
-    case INDENT_SPACES: v->spaces++; v->gcd = gcd(v->gcd, lead); break;
+    case INDENT_TABS: v->tabs++; return;
+    case INDENT_SPACES: break;
     }
+    if (lead) v->spaces++;
+    if (v->before != UINT64_MAX) {
+        uint64_t d = lead > v->before ? lead - v->before : v->before - lead;
+        if (d <= INDENT_MAX_WIDTH) v->change[d]++;
+    }
+    v->before = lead;
+}
+
+/* The most frequent step from 2 up; the smaller of two equals. */
+static uint8_t step_width(const votes *v)
+{
+    uint8_t width = INDENT_DEFAULT_WIDTH;
+    uint32_t most = 0;
+    for (uint8_t d = 2; d <= INDENT_MAX_WIDTH; d++)
+        if (v->change[d] > most) {
+            most = v->change[d];
+            width = d;
+        }
+    return width;
 }
 
 indent_style indent_detect(const indent_text *t)
 {
     uint64_t end = t->length > INDENT_PREFIX_BYTES ? INDENT_PREFIX_BYTES : t->length;
-    votes v = {0, 0, 0, 0, 0};
+    votes v = {.before = UINT64_MAX};
     /* The current line: its phase, the length of its leading SP/TAB run and
      * whether that run holds a tab; prev is the byte before the current one. */
     phase ph = PHASE_LEAD;
@@ -315,7 +328,6 @@ indent_style indent_detect(const indent_text *t)
             }
         }
     if (end == t->length) vote(&v, ph, lead, kind); /* the final line is complete */
-    uint64_t width = v.gcd >= 1 && v.gcd <= INDENT_MAX_WIDTH ? v.gcd : INDENT_DEFAULT_WIDTH;
     return (indent_style){v.tabs > v.spaces ? INDENT_TABS : INDENT_SPACES,
-                          v.crlf > v.lf ? INDENT_CRLF : INDENT_LF, (uint8_t)width};
+                          v.crlf > v.lf ? INDENT_CRLF : INDENT_LF, step_width(&v)};
 }
