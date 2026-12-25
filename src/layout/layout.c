@@ -353,17 +353,17 @@ static bool mapped(const layout *l)
 
 /* Return a validated slice covering point. The worker's slot is adopted
  * only after the acquire observation of physical completion. */
-static size_t window(layout *l, uint64_t point, size_t *credit, const uint8_t **p)
+static bool window(layout *l, uint64_t point, size_t *credit, viewport_evidence *e)
 {
     if (!*credit || point >= l->length)
-        return 0;
+        return false;
     if (mapped(l)) {
         uint64_t off = point - point % READER_BYTES;
         size_t len = (size_t)minimum(READER_BYTES, l->length - off);
         if (!read_async(l, READ_BYTES, off, len))
-            return 0;
-        *p = l->job.bytes + (point - off);
-        return len - (size_t)(point - off);
+            return false;
+        *e = (viewport_evidence){.bytes = l->job.bytes, .off = off, .len = len};
+        return true;
     }
     if (point < l->resident_off || point - l->resident_off >= l->resident_length) {
         size_t len = (size_t)minimum(*credit, READER_BYTES);
@@ -371,23 +371,23 @@ static size_t window(layout *l, uint64_t point, size_t *credit, const uint8_t **
         len = (size_t)minimum(len, l->length - off);
         l->error = copy_extent(l->input.source, off, len, l->resident, NULL);
         if (l->error != LAYOUT_READY)
-            return 0;
+            return false;
         l->resident_off = off;
         l->resident_length = len;
         METER(l, copied_bytes, len);
         *credit -= len;
     }
-    *p = l->resident + (point - l->resident_off);
-    return l->resident_length - (size_t)(point - l->resident_off);
+    *e = (viewport_evidence){.bytes = l->resident, .off = l->resident_off, .len = l->resident_length};
+    return true;
 }
 
 static bool read_byte(layout *l, uint64_t at, size_t *credit, uint8_t *out)
 {
-    const uint8_t *p;
-    if (!window(l, at, credit, &p) || !*credit)
+    viewport_evidence e;
+    if (!window(l, at, credit, &e) || !*credit)
         return false;
     --*credit;
-    *out = *p;
+    *out = e.bytes[at - e.off];
     METER(l, raw_bytes, 1);
     return true;
 }
@@ -979,15 +979,17 @@ static viewport_progress provider(void *ctx, const viewport_request *q, size_t *
     case VP_ROW: case VP_COLUMN:
         return row_query(l, q, credit, e);
     case VP_WINDOW: {
-        const uint8_t *bytes;
         uint64_t point = q->as.window.byte;
-        size_t n = window(l, point, credit, &bytes);
-        n = (size_t)minimum(n, *credit);
-        if (!n)
+        if (!window(l, point, credit, e) || !*credit)
             return VP_MORE;
-        *credit -= n;
-        METER(l, window_bytes, n);
-        *e = (viewport_evidence){.bytes = bytes, .off = point, .len = n};
+        size_t len = (size_t)minimum(e->len, *credit);
+        size_t at = (size_t)(point - e->off);
+        size_t start = (size_t)minimum(at - at % len, e->len - len);
+        e->bytes += start;
+        e->off += start;
+        e->len = len;
+        *credit -= len;
+        METER(l, window_bytes, len);
         return VP_DONE;
     }
     case VP_LOGICAL_RANK: case VP_LOGICAL_START: {
