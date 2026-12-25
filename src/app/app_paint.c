@@ -625,8 +625,10 @@ static void draw_status(app_paint *p, picture *pic)
     /* Keep a name cell and, when needed, its modified mark. Give each
      * following field a separating cell and fit their text independently. */
     uint32_t mark = s->modified && cols > 1, room = cols - 1 - mark;
-    uint32_t n_notice = room > 3 ? min32((uint32_t)strlen(notice), room - 3) : 0;
-    pic->whole_message = !s->message || n_notice == strlen(notice);
+    uint32_t most = room > 3 ? room - 3 : 0;
+    pic->whole_message = !s->message || strlen(notice) <= most;
+    if (!pic->whole_message && s->narrow) notice = s->narrow;
+    uint32_t n_notice = min32((uint32_t)strlen(notice), most);
     room -= n_notice ? n_notice + 1 : 0;
     uint32_t n_pos = room > 1 ? min32((uint32_t)position_len, room - 1) : 0;
     uint32_t notice_at = cols - n_notice;

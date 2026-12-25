@@ -305,13 +305,14 @@ static bool inked(const picture *p, int row, int col)
 #define ASK_PROTECTED "Write-protected. Ctrl+Enter replaces it"
 #define ASK_BOTH "Changed on disk and write-protected. Ctrl+Enter replaces it"
 #define ASK_DISCARD "Unsaved changes. Ctrl+Enter discards them and closes, Ctrl+S saves"
+#define WIDEN "Widen the window to answer"
 #define NEWS_AGAIN "Changed on disk again, nothing replaced. Ctrl+S asks again"
 #define NEWS_CHANGED "Changed on disk, nothing replaced. Ctrl+S asks again"
 #define NEWS_PROTECTED "Now write-protected, nothing replaced. Ctrl+S asks again"
 #define NEWS_DELETED "Deleted on disk, nothing written. Ctrl+S asks again"
 #define NEWS_NO_FILE "No longer a regular file, nothing replaced"
 static const char *const says_what[] = { "Saved", "Not saved: ", ASK_REPLACE, ASK_DISCARD, ASK_PROTECTED, ASK_BOTH,
-                                         NEWS_AGAIN, NEWS_CHANGED, NEWS_PROTECTED, NEWS_DELETED, NEWS_NO_FILE,
+                                         WIDEN, NEWS_AGAIN, NEWS_CHANGED, NEWS_PROTECTED, NEWS_DELETED, NEWS_NO_FILE,
                                          "Font size 12 pt", "Font size 11 pt", "font size 11 pt" };
 #define FIRST_SAID 1    /* the row of the first */
 static const char *const ask_replace = ASK_REPLACE, *const ask_protected = ASK_PROTECTED,
@@ -1685,7 +1686,7 @@ static void measure(void)
 static int whole_cells(const char *message) { return (int)strlen(message) + 5; }
 
 /* The question keeps its place when the window is narrow: name and position
- * give way first, and then its end. */
+ * give way first. Where it does not fit, the row says what to do instead. */
 static void narrow_question(void)
 {
     enum { NARROW = 48 };       /* (G) cells: under half a line of 100 */
@@ -1705,9 +1706,12 @@ static void narrow_question(void)
         linger();
         picture p = look();
         CHECK(p.w / cell.w == cols);
-        int fits = cols - 7 < (int)strlen(ask_discard) ? cols - 7 : (int)strlen(ask_discard);
-        WAIT_FOR(says_row(said_in(ask_discard), fits));     /* the rows lose 7 cells to the gutter (P) */
-        if (cols >= whole) continue;
+        if (cols >= whole) {
+            int fits = cols - 7 < (int)strlen(ask_discard) ? cols - 7 : (int)strlen(ask_discard);
+            WAIT_FOR(says_row(said_in(ask_discard), fits)); /* the rows lose 7 cells to the gutter (P) */
+            continue;
+        }
+        WAIT_FOR(says(WIDEN));
         answer(ENTER);
         linger();
         CHECK(alive(&status));

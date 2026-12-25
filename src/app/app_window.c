@@ -1071,7 +1071,8 @@ static layout_result begin(app_window *w, app_buffer *b)
         .source = { .snapshot = at.snapshot, .validate = file_backing_validate,
                     .rank_serial = b->rank_serial },
         .previous_text = w->change_from, .change = w->change, .tabs = w->tabs,
-        .status = { .modified = unsaved(b), .message = status_message(w, b) },
+        .status = { .modified = unsaved(b), .message = status_message(w, b),
+                    .narrow = w->ask == ASK_NONE ? NULL : "Widen the window to answer" },
         .gutter_cols = w->gutter, .tab_cols = w->style.width, .margin_rows = w->margin,
         .input_first = w->input_first, .input_last = w->input_last };
     w->ink = font_async_paint_serial(w->font, w->face.version);
@@ -1180,8 +1181,11 @@ static void paint(app_window *w)
         switch (r.render) {
         case RENDER_OK:
             measure_submit(w);
-            /* bind gives a low window more rows than it has. */
-            w->shown_asks = r.whole_message && w->binding.client_height <= w->surface.pixel_h ? w->frame_asks : 0;
+            /* bind gives a low window more rows than it has. A size or map
+             * taken just before the submit is not in this frame: the next
+             * binding's counts. No test holds the window at that point. */
+            w->shown_asks = r.whole_message && !w->bind_due && w->binding.client_height <= w->surface.pixel_h
+                          ? w->frame_asks : 0;
             if (!w->shown_asks) w->asked_ns = 0;    /* it was in the picture before */
             w->lost = false;
             w->tries = 0;

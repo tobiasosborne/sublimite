@@ -371,17 +371,20 @@ static bool status_has(const char *text)
  * cell of the name, three spaces and the mark (P: draw_status). */
 static void status_whole(void)
 {
-    static const char message[] = "Unsaved. Ctrl+Enter discards";
+    static const char message[] = "Unsaved. Ctrl+Enter discards", narrow[] = "Widen the window";
     for (uint32_t mark = 0; mark < 2; ++mark) {
         for (uint32_t cols = 1; cols <= COLS; ++cols) {
             ap_fixture f;
             ap_open(&f, cols, ROWS, 8, "one");
-            f.frame.status = (app_paint_status){.modified = mark, .message = message};
+            f.frame.status = (app_paint_status){.modified = mark, .message = message, .narrow = narrow};
             app_paint_result r = ap_submit(&f);
             char row[COLS + 1] = {0};
             for (size_t i = 0; i < cols; ++i) row[i] = (char)ascii(picture[ROWS - 1][i]);
             assert(r.whole_message == (strstr(row, message) != NULL));
             assert(r.whole_message == (cols >= sizeof message - 1 + 4 + mark));
+            /* What does not fit gives its place to the other one, cut where that does not fit either. */
+            assert((strstr(row, narrow) != NULL) == (!r.whole_message && cols >= sizeof narrow - 1 + 4 + mark));
+            assert(r.whole_message || !strstr(row, "Uns"));
             ap_close(&f);
         }
     }

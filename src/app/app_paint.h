@@ -22,6 +22,7 @@ typedef struct app_paint_status {
     bool modified;
     app_paint_notice notice;
     const char *message; /* UTF-8 in place of notice, or NULL; lives as long as tabs */
+    const char *narrow; /* in place of a message that does not fit, or NULL to cut it; as message */
 } app_paint_status;
 
 typedef struct app_paint_frame {

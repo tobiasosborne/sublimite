@@ -43,8 +43,9 @@ Parts 1 and 2 are complete at commit `b0f70603`. Parts 3 to 5 (recovery, compact
 
 ## Preview (v2-g1m)
 
-* **The window is a second client of `app_buffers`.** `app_window.c` turns events into the same calls the stream makes.
-  One loop serves both. A motion is answered by the frame it causes, so input behind a motion waits for that frame.
+* **The window is a second client of `app_buffers`.** `app_window.c` turns events into the same calls the stream
+  makes. One loop serves both. A motion is answered by the layout it causes, so input behind a motion waits for that
+  layout, not for its frame.
 * **A fresh journal per run**, `preview-<clock>.journal` in v2's data directory, created exclusively. It is opened with
   `journal/writer.h`, whose header keeps it to the journal and its tests: the brief orders this exception, and
   `journal_recover` replaces it. A clean end removes the image, a crash leaves it. Nothing reads it yet, which is what
@@ -91,7 +92,8 @@ Parts 1 and 2 are complete at commit `b0f70603`. Parts 3 to 5 (recovery, compact
     a row that is too narrow.
   * The row keeps the question before the position and the name. It needs its own length and 5 cells (the name's first
     cell, the modified mark, three spaces): 71 columns for the longest, 64 for a file changed and
-    protected, 44 for the two others. Narrower, its end is cut and Ctrl+Enter does nothing.
+    protected, 44 for the two others. Narrower, the row says "Widen the window to answer"
+    in its place and Ctrl+Enter does nothing.
   * The command stream has one parent that decides, so its SAVE agrees to the mode at once. A mouse alone cannot
     discard until the prompt of step 3.
 * **A save asked for while one runs follows it**, without consent, when the first left something unsaved or failed. A
@@ -113,13 +115,14 @@ Parts 1 and 2 are complete at commit `b0f70603`. Parts 3 to 5 (recovery, compact
   dry into a ring of plat's own capacity (P: 256, one paused, one close). A full ring stops listening to plat, which
   would otherwise wake every wait. Taking nothing from the ring is no progress, so a waiting editor sleeps.
 * **No command waits for a size.** A window with less than two chrome rows and one of text is bound as if it had them,
-  and the server clips. Without a frame a motion gets no answer and everything behind it waits.
-* **What the front of the ring may wait for**, and why the end of the wait never stands behind it:
-  the surface (read ahead); the renderer's opening, a pending answer (a frame: reader's, renderer's or font's wake; after
-  3 failed bindings (G) the motion is given up); the open of the file (its worker and the journal; when the journal
-  cannot record it, keys are dropped); a healthy journal's edit (the journal's own turns). On a journal that is not
-  healthy an edit that must wait is refused, since the repair may never come. One wait has no bound: an open on a file
-  system that never answers. No text of the user exists then, but a close pressed after a letter waits with it.
+  and the server clips. Without a layout a motion gets no answer and everything behind it waits.
+* **What the front of the ring may wait for**, and why the end of the wait never stands behind it: the surface (read
+  ahead); the renderer's opening, a pending answer (a layout: the reader's wake, and the renderer's or font's before
+  it can begin; after 3 failed bindings (G) the motion is given up); the open of the file (its worker and the journal;
+  when the journal cannot record it, keys are dropped); a healthy journal's edit (the journal's own turns). On a
+  journal that is not healthy an edit that must wait is refused, since the repair may never come. One wait has no
+  bound: an open on a file system that never answers. No text of the user exists then, but a close pressed after a
+  letter waits with it.
 * **The close button works more than once.** plat latched CLOSE for the window's life (wave2-plat-spec, terminal cells),
   which assumes that a close is never refused. It is now latched until it is read.
 * **Closing has a limit of 2 s (G)** from the moment the window begins to shut, twice plat's own. Past it the memory that
