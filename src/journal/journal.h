@@ -937,7 +937,7 @@ size_t journal_plan_workspace_size(size_t records, size_t buffers,
                                    size_t keys, size_t tokens);
 
 /* ---- Runtime (signed: docs/decisions/wave1-journal-wire-amendment.md, with
- * L5 errata 2 and 8 of wave1-app-spec.md) ------------------------------------
+ * L5 errata 2 and 8 of wave1-app-spec.md and A37 of wave0-plan-amendments.md) --
  * writer.c defines the writer. journal_recover and journal_recovery_next
  * (bead L2-2b-2) and journal_rotate (L2-2b-3) have no definition yet, so a
  * caller that arrives before them fails at link.
@@ -1133,6 +1133,10 @@ void journal_command_abort(journal_command *command);
  * no allocation, source load, submission or further member to emit.
  * A final already issued survives reconciliation
  * under its original request. Command publication invokes no caller hook.
+ *
+ * member returns SOURCE for a reference whose generation is embargoed, and
+ * consumes nothing. Encode that member by value if the literal fits the
+ * claim. Otherwise abort, before the RAM commit, and begin again.
  */
 journal_request *journal_command_final(journal_command *command);
 
@@ -1150,6 +1154,16 @@ journal_request *journal_command_final(journal_command *command);
  * after definite pre-prepare failure or durable settlement, including
  * a conflict checkpoint following an already complete FINISHED. On
  * refusal leave both outputs unchanged and install no new embargo.
+ *
+ * WAIT also means that an open command refers to the displaced generation.
+ * Nothing is claimed. Retry before admitting new references to that
+ * generation, so that repeated undo cannot starve a save.
+ *
+ * The closing charge funds the declaration, the terminal (FINISHED or
+ * CANCELLED) and three barriers: PREPARED's, a conflict checkpoint's and the
+ * terminal's. From PREPARED on, whatever other producers do, the terminal and
+ * its barrier are funded. A conflict checkpoint is as large as the text and
+ * is not: it may return LIMIT.
  */
 typedef struct journal_capture_info {
     journal_position position;
@@ -1214,11 +1228,19 @@ journal_err journal_checkpoint_request(journal *j, uint64_t owner,
  * the outstanding barrier before granting durability. Failed barriers keep the previous durable watermark.
  * New-name durability additionally requires the journal-parent barrier.
  *
- * payer (A37): NULL spends free capacity only and may return LIMIT. A
- * cutoff also spends free capacity first, then its own credits, and those
- * only from PREPARED on. Its last credit serves only a sync whose through
- * covers this cutoff's appended FINISHED or CANCELLED. A position that is
- * already durable spends nothing.
+ * payer is the save this barrier serves, or NULL. Every barrier takes free
+ * capacity first. Only when there is none does it spend a credit of payer;
+ * with NULL it returns LIMIT. A cutoff's credits serve from its PREPARED on:
+ * LIMIT before that is a definite pre-prepare failure. Its last credit
+ * serves only a position that covers its own appended FINISHED or
+ * CANCELLED, so an extra conflict barrier may get LIMIT and the terminal's
+ * never does. A position that is already durable spends no seal. When one
+ * seal serves several requests, an unspent credit returns to its cutoff, or
+ * to free capacity once that cutoff is released. WAIT means that through
+ * is the empty position of a request without a result yet, whatever the
+ * writer holds. It claims nothing. Read the request's result again and sync
+ * with the position it reports. Sync only the position of a request whose
+ * status is OK: one that ended SUPERSEDED or SOURCE never gets a position.
  */
 journal_err journal_sync(journal *j, journal_cutoff *payer,
                          journal_position through, journal_request **out);

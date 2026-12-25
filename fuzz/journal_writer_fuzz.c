@@ -56,7 +56,6 @@ typedef struct buffer {
     text after;             /* the open command's private result */
     journal_cutoff *cut;
     journal_capture_info info;
-    bool used;              /* BASE opens a buffer; it does not reload one */
     unsigned step;          /* 0 captured, 1 PREPARED, 2 declared */
     uint64_t origin;
 } buffer;
@@ -66,7 +65,7 @@ static text before;         /* before_of's text without the held record */
 static buffer *before_of;
 static rig r;
 static piece_reserve *reserve;
-static journal_request *live[64];
+static journal_request *live[1024]; /* (P) 256 calls keep at most 3 each */
 static size_t live_count;
 
 static void insert_at(text *t, size_t at, const uint8_t *bytes, size_t n)
@@ -166,6 +165,9 @@ static void judge(void)
             if (key) insert_at(&got, 0, content[key].bytes, content[key].len);
             replay(&got, &im, plan, covered, want);
             rooted = true;
+            /* A reload: what is older belongs to the text before it. Anything
+             * newer has to lead to the present text. */
+            if (o->test == JOURNAL_VERIFIED_BASE) break;
         }
         if (!rooted) {
             got.len = 0;
@@ -262,7 +264,6 @@ static void type(buffer *b, uint8_t arg)
     journal_err e = journal_command_begin(r.j, b->id, (journal_member_claim){0}, JOURNAL_REC_INSERT,
                                           8 + len, &b->command);
     if (e != JOURNAL_OK) return;
-    b->used = true;
     begin_after(b);
     REQUIRE(one_text(b, arg, false));
     finish_command(b);
@@ -276,7 +277,6 @@ static void group(buffer *b, uint8_t arg)
         journal_member_claim m = {.count = n, .framed_bytes = n * 64, .largest_frame = 64};
         if (journal_command_begin(r.j, b->id, m, JOURNAL_REC_COMMAND_COMMIT, 0, &b->command) != JOURNAL_OK)
             return;
-        b->used = true;
         b->members = n;
         begin_after(b);
         return;
@@ -315,7 +315,7 @@ static journal_generation declared(uint64_t key, uint64_t inode, size_t size)
 
 static void open_source(buffer *b, uint8_t arg)
 {
-    if (b->used) return;
+    if (b->command || b->cut) return; /* a save or an open command excludes a reload */
     size_t size = arg % 4 == 3 ? SOURCE_LONG : 100u * (1u + arg % 4);
     journal_generation g = declared(0, 1 + arg % 4, size);
     journal_request *q = NULL;
@@ -337,7 +337,6 @@ static void open_source(buffer *b, uint8_t arg)
     journal_base base = {.generation_key = key, .content_id = 1};
     REQUIRE(journal_base_encode(p, sizeof p, &n, &base) == JOURNAL_CODEC_OK);
     if (!append(JOURNAL_REC_BASE, b->id, p, n)) return;
-    b->used = true;
     b->origin = key;
     applied(b, &content[key]);
 }
@@ -402,13 +401,18 @@ static void save_step(buffer *b, uint8_t arg)
         if (!healthy()) REQUIRE(journal_reconcile(r.j) == JOURNAL_OK);
         b->origin = b->info.new_key;
     }
+    /* So does its last barrier, whatever the others did (A37). */
+    journal_request *last = live[live_count - 1], *q = NULL;
+    if (healthy() && journal_request_result(last).status == JOURNAL_OK) {
+        REQUIRE(journal_sync(r.j, b->cut, journal_request_result(last).position, &q) == JOURNAL_OK);
+        keep(q);
+    }
     journal_cutoff_release(b->cut);
     b->cut = NULL;
 }
 
 static void checkpoint(buffer *b)
 {
-    b->used = true;
     piece_tree *t = NULL;
     piece_snapshot *s = NULL;
     REQUIRE(piece_open_copy(reserve, b->now.bytes, b->now.len, &t) == PIECE_OK);
@@ -420,7 +424,7 @@ static void checkpoint(buffer *b)
     piece_close(t);
 }
 
-static void barrier(void)
+static void barrier(const buffer *b)
 {
     journal_position through = {0};
     for (size_t i = 0; i < live_count; i++) {
@@ -428,7 +432,7 @@ static void barrier(void)
         if (got.status == JOURNAL_OK && got.position.file_end > through.file_end) through = got.position;
     }
     journal_request *q = NULL;
-    if (through.file_end && journal_sync(r.j, NULL, through, &q) == JOURNAL_OK) keep(q);
+    if (through.file_end && journal_sync(r.j, b->cut, through, &q) == JOURNAL_OK) keep(q);
 }
 
 static void mend(void)
@@ -450,7 +454,7 @@ static void step(uint8_t op, uint8_t arg)
     case 6: case 7: journal_service(r.j); break;
     case 8: (void)work_mailbox_drain(r.pool, fixture_route, r.j); break;
     case 9: checkpoint(b); break;
-    case 10: barrier(); break;
+    case 10: barrier(b); break;
     case 11: tear = 1 + arg; break;
     case 12: mend(); break;
     case 13: open_source(b, arg); break;
@@ -486,7 +490,6 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         b->now.len = b->after.len = 0;
         b->command = NULL;
         b->cut = NULL;
-        b->used = false;
         b->origin = 0;
     }
     unsigned judged = 0;

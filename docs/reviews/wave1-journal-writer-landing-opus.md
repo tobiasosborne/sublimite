@@ -121,3 +121,88 @@ Images of my drivers are memfds. The drivers are under `build/review/` of the re
 The full lanes and the bench (as told), a real power cut, a real full disk or EIO (all injected), files of many GiB, more
 than 64 buffers with producers, journal_recover, journal_recovery_next, journal_rotate. The corrections ran against my
 drivers only, not against the suites; the MF5 correction needs `t_close_waits` changed.
+
+# Round 2 (874dff7c; the fixes are b3c7d883..f3dec60c)
+
+## Verdict: LAND
+
+No BLOCKER, no MAJOR. MF1 to MF5 are gone. Two MINORs and one NIT, for the backlog bead.
+
+## MF1 to MF5
+
+`cx.c`, adapted to `journal_sync(j, payer, through, out)`:
+
+| | round 1 | now |
+|---|---|---|
+| MF1, two saves in a full image | B's FINISHED barrier LIMIT | OK. A draft barrier (NULL) gets LIMIT and takes no save's credit |
+| MF1, conflict path of one save | CANCELLED barrier LIMIT | PREPARED, checkpoint and CANCELLED barriers all OK |
+| MF2, capture behind a torn declaration | abort | WAIT |
+| MF3, reload under a checkpoint, with and without TARGET | old text committed as newest origin | SUPERSEDED; the reader's newest origin is the new BASE |
+| MF4, join behind a held by-reference final | joined the older instance | WAIT; after the repair a new instance |
+| MF5, close with a held key | OK, key lost | WAIT |
+
+## The credits (A37)
+
+I found no sequence that loses, doubles or misassigns the seal or the slot of a credit.
+
+- `rnd.c` now predicts every answer of `journal_sync` from its own A37 account, and compares the bytes, sequences,
+  requests, and every cutoff's seals and slots with the writer's after every call. No difference. The runs spent 2,274
+  seals and 707 slots from credits in the ASan runs, returned 511 whole seals and spent the last seal 252 times.
+- Directed cases, all right: a terminal torn and repaired with only the last credit left (OK); a position before the
+  terminal after the terminal was appended (LIMIT, the terminal then OK); a seal granted from a credit and the slot
+  refused (LIMIT, seals and reserved bytes unchanged); one PAD for requests of two payers, with and without release of
+  the head's cutoff while the barrier runs, with success and with a failed sync (only the head's credit is spent, zero
+  reserved at the end, close OK).
+- A second barrier for the same terminal, asked while the first runs, may get LIMIT. The terminal is funded by the first,
+  so A37's invariant holds.
+- A slot becomes free capacity when its request is released, while a whole seal returns to its cutoff. The two counts
+  therefore differ. The last slot is kept apart for the terminal, so this is harmless.
+
+## `journal_sync` with an empty position
+
+WAIT is right for a held record: a retry can succeed, and aborting there was wrong (A15). A caller that calls
+`journal_reconcile` and then reads its request again gets out (run). The boundary of an owner without records is not
+empty (epoch 1, end 0): its sync is OK at once. Two callers do not get out; see MINOR 1.
+
+## Could the ledger test agree with a wrong writer?
+
+Mostly not. It reads no writer state, predicts every LIMIT, and asks for the exact free bytes and one byte more. I put 20
+broken writers under it: each A37 rule, the returns, MF3, MF4, two barriers instead of three, and an over-waiting capture.
+Its default 600 seeds fail 17. The three that pass are MINOR 2. It follows the writer's answer in three places: a WAIT
+from capture when the key lies between an open command's lowest and highest reference, a checkpoint that ends SUPERSEDED
+without a cause, and the choice of the moment a sync failure counts. The first two are progress, not text.
+
+## Findings
+
+**BLOCKER:** none. **MAJOR:** none.
+
+**MINOR 1. The WAIT of an empty position has cases that never end, and the header does not say so.** An empty position
+also comes from a request that is not held: a checkpoint still running, or one that ended SUPERSEDED (run) or SOURCE. For
+an ended one `journal_sync` answers WAIT for ever while `journal_state` is healthy and `journal_reconcile` returns OK. The
+same happens to a caller that copied the position while the record was held and retries with the copy. No planned caller
+does this: it would have to ignore the request's status. Two sentences in journal.h are enough: sync only the position of
+a request whose status is OK, and after WAIT read the position from the request again.
+
+**MINOR 2. Three rules of the credits have no fixed test.** The shipped writer is right in all three (directed cases above).
+These broken writers pass `journal_ledger_test` with its default seeds, and `journal_test`:
+any sync may take the last credit once the terminal is appended; a seal from a credit goes to free capacity when the slot
+is refused; the terminal's position is not recorded when its record is held. Seeds 5605 and 6827 find the first two; seeds
+5000 to 9999 do not find the third. The sentence in the decision file that the test finds the loss of each rule of A37 is
+therefore too strong. Three short cases in journal_test.c close it.
+
+**NIT 1.** `settle` in the ledger test cannot tell a needless SUPERSEDED from a caused one. A count of uncaused ones would.
+
+## What ran
+
+All on this machine under load (load1 21 to 29 where read), all exit 0 unless said.
+
+- `journal_test` 8 runs each under ASan+UBSan and TSan; `journal_ledger_test` default seeds under both, and 5,500 other
+  seeds under ASan; `law2_journal_test` once (guard active, 0 allocations); `journal_writer_fuzz` 14,068 inputs in 46 s.
+- `rnd.c`: 14,615 images under ASan+UBSan, 2,040 under TSan. Reloads and checkpoints behind the buffer's own held record
+  are now allowed in it.
+- `check-layout` and `check_isolation.py`. I stopped `make check-lints` after two minutes, so the rest of it did not run.
+
+## Not checked
+
+The full lanes, the rest of `check-lints` and the bench (the coordinator's). The lifetime and fairness driver of round 1
+was not run again. The parts of the module that the fixes do not touch were not read again.
