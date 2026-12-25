@@ -1603,17 +1603,17 @@ static inline void s_looks_counted(void)
         (void)snprintf(what, sizeof what, "looks, hints during one %u", hints);
         TEST(what);
         to_denied(&r, &a);
-        unsigned before = atomic_load(&looks);
+        unsigned before = atomic_load(&name_looks);
         savectl_file_event(a.s);
         to_look(&r);
-        CHECK(atomic_load(&looks) == before + 1);
+        CHECK(atomic_load(&name_looks) == before + 1);
         for (unsigned i = 0; i < hints; i++) savectl_file_event(a.s);
         gate_release();
         pump(&r);
-        CHECK(atomic_load(&looks) == before + 1 + (hints > 0));
+        CHECK(atomic_load(&name_looks) == before + 1 + (hints > 0));
         CHECK(!savectl_runnable(a.s));
         for (int i = 0; i < 5; i++) one_turn(&r);
-        CHECK(atomic_load(&looks) == before + 1 + (hints > 0)); /* it does not ask itself */
+        CHECK(atomic_load(&name_looks) == before + 1 + (hints > 0)); /* it does not ask itself */
         expect(&a, SAVECTL_IDLE_CHANGED, SAVECTL_NO_SAVE, SAVECTL_CHANGED, false);
         buf_close(&r, 0);
         rig_stop(&r);

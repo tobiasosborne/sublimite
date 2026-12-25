@@ -35,7 +35,7 @@ static const char *rig_test = "?";
 static _Atomic int fault_dir_sync, fault_file_sync, fault_stat_path, fault_submit;
 typedef enum rename_fault { RENAME_OK, RENAME_REFUSED, RENAME_LOST } rename_fault;
 static _Atomic int fault_rename; /* rename_fault, once */
-static _Atomic unsigned renames, submits, looks; /* looks: a worker asked for a name */
+static _Atomic unsigned renames, submits, name_looks; /* name_looks: a worker asked for a name */
 static _Thread_local bool on_ui;
 static bool submit_waits; /* a worker so fast that its job ends within the turn */
 static bool fault_reserve; /* the UI's next reservation, once */
@@ -79,7 +79,7 @@ os_err __wrap_os_stat_path(const char *path, unsigned flags, os_stat *st);
 os_err __wrap_os_stat_path(const char *path, unsigned flags, os_stat *st)
 {
     if (!on_ui) {
-        atomic_fetch_add(&looks, 1);
+        atomic_fetch_add(&name_looks, 1);
         gate_wait(GATE_LOOK);
     }
     if (!on_ui && atomic_load(&fault_stat_path) > 0) { /* the test's own looks work */
