@@ -204,7 +204,7 @@ void __wrap_journal_request_release(journal_request *q)
 static uint8_t original[3 * JOURNAL_PAGE_BYTES];
 static edit_fixture f;
 static edit_map m;
-static uint64_t source;
+static uint64_t source_key;
 static journal_cutoff *cutoff;
 
 static bool trusted(void *ctx, const piece_backing *b) { return b->ctx == ctx; }
@@ -238,19 +238,19 @@ static void open_both(size_t bytes, size_t records)
                             .prefix_len = JOURNAL_PREFIX_BYTES,
                             .location = (const uint8_t *)"/f", .location_len = 2};
     journal_request *q;
-    REQUIRE(journal_source_key(writer.j, &g, &source, &q) == JOURNAL_OK);
+    REQUIRE(journal_source_key(writer.j, &g, &source_key, &q) == JOURNAL_OK);
     journal_request_release(q);
     uint8_t payload[16];
     size_t len;
-    REQUIRE(journal_base_encode(payload, sizeof payload, &len, &(journal_base){source, 1}) == JOURNAL_CODEC_OK);
+    REQUIRE(journal_base_encode(payload, sizeof payload, &len, &(journal_base){source_key, 1}) == JOURNAL_CODEC_OK);
     open_control(&(journal_record){JOURNAL_REC_BASE, EDIT_TEST_OWNER, payload, len});
     seen = 0;
     image_at = JOURNAL_PREAMBLE_BYTES;
     image_seq = start.sequence;
     cutoff = NULL;
     flat = ej_create(bytes ? bytes : plenty, records ? records : plenty / JOURNAL_HEADER_BYTES);
-    ej_original(flat, source, original, sizeof original);
-    em_open(&f, &m, original, sizeof original, source, writer.j, trusted);
+    ej_original(flat, source_key, original, sizeof original);
+    em_open(&f, &m, original, sizeof original, source_key, writer.j, trusted);
     same_records();
 }
 
@@ -274,7 +274,7 @@ static journal_err embargo_both(void)
 {
     if (cutoff) return JOURNAL_OK;
     journal_capture_info info;
-    journal_err a = journal_capture(writer.j, EDIT_TEST_PEER, source, 2, &info, &cutoff);
+    journal_err a = journal_capture(writer.j, EDIT_TEST_PEER, source_key, 2, &info, &cutoff);
     ECHECK(a == ej_embargo(flat));
     same_records();
     return a;

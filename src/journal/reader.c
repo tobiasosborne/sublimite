@@ -1,5 +1,5 @@
 /* Physical certification and logical indexing of a borrowed journal image. */
-#include "journal/journal.h"
+#include "journal/recover.h"
 #include "os/os.h"
 
 #include <string.h>
@@ -73,10 +73,9 @@ static uint64_t read64(const uint8_t *p)
     return read32(p) | (uint64_t)read32(p + 4) << 32;
 }
 
-/* The offset was indexed only after the full frame passed validation. */
-static journal_frame indexed_frame(const scan *s, size_t offset)
+journal_frame journal_frame_at(const uint8_t *image, size_t offset)
 {
-    const uint8_t *p = s->image + offset;
+    const uint8_t *p = image + offset;
     size_t length = read32(p + 4);
     return (journal_frame){
         .type = (journal_record_type)read32(p + 8), .sequence = read64(p + 16),
@@ -299,16 +298,18 @@ static bool index_declaration(scan *s, const journal_frame *f, journal_operation
         key->phase = KEY_ACTIVE;
     }
     if (key->declaration) {
-        journal_frame old = indexed_frame(s, key->declaration);
+        journal_frame old = journal_frame_at(s->image, key->declaration);
         /* Fixed identity and prefix witness precede flags; location follows. */
-        if (old.payload_len != f->payload_len || memcmp(payload, old.payload, 64) ||
-            memcmp(payload + 68, old.payload + 68, f->payload_len - 68) ||
-            (key->flags & ~flags)) {
+        bool same = old.payload_len == f->payload_len && !memcmp(payload, old.payload, 64) &&
+                    !memcmp(payload + 68, old.payload + 68, f->payload_len - 68);
+        /* A staged one served nobody yet, so a newer one takes its place. */
+        if ((!same && key->phase != KEY_STAGED) || (key->flags & ~flags)) {
             op->use = JOURNAL_UNRESOLVED;
             return true;
         }
-        op->declaration = key->declaration;
-    } else {
+        if (same) op->declaration = key->declaration;
+    }
+    if (!op->declaration) {
         key->declaration = op->final;
         key->size = read64(payload + 32);
     }
@@ -343,7 +344,7 @@ static bool snapshot_matches_base(scan *s, uint64_t owner,
     if (!p->snapshot_sequence) return true;
     const indexed_operation *at = lookup(&s->finals, p->snapshot_sequence, 0);
     if (!at || at->type != JOURNAL_REC_BASE || at->plan.owner != owner) return true;
-    journal_frame frame = indexed_frame(s, at->plan.final);
+    journal_frame frame = journal_frame_at(s->image, at->plan.final);
     if (p->saved_content_id != read64(frame.payload + 8)) return false;
     return read64(frame.payload) != 0 ||
            (p->witness.size == 0 && p->witness.content_crc32c == 0);
@@ -394,7 +395,7 @@ static bool finish_matches(scan *s, const key_entry *key, const token_entry *tok
         p->new_key != f->installed_key || p->snapshot_sequence != f->snapshot_sequence ||
         p->saved_content_id != f->saved_content_id ||
         !same_path(p->path, p->path_len, f->path, f->path_len)) return false;
-    journal_frame frame = indexed_frame(s, key->declaration);
+    journal_frame frame = journal_frame_at(s->image, key->declaration);
     journal_generation decl;
     if (journal_generation_decode(&frame, &decl) != JOURNAL_CODEC_OK) return false;
     return decl.identity.volume == p->witness.volume &&
@@ -438,7 +439,7 @@ static void index_terminal(scan *s, indexed_operation *op, const journal_save *s
         return;
     }
     if (save->phase == JOURNAL_SAVE_FINISHED) {
-        journal_frame frame = indexed_frame(s, token->prepared->final);
+        journal_frame frame = journal_frame_at(s->image, token->prepared->final);
         journal_save prep;
         key_entry *key = lookup(&s->keys, save->finished.installed_key, 0);
         if (journal_save_decode(&frame, &prep) != JOURNAL_CODEC_OK ||
@@ -497,7 +498,7 @@ static void index_command(scan *s, indexed_operation *op)
 {
     journal_operation *out = &op->plan;
     for (const journal_frame_ref *member = out->frames; member; member = member->next) {
-        journal_frame f = indexed_frame(s, member->offset);
+        journal_frame f = journal_frame_at(s->image, member->offset);
         if (f.type != JOURNAL_REC_RESTORE_BASE_RANGE &&
             f.type != JOURNAL_REC_COMMAND_RESTORE_BASE_RANGE) continue;
         const key_entry *key = lookup(&s->keys, read64(f.payload + 8), 0);
@@ -510,7 +511,7 @@ static void index_command(scan *s, indexed_operation *op)
 static void index_checkpoint(scan *s, indexed_operation *op, const slot *pending)
 {
     journal_operation *out = &op->plan;
-    journal_frame descriptor = indexed_frame(s, pending->first->offset);
+    journal_frame descriptor = journal_frame_at(s->image, pending->first->offset);
     uint64_t covered = read64(descriptor.payload);
     op->covered = covered;
     if (covered != pending->covered) {
@@ -665,12 +666,12 @@ static journal_codec_err scan_image(scan *s, size_t length, journal_stream_resul
 }
 
 static bool add_origin(scan *s, const indexed_operation *indexed,
-                        const journal_operation *source, journal_origin_test test)
+                        const journal_operation *from, journal_origin_test test)
 {
     journal_origin *origin = NEW(s, journal_origin);
     if (!origin) return false;
     journal_owner_plan *owner = &indexed->owner->plan;
-    *origin = (journal_origin){ .test = test, .source = source, .decision = &indexed->plan,
+    *origin = (journal_origin){ .test = test, .source = from, .decision = &indexed->plan,
         .covered = indexed->covered, .older = owner->origins };
     owner->origins = origin;
     return true;

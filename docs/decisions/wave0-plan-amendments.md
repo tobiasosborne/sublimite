@@ -661,3 +661,14 @@ edit (replaces the by-value sentence of A37):
 - **(f) An embargoed member** always makes the command abort before the RAM commit and begin again. By value fitted a 24-byte
   literal only. LIMIT then leaves text and undo history as they were and is reported.
 - **(g) The bookmark rule for a joined endpoint** is struck: every capture seals the burst, so nothing reaches it.
+
+## A39. A second staged declaration of a saved file (advisor, 2026-12-25; docs/reviews/step2-journal-recovery-landing-opus.md)
+
+- **Rule.** Of two staged GENERATION records for one key the reader takes the newer. An active one is never replaced.
+- **Why.** The editor dies after GENERATION, the file's mode is changed, and the next session declares again and finishes
+  the save. The first declaration's ctime no longer matches, so the old reader called a text unresolved that the file
+  held whole: 39 of 1,000 random sessions (M), and none with this rule. No text came back wrong with either.
+- **Narrower form, a follow-up before step 2 is shown.** The newer record replaces the older one only if they differ in
+  mtime and ctime alone, and it brings its own flags. PREPARED fixes inode, size, content and path, so an honest second
+  declaration differs in nothing else. Tests: a declaration after chmod resolves; one that differs in inode, size or path
+  is ignored and the first still resolves the text.

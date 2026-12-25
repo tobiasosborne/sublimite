@@ -236,7 +236,8 @@ typedef struct journal_wire_identity {
  * RESTORE_BASE_RANGE. Redeclaration: a key may be declared again, in the
  * same or a later image, only with identical key, identity, prefix_len,
  * prefix_crc32c and location; flags may gain VALUE_ONLY and never lose
- * it. A conflicting declaration is rejected by recovery when it builds
+ * it. The one exception is a staged declaration (section 7): a newer one
+ * replaces it. A conflicting declaration is rejected by recovery when it builds
  * the declaration table (cross-record state; the pure codec validates
  * each declaration on its own). Each checkpoint image redeclares every
  * reachable generation before the records that use it (Q1). A reference
@@ -485,7 +486,11 @@ typedef enum journal_tabs_membership {
  * key, s, content id and path and the preceding declaration must agree
  * with the path and witness inode and size. Complete FINISHED activates
  * the declaration and the saver's origin, binding and saved id at s in
- * one plan operation. A saved association is adopted only together with a
+ * one plan operation. The newest declaration before FINISHED counts: a
+ * process that takes over an open PREPARED declares the file as it then
+ * finds it, since a changed mode or link count has moved its ctime and the
+ * older declaration would never prove again. No operand can have used it.
+ * A saved association is adopted only together with a
  * verified binding, live and in recovery (advisor, at signature): a
  * complete FINISHED whose installed file is not at the path when it is
  * verified yields an origin candidate, never a saved id. The live outcome
@@ -507,6 +512,10 @@ typedef enum journal_tabs_membership {
  * update wins. An unconditional peer TARGET before FINISHED cannot stage
  * this decision. For Keep or conflict use the checkpoint's atomic TARGET.
  *
+ * A buffer that recovery left unresolved (BUFFER with a NULL tree) gets
+ * no CANCELLED, also when its file reads as changed: the file may only be
+ * away, and PREPARED may be the last origin of the text. Its owner keeps
+ * the cutoff until a checkpoint secures a text or the user discards it.
  * CANCELLED resolves only its matching open token after namespace
  * reconciliation. Its nonzero checkpoint sequence must name an earlier
  * complete checkpoint COMMIT of that buffer that secures the preserved
@@ -937,10 +946,9 @@ size_t journal_plan_workspace_size(size_t records, size_t buffers,
                                    size_t keys, size_t tokens);
 
 /* ---- Runtime (signed: docs/decisions/wave1-journal-wire-amendment.md, with
- * L5 errata 2 and 8 of wave1-app-spec.md and A37 of wave0-plan-amendments.md) --
- * writer.c defines the writer. journal_recover and journal_recovery_next
- * (bead L2-2b-2) and journal_rotate (L2-2b-3) have no definition yet, so a
- * caller that arrives before them fails at link.
+ * L5 errata 2, 5 and 8 of wave1-app-spec.md and A37 of wave0-plan-amendments.md) --
+ * journal_rotate (L2-2b-3) has no definition yet, so a caller that arrives
+ * before it fails at link.
  */
 typedef struct journal journal;
 typedef struct journal_command journal_command;
@@ -981,22 +989,44 @@ typedef struct journal_position {
  * finishes validation and materialization before exposing any items.
  * Poll the recovery request until its status leaves WAIT. OK supplies
  * the recovered session. DAMAGED or SOURCE also yields the usable prefix
- * and diagnostic evidence. Other terminal errors yield an empty cursor.
+ * and diagnostic evidence. Other terminal errors yield an empty cursor:
+ * show the journal's path and offer to start again on it. Never start a
+ * fresh journal under that path, for the image there is all that is left.
  * The session calls recovery_next on the completed recovery request.
  * Each true result consumes one item. False means exhaustion and leaves
  * the output untouched. Release disposes of any unclaimed trees.
  *
  * BUFFER transfers the owner's unlogged tree (NULL for unresolved text).
  * The current id identifies its recovered text. Assign a fresh nonzero id
- * past the retained identities if the suffix has no recorded id. Adopt a
+ * past the retained identities if the suffix has no recorded id. So it is
+ * the content id of the buffer's newest BASE or FINISHED control exactly
+ * when nothing was typed since, also when the tree is NULL. Adopt a
  * saved id only for a verified binding. Zero denotes unknown. Deliver the
  * buffers before the controls that refer to them. CONTROL supplies each
  * selected metadata or open-transaction frame in effective order.
  * EVIDENCE supplies the preserved file name, immutable image bytes and
  * diagnosis for damage or unresolved text, including closed-kept drafts.
+ * It names no owner. DAMAGED evidence comes before everything else, one
+ * item for each image set aside whose report nobody has taken yet, by this
+ * start or by one that never finished; size 0 if the copy cannot be read.
+ * Every other EVIDENCE comes directly after the BUFFER it belongs to.
+ * A DAMAGED name is where the copy is once the request is released. Drain
+ * the cursor, tell the user, then release: until then every start reports
+ * it again.
  * Names, image bytes and control payloads borrow the recovery request
  * through release. The owner can copy them before then. Journal calls
  * no consumer code while the session drains these items.
+ *
+ * BUFFER transfers the original writer cutoff for a selected open
+ * PREPARED, otherwise NULL. Match it to the selected CONTROL by
+ * owner/token. It stands right after PREPARED: the owner appends GENERATION
+ * for the new key, then the terminal, also if the image has one already.
+ * Preserve its image, reserved closing credits, embargo and
+ * evidence. The cursor releases untaken trees and cutoffs. A taken cutoff
+ * transfers once to the recovering disposition owner. A mapped BUFFER tree
+ * uses a file-created piece_backing whose context owns the file_source for
+ * that mapping. Private and unresolved text require no mapped source.
+ * Retain EVIDENCE for each unresolved origin.
  */
 typedef enum journal_recovery_kind {
     JOURNAL_BUFFER, JOURNAL_CONTROL, JOURNAL_EVIDENCE
@@ -1004,7 +1034,11 @@ typedef enum journal_recovery_kind {
 typedef struct journal_recovery_item {
     journal_recovery_kind kind;
     union {
-        struct { uint64_t owner, current_id, saved_id; piece_tree *tree; } buffer;
+        struct {
+            uint64_t owner, current_id, saved_id;
+            piece_tree *tree;
+            journal_cutoff *pending;
+        } buffer;
         journal_frame control;
         struct { journal_err reason; const char *name;
                  const uint8_t *image; size_t size; } evidence;

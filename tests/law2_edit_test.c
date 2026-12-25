@@ -44,7 +44,7 @@ static uint8_t paste[3 * JOURNAL_LITERAL_LIMIT];
 static rig writer;
 static edit_fixture f, tab; /* a mapped file, and an untitled buffer not used yet */
 static edit_map m;
-static uint64_t source;
+static uint64_t source_key;
 
 static bool trusted(void *ctx, const piece_backing *b) { return b->ctx == ctx; }
 
@@ -116,7 +116,7 @@ static void row_embargo(void) /* A38: a group begun by reference is sent again b
     while (begun == begins) r = edit_continue(f.edit, 0);
     journal_capture_info info;
     journal_cutoff *cut_off;
-    ECHECK(journal_capture(writer.j, EDIT_TEST_PEER, source, 2, &info, &cut_off) == JOURNAL_OK);
+    ECHECK(journal_capture(writer.j, EDIT_TEST_PEER, source_key, 2, &info, &cut_off) == JOURNAL_OK);
     done(f.edit, r);
     ECHECK(begun == begins + 2 && aborted == aborts + 1);
     journal_cutoff_release(cut_off);
@@ -161,9 +161,9 @@ int main(void)
                             .prefix_len = JOURNAL_PREFIX_BYTES,
                             .location = (const uint8_t *)"/f", .location_len = 2};
     journal_request *q;
-    REQUIRE(journal_source_key(writer.j, &g, &source, &q) == JOURNAL_OK);
+    REQUIRE(journal_source_key(writer.j, &g, &source_key, &q) == JOURNAL_OK);
     journal_request_release(q);
-    em_open(&f, &m, original, sizeof original, source, writer.j, trusted);
+    em_open(&f, &m, original, sizeof original, source_key, writer.j, trusted);
     ef_open_as(&tab, EDIT_TEST_PEER, NULL, 0, undo_default_cap_bytes(), writer.j);
 
     static const struct { const char *name; void (*run)(void); } rows[] = {
