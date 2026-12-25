@@ -241,6 +241,24 @@ class Sandbox(contract_sandbox.Sandbox):
         self._env.update(extra)
         self.env = self._env.copy()
 
+    @property
+    def _socket_leaf(self):
+        """The one socket that may stand in the runtime directory. v2 names its own after the inode
+        and device of its journal's lock (app_alone.c, endpoint_of), v1 after the display."""
+        if self._target.role != "v2" or not hasattr(self, "data_dir"):
+            return self._display_leaf
+        try:
+            lock = os.stat(self.data_dir / "session.lock", follow_symlinks=False)
+        except FileNotFoundError:
+            return self._display_leaf
+        words = lock.st_ino >> 16, (lock.st_ino & 0xffff) << 32 | lock.st_dev & 0xffffffff
+        name = "".join(chr(ord("0") + (word >> shift & 63)) for word in words for shift in range(42, -1, -6))
+        return f"{self._app_id}-{self._uid}-d{name.encode('ascii').hex()}.sock"
+
+    @_socket_leaf.setter
+    def _socket_leaf(self, leaf):
+        self._display_leaf = leaf
+
 
 def target_for(role, executable):
     executable = Path(executable).resolve(strict=True)

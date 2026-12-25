@@ -88,8 +88,11 @@ class Text:
 
 
 def over(editor):
+    """Ends the editor without a question. The next start is one with nothing to bring back: what a kill
+    leaves is the business of make check-run and of tests/app_session_test.c."""
     editor.process.kill()
     editor.process.wait()
+    (editor.sandbox.data_dir / "session.journal").unlink(missing_ok=True)
 
 
 def left(editor, after):
