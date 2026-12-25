@@ -34,6 +34,8 @@ void sj_set_units(journal *j, uint64_t units);
 /* What the session's exceptional recovery leaves: a new image that holds
  * every complete record, all of it durable. */
 void sj_recover(journal *j);
+/* As while journal_recover runs. */
+void sj_recovering(journal *j, bool on);
 
 typedef struct sj_info {
     unsigned requests, cutoffs, records;

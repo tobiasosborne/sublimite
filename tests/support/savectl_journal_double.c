@@ -343,6 +343,10 @@ static void run_barriers(journal *j)
     if (how == SJ_LOST) j->condition = JOURNAL_WRITEBACK_LOST;
 }
 
+void sj_recovering(journal *j, bool on)
+{
+    j->condition = on ? JOURNAL_RECOVERING : JOURNAL_HEALTHY;
+}
 void sj_recover(journal *j)
 {
     if (j->gap != NULL) (void)journal_reconcile(j);

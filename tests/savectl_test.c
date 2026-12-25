@@ -299,6 +299,65 @@ static void t_checkpoints(void)
     }
 }
 
+/* No message carries a save's custody: with the mailbox full and never read, a
+ * save still ends. A reload's delivery waits in file until there is room. */
+static void fill_mailbox(work_ctx *w)
+{
+    work_msg m = {.kind = 4242};
+    while (work_publish(w, &m)) {}
+}
+static void turns_without_mail(rig_t *r, buf *b, savectl_phase until)
+{
+    uint64_t deadline = os_now_ns() + UINT64_C(20000000000);
+    while (phase(b) != until || rig_jobs(r)) {
+        CHECK(os_now_ns() < deadline);
+        journal_service(r->log);
+        savectl_tick(b->s);
+        os_sleep_ns(20000);
+    }
+}
+static void t_full_mailbox(void)
+{
+    TEST("full mailbox");
+    buf_open(&r, 0, &a, "mail.txt", "disk", false);
+    type(&a, "x ");
+    CHECK(__real_work_submit(r.pool, (work_job){.fn = fill_mailbox, .cls = WORK_BULK}).epoch != 0);
+    CHECK(save(&a) == SAVECTL_OK);
+    turns_without_mail(&r, &a, SAVECTL_IDLE_CLEAN);
+    expect(&a, SAVECTL_IDLE_CLEAN, SAVECTL_SAVED, SAVECTL_OK, false);
+    CHECK(holds(a.path, "x disk") && a.releases == 1);
+    CHECK(savectl_reload(a.s) == SAVECTL_OK);
+    for (int i = 0; i < 50; i++) {
+        savectl_tick(a.s);
+        os_sleep_ns(20000);
+    }
+    CHECK(phase(&a) == SAVECTL_RELOADING); /* and closing now loses nothing */
+    savectl_close_begin(a.s);
+    pump(&r);
+    CHECK(phase(&a) == SAVECTL_IDLE_CLEAN);
+    buf_close(&r, 0);
+    rig_stop(&r);
+}
+
+/* No controller while the journal is still being read back. */
+static void t_create_waits(void)
+{
+    TEST("create while recovering");
+    buf_open(&r, 0, &a, "wait.txt", "disk", false);
+    buf_close(&r, 0);
+    file_target t;
+    observe(a.path, &t);
+    savectl_options o = buf_options(&a, NULL, &t);
+    savectl *none = NULL;
+    sj_recovering(r.log, true);
+    CHECK(savectl_create(&none, &o) == SAVECTL_BUSY && none == NULL);
+    sj_recovering(r.log, false);
+    CHECK(savectl_create(&none, &o) == SAVECTL_OK);
+    savectl_close_begin(none);
+    CHECK(savectl_destroy(none) == SAVECTL_OK);
+    rig_stop(&r);
+}
+
 int main(void)
 {
     run_scenarios();
@@ -307,6 +366,8 @@ int main(void)
     t_full_image();
     t_refusals();
     t_checkpoints();
+    t_full_mailbox();
+    t_create_waits();
     printf("savectl_test: ok\n");
     return 0;
 }

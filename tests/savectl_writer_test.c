@@ -5,7 +5,8 @@
 
 #include <sys/wait.h>
 
-/* What the writer cannot do yet. savectl_test covers each on the double. */
+/* What the writer cannot do yet. savectl_test has the double do it, except the
+ * restart through journal_recover and the cuts, which are the named beads'. */
 static const char *const skipped[] = {
     "v2-0fv.29 (2b-2): a restart through journal_recover; the restarts here make the open token by hand",
     "v2-0fv.29 (2b-2): savectl_create while the journal is RECOVERING",
