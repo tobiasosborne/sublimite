@@ -11,7 +11,7 @@
 
 /* ---- the worker's side ---- */
 
-static void run_step(journal_recovery *r, const work_ctx *w)
+static void run_step(journal_recovery *r, work_ctx *w)
 {
     switch (r->step) {
     case STEP_LOAD:
@@ -46,9 +46,9 @@ static void lend(journal_recovery *r)
 {
     r->phase = JOB_RUN;
     r->lease = LEASE_LENT; /* before the submit: the worker may answer at once */
-    work_handle h = work_submit(r->pool, (work_job){.fn = recovery_job, .arg = r, .generation = RECOVERY_MAIL,
-                                                    .cls = WORK_BULK});
-    if (!h.epoch) r->lease = LEASE_REFUSED;
+    r->job = work_submit(r->pool, (work_job){.fn = recovery_job, .arg = r, .generation = RECOVERY_MAIL,
+                                         .cls = WORK_BULK});
+    if (!r->job.epoch) r->lease = LEASE_REFUSED;
 }
 
 /* ---- the source file ---- */
@@ -329,11 +329,57 @@ static void finish(journal_recovery *r)
     journal_writer_recovered(r->j, status, r->native_error);
 }
 
+/* ---- the end before the end ---- */
+
+/* The session is not wanted: everything rebuilt so far goes, and from here no
+ * step touches the image. */
+static void give_up(journal_recovery *r)
+{
+    r->status = JOURNAL_SUPERSEDED; /* nobody is left to read it */
+    r->lease = LEASE_UI;
+    if (r->step == STEP_CLOSE) r->after_close = STEP_FINISH;
+    else r->step = STEP_FINISH;
+}
+
+void journal_recovery_abandon(journal_recovery *r)
+{
+    r->checking = (journal_checking){0};
+    switch (r->lease) {
+    case LEASE_UI:
+    case LEASE_REFUSED:
+        if (r->step != STEP_FINISH) give_up(r);
+        return;
+    case LEASE_LENT: break;
+    case LEASE_RECALLED: ASSERT(false); return; /* the request goes once */
+    }
+    switch (r->step) {
+    case STEP_LOAD:
+    case STEP_CHOOSE:
+    case STEP_FETCH:
+        work_cancel(r->pool, r->job);
+        r->lease = LEASE_RECALLED;
+        return;
+    case STEP_ACQUIRE: r->status = JOURNAL_SUPERSEDED; return; /* its message closes the file */
+    case STEP_SETTLE: return; /* names on disk are being changed: that ends in order */
+    case STEP_BUFFER:
+    case STEP_CLOSE:
+    case STEP_REPLAY:
+    case STEP_FINISH: ASSERT(false); return; /* no job was out */
+    }
+}
+
 /* ---- the turn ---- */
 
 void journal_recovery_service(journal_recovery *r)
 {
-    if (r->lease == LEASE_LENT) return;
+    switch (r->lease) {
+    case LEASE_LENT: return;
+    case LEASE_RECALLED:
+        if (work_handle_finished(r->pool, r->job)) give_up(r);
+        return;
+    case LEASE_UI:
+    case LEASE_REFUSED: break;
+    }
     switch (r->step) {
     case STEP_LOAD:
     case STEP_FETCH:
@@ -359,7 +405,7 @@ void journal_recovery_service(journal_recovery *r)
 bool journal_recovery_runnable(const journal_recovery *r)
 {
     if (r->step == STEP_CLOSE) return file_close_ready((file *)(uintptr_t)&r->source);
-    return r->lease == LEASE_UI;
+    return r->lease == LEASE_UI || (r->lease == LEASE_RECALLED && work_handle_finished(r->pool, r->job));
 }
 
 bool journal_recovery_receive(journal_recovery *r, const work_msg *m)
@@ -372,7 +418,14 @@ bool journal_recovery_receive(journal_recovery *r, const work_msg *m)
     }
     journal_recovery *to;
     memcpy(&to, m->data, sizeof to);
-    if (m->kind != RECOVERY_MAIL || to != r) return false;
+    if ((m->kind != RECOVERY_MAIL && m->kind != RECOVERY_CHECKING) || to != r) return false;
+    if (m->kind == RECOVERY_CHECKING) {
+        checking_note n;
+        memcpy(&n, m->data, sizeof n);
+        r->checking = n.now;
+        return true;
+    }
+    r->checking = (journal_checking){0};
     r->lease = LEASE_UI;
     if (r->status != JOURNAL_OK) {
         r->step = STEP_FINISH;
@@ -445,6 +498,16 @@ journal_err journal_recover(journal **out, const char *path, work_pool *pool, pi
                             journal_request **recovery)
 {
     return journal_recover_within(out, path, pool, reserve, (uint64_t)INT64_MAX, recovery);
+}
+
+bool journal_recovery_checking(const journal_request *recovery, journal_checking *out)
+{
+    ASSERT(recovery != NULL && out != NULL);
+    const journal_recovery *r = journal_request_recovery(recovery);
+    ASSERT(r != NULL); /* a recovery request */
+    if (!r->checking.path) return false;
+    *out = r->checking;
+    return true;
 }
 
 static journal_recovery_item buffer_item(journal_recovery *r, lost_buffer *b)

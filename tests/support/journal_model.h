@@ -15,7 +15,9 @@ enum { MODEL_OWNERS = 4, MODEL_FILES = 4, MODEL_KEYS = 64, MODEL_IDS = 256, MODE
 
 typedef struct model_text { uint32_t n; uint8_t at[MODEL_TEXT]; } model_text;
 
-/* A name on disk; the version moves whenever another file takes it. */
+/* A name on disk; the version moves whenever another file takes it or its
+ * content changes. A changed mode does not move it: every text here is shorter
+ * than the prefix, so its declaration attests the whole of it. */
 typedef struct model_file { char path[256]; unsigned version; model_text now; } model_file;
 
 typedef enum model_key_state { KEY_RESERVED, KEY_STAGED, KEY_ACTIVE } model_key_state;
@@ -68,7 +70,7 @@ typedef struct model {
     uint8_t *image;
     size_t size, cap;
     uint64_t sequence;
-    unsigned serial;
+    unsigned serial, overwritten;
     model_file files[MODEL_FILES];
     model_key keys[MODEL_KEYS];
     unsigned key_count;
@@ -360,6 +362,16 @@ static void replace_file(model *m, unsigned f, const model_text *t)
     m->files[f].now = *t;
 }
 
+/* Same inode, size and mtime, one other byte, which no text began with before. */
+static void overwrite_file(model *m, unsigned f)
+{
+    if (!m->files[f].now.n || m->overwritten == 127) return;
+    uint8_t byte = (uint8_t)(0x80u + m->overwritten++);
+    put_inside(m->files[f].path, 0, &byte, 1);
+    m->files[f].version++;
+    m->files[f].now.at[0] = byte;
+}
+
 static bool suffix_bad(const model_owner *o, uint64_t covered)
 {
     for (size_t i = 0; i < o->command_count; i++)
@@ -428,10 +440,17 @@ static void step_save(model *m, model_owner *o)
     case SAVE_DECLARED:
         if (f->version == m->keys[o->key].version && pick(m, 4) == 0) {
             /* Its times move, and the next session declares it as it finds it. */
-            REQUIRE(chmod(f->path, m->serial++ % 2 ? 0600 : 0640) == 0);
-            m->keys[o->key].version = ++m->files[o->file].version;
+            change_mode(f->path);
             m->keys[o->key].decl = generation_of(f->path, o->key);
             write_generation(m, o->key);
+            break;
+        }
+        if (pick(m, 8) == 0) { /* a declaration of something else: ignored (A39) */
+            journal_generation honest = m->keys[o->key].decl;
+            m->keys[o->key].decl.identity.ctime_ns++;
+            m->keys[o->key].decl.identity.index_low++;
+            write_generation(m, o->key);
+            m->keys[o->key].decl = honest;
             break;
         }
         s.phase = JOURNAL_SAVE_FINISHED;
@@ -491,10 +510,18 @@ static void model_step(model *m)
         break;
     }
     case 6:
-        if (pick(m, 4) == 0) {
+        switch (pick(m, 8)) {
+        case 0:
+        case 1: {
             model_text t;
             fresh_text(m, &t);
             replace_file(m, pick(m, MODEL_FILES), &t);
+            break;
+        }
+        case 2:
+        case 3: change_mode(m->files[pick(m, MODEL_FILES)].path); break;
+        case 4: overwrite_file(m, pick(m, MODEL_FILES)); break;
+        default: break;
         }
         break;
     case 7:
@@ -655,6 +682,7 @@ static void model_go_on(model *m, session *s, work_pool *pool, piece_reserve *re
         edit_text(&o->text, o->text.n, 0, (const uint8_t *)"+", 1);
     }
     session_close(s);
+    for (unsigned i = 0; i < MODEL_FILES; i++) change_mode(m->files[i].path);
     session_start(s, pool, reserve, m->where.path, 0);
     REQUIRE(s->result.status == JOURNAL_OK || s->result.status == JOURNAL_SOURCE);
     for (unsigned i = 0; i < MODEL_OWNERS; i++) {

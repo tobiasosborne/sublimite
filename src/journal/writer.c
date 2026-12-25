@@ -280,6 +280,7 @@ journal_result journal_request_result(const journal_request *q)
 void journal_request_release(journal_request *q)
 {
     ASSERT(q != NULL && q->refs > 0);
+    if (q->recovery && q == q->j->recovery_request) journal_recovery_abandon(q->recovery);
     request_drop(q);
 }
 
