@@ -46,10 +46,12 @@ int x11_input_init(x11_input *in, struct xkb_keymap *keymap, struct xkb_compose_
     return 0;
 }
 
+static void release_all(x11_input *in);
+
 int x11_input_set_keymap(x11_input *in, struct xkb_keymap *keymap) {
     struct xkb_state *state = keymap ? xkb_state_new(keymap) : NULL;
     if (!state) return -1;
-    if (in->state) x11_input_focus_reset(in);
+    if (in->state) release_all(in); /* a grab in progress keeps its two maps: keycodes stay */
     if (in->state) xkb_state_unref(in->state);
     if (in->keymap) xkb_keymap_unref(in->keymap);
     in->keymap = keymap; in->state = state;
@@ -132,9 +134,11 @@ bool x11_input_key(x11_input *in, const xcb_key_press_event_t *ev, bool press, u
         (void)x11_mods_from_state(in, ev->state);
         return false;
     }     /* server autorepeat (detectable mode): ours replaces it */
+    /* A release goes the way of its press. A press takes back the mark that
+     * x11_input_ungrab left; compose below sets its own. */
     uint8_t bit = (uint8_t)(1u << (k & 7));
-    bool swallowed_release = !press && (in->swallowed[k >> 3] & bit);
-    if (swallowed_release) in->swallowed[k >> 3] &= (uint8_t)~bit;
+    bool swallowed = (in->swallowed[(k >> 3) & 31] & bit) != 0;
+    in->swallowed[(k >> 3) & 31] &= (uint8_t)~bit;
     bool was_down = is_down(in, k);
     set_down(in, k, press);
     translate(in, k, ev->state, out);
@@ -150,7 +154,7 @@ bool x11_input_key(x11_input *in, const xcb_key_press_event_t *ev, bool press, u
     if (!press) {
         set_text(&out->u.key, NULL, 0);
         if (in->rep_active && in->rep_key == k) x11_repeat_cancel(in);
-        return !swallowed_release;
+        return !swallowed;
     }
     /* Compose / dead keys: feed the keysym; swallow while composing. */
     if (in->cstate && out->u.key.keysym != XKB_KEY_NoSymbol && !is_modifier_sym(out->u.key.keysym)) {
@@ -244,41 +248,48 @@ bool x11_input_button(x11_input *in, const xcb_button_press_event_t *ev, bool pr
 }
 
 bool x11_focus_relevant(uint8_t mode, uint8_t detail) {
+    /* WhileGrabbed is a real change: the server never reports it again. */
     if (mode == XCB_NOTIFY_MODE_GRAB || mode == XCB_NOTIFY_MODE_UNGRAB) return false;
     if (detail == XCB_NOTIFY_DETAIL_POINTER || detail == XCB_NOTIFY_DETAIL_POINTER_ROOT) return false;
     return true;
 }
 
-void x11_input_focus_reset(x11_input *in) {
+static void release_all(x11_input *in) {
     for (uint32_t k = 0; k < 256; k++)
         if (is_down(in, k)) xkb_state_update_key(in->state, k, XKB_KEY_UP);
     sync_state(in, 0);
     in->rep_state = 0;
     memset(in->down, 0, sizeof in->down);
-    memset(in->grab_visible, 0, sizeof in->grab_visible);
     memset(in->swallowed, 0, sizeof in->swallowed);
     in->held_buttons = 0;
     x11_repeat_cancel(in);
     if (in->cstate) xkb_compose_state_reset(in->cstate);
 }
 
+void x11_input_focus_reset(x11_input *in) {
+    release_all(in);
+    memset(in->grab_down, 0, sizeof in->grab_down);
+    memset(in->grab_swallowed, 0, sizeof in->grab_swallowed);
+}
+
 void x11_input_grab(x11_input *in) {
-    uint8_t visible[sizeof in->grab_visible];
-    for (size_t i = 0; i < sizeof visible; i++) visible[i] = in->down[i] & (uint8_t)~in->swallowed[i];
-    x11_input_focus_reset(in);
-    memcpy(in->grab_visible, visible, sizeof visible);
+    memcpy(in->grab_down, in->down, sizeof in->down);
+    memcpy(in->grab_swallowed, in->swallowed, sizeof in->swallowed);
+    release_all(in);
 }
 
 void x11_input_ungrab(x11_input *in, const uint8_t keys[31]) {
-    /* Core KeymapNotify covers keycodes 8 through 255. Rebase without
-     * resuming repeat or delivering presses that happened in the grab. */
-    memcpy(in->down + 1, keys, sizeof in->down - 1);
-    for (size_t i = 1; i < sizeof in->down; i++) {
-        in->swallowed[i] = in->down[i] & (uint8_t)~in->grab_visible[i];
-        for (unsigned bit = 0; in->down[i] && bit < 8; bit++)
-            if (in->down[i] & (1u << bit)) xkb_state_update_key(in->state, (uint32_t)i * 8 + bit, XKB_KEY_DOWN);
+    for (uint32_t i = 1; i < sizeof in->down; i++) {
+        uint8_t now = keys[i - 1], kept = now & in->grab_down[i];
+        in->down[i] = kept;
+        /* A key pressed during the grab is not marked down: when a client
+         * replays the grabbed press, it arrives after this snapshot. */
+        in->swallowed[i] = now & (uint8_t)(in->grab_swallowed[i] | (uint8_t)~in->grab_down[i]);
+        for (uint32_t bit = 0; bit < 8; bit++)
+            if ((kept >> bit) & 1) xkb_state_update_key(in->state, i * 8 + bit, XKB_KEY_DOWN);
     }
-    memset(in->grab_visible, 0, sizeof in->grab_visible);
+    memset(in->grab_down, 0, sizeof in->grab_down);
+    memset(in->grab_swallowed, 0, sizeof in->grab_swallowed);
 }
 
 int x11_xi2_events(x11_input *in, const xi2_result *r, uint64_t now_ns, plat_event out[2]) {

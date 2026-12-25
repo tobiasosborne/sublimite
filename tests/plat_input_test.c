@@ -42,6 +42,36 @@ int main(void)
     x11_input_focus_reset(&in);
     ASSERT(!x11_repeat_deadline(&in) && !in.held_buttons);
 
+    /* Another client's keyboard grab. It ends repeat. Afterwards
+     * Shift is still down: its release comes, with the modifier gone after it. */
+    ASSERT(key(&in, 50, true, 0, &e) && key(&in, 24, true, XCB_MOD_MASK_SHIFT, &e) && x11_repeat_deadline(&in));
+    x11_input_grab(&in);
+    ASSERT(!x11_repeat_deadline(&in));
+    uint8_t held[31] = {0}; /* P: KeymapNotify leaves out keycodes 0 to 7. */
+    held[50 / 8 - 1] = 1u << (50 % 8);
+    held[53 / 8 - 1] |= 1u << (53 % 8);
+    x11_input_ungrab(&in, held);
+    ASSERT(!key(&in, 50, true, XCB_MOD_MASK_SHIFT, &e));
+    ASSERT(!key(&in, 53, false, XCB_MOD_MASK_SHIFT, &e)); /* pressed in the grab */
+    ASSERT(key(&in, 50, false, XCB_MOD_MASK_SHIFT, &e) && !in.rep_state);
+    /* It ends a compose sequence, and a dead key held through it stays consumed. */
+    ASSERT(!key(&in, 21, true, 0, &e));
+    x11_input_grab(&in);
+    memset(held, 0, sizeof held);
+    held[21 / 8 - 1] = 1u << (21 % 8);
+    x11_input_ungrab(&in, held);
+    ASSERT(!key(&in, 21, true, 0, &e) && !key(&in, 21, false, 0, &e));
+    ASSERT(key(&in, 26, true, 0, &e) && e.u.key.utf8[0] == 'e' && key(&in, 26, false, 0, &e));
+
+    /* A layout hotkey changes the map inside its own grab. */
+    ASSERT(key(&in, 50, true, 0, &e));
+    x11_input_grab(&in);
+    ASSERT(x11_input_set_keymap(&in, xkb_keymap_ref(map)) == 0);
+    memset(held, 0, sizeof held);
+    held[50 / 8 - 1] = 1u << (50 % 8);
+    x11_input_ungrab(&in, held);
+    ASSERT(key(&in, 50, false, XCB_MOD_MASK_SHIFT, &e));
+
     /* 32-bit ms wrap: four elapsed ticks, with observation later still. */
     x11_clock clock = {0};
     ASSERT(x11_clock_map(&clock, UINT32_MAX - 1, 10000000) == 10000000);
@@ -51,5 +81,5 @@ int main(void)
     ASSERT(x11_dpi(0, true, 640, 480, 160, 120) == 96);
     x11_input_destroy(&in);
     xkb_context_unref(ctx);
-    puts("x11 input: dead keys, compose, cancellation, overlength, AltGr, time wrap and DPI fallback passed");
+    puts("x11 input: dead keys, compose, cancellation, overlength, AltGr, grabs, time wrap and DPI fallback passed");
 }

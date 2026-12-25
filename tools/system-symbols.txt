@@ -187,6 +187,7 @@ xcb_create_glyph_cursor_checked x11 # XCB window owner protocol request, event o
 xcb_create_pixmap_checked x11 # XCB window owner protocol request, event or reply
 xcb_create_window_checked x11 # XCB window owner protocol request, event or reply
 xcb_delete_property x11 # XCB window owner protocol request, event or reply
+xcb_discard_reply x11 # XCB window owner protocol request, event or reply
 xcb_disconnect x11 # XCB window owner protocol request, event or reply
 xcb_flush x11 # XCB window owner protocol request, event or reply
 xcb_free_gc x11 # XCB window owner protocol request, event or reply
@@ -205,6 +206,7 @@ xcb_intern_atom_reply x11 # XCB window owner protocol request, event or reply
 xcb_map_window x11 # XCB window owner protocol request, event or reply
 xcb_open_font_checked x11 # XCB window owner protocol request, event or reply
 xcb_poll_for_event x11 # XCB window owner protocol request, event or reply
+xcb_poll_for_reply x11 # XCB window owner protocol request, event or reply
 xcb_put_image_checked x11 # XCB window owner protocol request, event or reply
 xcb_query_extension x11 # XCB window owner protocol request, event or reply
 xcb_query_extension_reply x11 # XCB window owner protocol request, event or reply

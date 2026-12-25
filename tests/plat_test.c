@@ -1,7 +1,5 @@
 #include "plat_fixture.h"
 #include <float.h>
-#include <dlfcn.h>
-#include <xkbcommon/xkbcommon-keysyms.h>
 #include <stdio.h>
 
 /* G: PE2's one-second absolute X close handoff. */
@@ -111,11 +109,13 @@ static void pressure(void)
     f_owner_idle(1);
     f_key(38, true, XCB_MOD_MASK_SHIFT);
     f_sync();
-    /* The FIFO still holds its last credit. Drain two slots so down and one
-     * due local repeat can be admitted before the ordered physical transitions. */
+    /* Return one credit at a time and see the owner spend it. The first can
+     * only go to the press. Then no packet is left, so the second goes to the
+     * local repeat, and everything sent below finds the queue full. */
     uint64_t seq = f_next(p).seq;
-    REQUIRE(f_next(p).seq == ++seq);
     f_owner_idle(2);
+    REQUIRE(f_next(p).seq == ++seq);
+    f_owner_idle(3);
     f_map_change();
     f_focus(false);
     f_key(38, false, 0);
@@ -174,20 +174,20 @@ static void pointer_activation(void)
     e = f_next(p);
     REQUIRE(e.kind == PLAT_EV_BUTTON && e.u.pointer.button == 9);
     f_watch_active();
-    REQUIRE(plat_window(p, &(plat_window_cmd){.op = PLAT_MAP}).code == PLAT_OK);
+    f_command(p, (plat_window_cmd){.op = PLAT_MAP});
     char id[] = "launch_TIME234";
-    REQUIRE(plat_window(p, &(plat_window_cmd){.op = PLAT_ACTIVATE, .u.activation = {NULL, id}}).code == PLAT_OK);
+    f_command(p, (plat_window_cmd){.op = PLAT_ACTIVATE, .u.activation = {NULL, id}});
     memset(id, '0', sizeof id - 1);
     f_active(234);
-    REQUIRE(plat_window(p, &(plat_window_cmd){.op = PLAT_ACTIVATE}).code == PLAT_OK);
+    f_command(p, (plat_window_cmd){.op = PLAT_ACTIVATE});
     f_active(0);
     unsigned before = atomic_load(&f_cursor_requests);
-    REQUIRE(plat_window(p, &(plat_window_cmd){.op = PLAT_CURSOR, .u.cursor = PLAT_CURSOR_TEXT}).code == PLAT_OK);
-    REQUIRE(plat_window(p, &(plat_window_cmd){.op = PLAT_THEME, .u.dark = true}).code == PLAT_OK);
+    f_command(p, (plat_window_cmd){.op = PLAT_CURSOR, .u.cursor = PLAT_CURSOR_TEXT});
+    f_command(p, (plat_window_cmd){.op = PLAT_THEME, .u.dark = true});
     f_theme();
     REQUIRE(atomic_load(&f_cursor_requests) == before + 1);
-    REQUIRE(plat_window(p, &(plat_window_cmd){.op = PLAT_CURSOR, .u.cursor = PLAT_CURSOR_TEXT}).code == PLAT_OK);
-    REQUIRE(plat_window(p, &(plat_window_cmd){.op = PLAT_ACTIVATE, .u.activation = {NULL, "repeat_TIME235"}}).code == PLAT_OK);
+    f_command(p, (plat_window_cmd){.op = PLAT_CURSOR, .u.cursor = PLAT_CURSOR_TEXT});
+    f_command(p, (plat_window_cmd){.op = PLAT_ACTIVATE, .u.activation = {NULL, "repeat_TIME235"}});
     f_active(235);
     REQUIRE(atomic_load(&f_cursor_requests) == before + 1);
     f_close(&p);
@@ -406,169 +406,270 @@ static void f_real_focus(xcb_window_t window)
                                                                 window, XCB_CURRENT_TIME)));
 }
 
-typedef xcb_void_cookie_t (*f_xtest_fn)(xcb_connection_t *, uint8_t, uint8_t, uint32_t,
-                                        xcb_window_t, int16_t, int16_t, uint8_t);
-
-static f_xtest_fn f_xtest_load(void **library)
+/* A second client takes the keyboard, as a window switcher does. */
+static void f_grab(void)
 {
-    *library = dlopen("libxcb-xtest.so.0", RTLD_NOW | RTLD_LOCAL);
-    REQUIRE(*library);
-    void *symbol = dlsym(*library, "xcb_test_fake_input_checked");
-    f_xtest_fn fake;
-    memcpy(&fake, &symbol, sizeof fake);
-    REQUIRE(fake);
-    return fake;
-}
-
-static void f_fake(f_xtest_fn fake, uint8_t type, uint8_t code, int16_t x, int16_t y)
-{
-    REQUIRE(!xcb_request_check(f_x, fake(f_x, type, code, XCB_CURRENT_TIME, f_root, x, y, 0)));
-}
-
-static void f_grab(bool take)
-{
-    if (!take) {
-        REQUIRE(!xcb_request_check(f_x, xcb_ungrab_keyboard_checked(f_x, XCB_CURRENT_TIME)));
-        return;
-    }
     xcb_grab_keyboard_reply_t *r = xcb_grab_keyboard_reply(f_x,
         xcb_grab_keyboard(f_x, 0, f_root, XCB_CURRENT_TIME, XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC), NULL);
     REQUIRE(r && r->status == XCB_GRAB_STATUS_SUCCESS);
     free(r);
 }
 
-/* An explicit wire boundary orders all preceding requests from this client. */
-static void grab_boundary(plat *p)
+static void f_ungrab(void)
 {
+    REQUIRE(!xcb_request_check(f_x, xcb_ungrab_keyboard_checked(f_x, XCB_CURRENT_TIME)));
+}
+
+/* Everything sent so far gives exactly these focus changes and key
+ * transitions: F0 F1, P<code><text>, R<code>. Local repeats are not listed. */
+static void f_keys(plat *p, const char *want)
+{
+    char got[128] = "";
+    size_t n = 0;
     f_button(9, true, 0, 0, 0);
     for (;;) {
         plat_event e = f_next(p);
-        REQUIRE(e.kind != PLAT_EV_FOCUS);
         if (e.kind == PLAT_EV_BUTTON && e.u.pointer.button == 9) break;
+        const plat_key *k = &e.u.key;
+        int wrote = 0;
+        if (e.kind == PLAT_EV_FOCUS) wrote = snprintf(got + n, sizeof got - n, "F%d ", e.u.focused);
+        else if (e.kind == PLAT_EV_KEY && k->action != PLAT_REPEAT)
+            wrote = snprintf(got + n, sizeof got - n, "%c%u%.*s ", k->action == PLAT_PRESS ? 'P' : 'R',
+                             k->code, k->len, (const char *)k->utf8);
+        REQUIRE(wrote >= 0 && (size_t)wrote < sizeof got - n);
+        n += (size_t)wrote;
+    }
+    if (strcmp(got, want)) {
+        (void)fprintf(stderr, "keys: want \"%s\", got \"%s\"\n", want, got);
+        exit(1);
     }
 }
 
-static void grab_key(plat *p, uint32_t code, plat_key_action action, uint32_t symbol)
+static void f_repeats(plat *p)
 {
-    plat_key key;
-    do {
-        key = f_find(p, PLAT_EV_KEY).u.key;
-    } while (action == PLAT_RELEASE && key.action == PLAT_REPEAT && key.code == code);
-    REQUIRE(key.code == code && key.action == action && key.keysym == symbol);
+    plat_event e = f_find(p, PLAT_EV_KEY);
+    REQUIRE(e.u.key.action == PLAT_REPEAT);
 }
 
-static void grabs(void)
+/* P: evdev codes of A and Shift_L. */
+#define F_A 38
+#define F_SHIFT 50
+
+static void grab_release(plat *p, xcb_window_t other)
 {
+    (void)other;
+    f_fake(XCB_KEY_PRESS, F_A, 0, 0);
+    f_keys(p, "P38a ");
+    f_repeats(p);
+    f_grab();
+    f_fake(XCB_KEY_RELEASE, F_A, 0, 0);
+    f_ungrab();
+    f_keys(p, "");
+    REQUIRE(f_quiet(p));
+    f_fake(XCB_KEY_PRESS, F_A, 0, 0);
+    f_fake(XCB_KEY_RELEASE, F_A, 0, 0);
+    f_keys(p, "P38a R38 ");
+}
+
+static void grab_focus_leaves(plat *p, xcb_window_t other)
+{
+    f_fake(XCB_KEY_PRESS, F_A, 0, 0);
+    f_keys(p, "P38a ");
+    f_grab();
+    f_fake(XCB_KEY_RELEASE, F_A, 0, 0);
+    f_real_focus(other);
+    f_ungrab();
+    f_keys(p, "F0 ");
+    REQUIRE(f_quiet(p));
+    f_real_focus(f_window);
+    f_keys(p, "F1 ");
+}
+
+static void grab_focus_returns(plat *p, xcb_window_t other)
+{
+    f_real_focus(other);
+    f_keys(p, "F0 ");
+    f_grab();
+    f_real_focus(f_window);
+    f_ungrab();
+    f_keys(p, "F1 ");
+    f_fake(XCB_KEY_PRESS, F_A, 0, 0);
+    f_keys(p, "P38a ");
+    f_repeats(p);
+    f_fake(XCB_KEY_RELEASE, F_A, 0, 0);
+    f_keys(p, "R38 ");
+}
+
+/* Still down when the grab ends: the server repeats it, and that is not a
+ * second press. The send-event copy stands for the server's repeat. */
+static void grab_key_kept(plat *p, xcb_window_t other)
+{
+    (void)other;
+    f_fake(XCB_KEY_PRESS, F_A, 0, 0);
+    f_keys(p, "P38a ");
+    f_grab();
+    f_ungrab();
+    f_key(F_A, true, 0);
+    f_keys(p, "");
+    REQUIRE(f_quiet(p));
+    f_fake(XCB_KEY_RELEASE, F_A, 0, 0);
+    f_keys(p, "R38 ");
+}
+
+static void grab_modifier_kept(plat *p, xcb_window_t other)
+{
+    (void)other;
+    f_fake(XCB_KEY_PRESS, F_SHIFT, 0, 0);
+    f_grab();
+    f_ungrab();
+    f_key(F_SHIFT, true, XCB_MOD_MASK_SHIFT);
+    f_fake(XCB_KEY_PRESS, F_A, 0, 0);
+    f_fake(XCB_KEY_RELEASE, F_A, 0, 0);
+    f_fake(XCB_KEY_RELEASE, F_SHIFT, 0, 0);
+    f_fake(XCB_KEY_PRESS, F_A, 0, 0);
+    f_fake(XCB_KEY_RELEASE, F_A, 0, 0);
+    f_keys(p, "P50 P38A R38 R50 P38a R38 ");
+}
+
+/* Pressed while another client had the keyboard: the release belongs to a
+ * press we never saw, unless the server repeats the key to us first. */
+static void grab_foreign_key(plat *p, xcb_window_t other)
+{
+    (void)other;
+    f_grab();
+    f_fake(XCB_KEY_PRESS, F_A, 0, 0);
+    f_ungrab();
+    f_fake(XCB_KEY_RELEASE, F_A, 0, 0);
+    f_keys(p, "");
+    f_grab();
+    f_fake(XCB_KEY_PRESS, F_A, 0, 0);
+    f_ungrab();
+    f_key(F_A, true, 0);
+    f_fake(XCB_KEY_RELEASE, F_A, 0, 0);
+    f_keys(p, "P38a R38 ");
+}
+
+/* A hotkey client grabs a key synchronously and hands it back. The server
+ * ends the grab, with the key already down, before it replays the press. */
+static void grab_replayed(plat *p, xcb_window_t other)
+{
+    (void)other;
+    REQUIRE(!xcb_request_check(f_x, xcb_grab_key_checked(f_x, 0, f_root, XCB_MOD_MASK_ANY, F_A,
+                                                         XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_SYNC)));
+    f_fake(XCB_KEY_PRESS, F_A, 0, 0);
+    REQUIRE(!xcb_request_check(f_x, xcb_allow_events_checked(f_x, XCB_ALLOW_REPLAY_KEYBOARD, XCB_CURRENT_TIME)));
+    f_fake(XCB_KEY_RELEASE, F_A, 0, 0);
+    f_keys(p, "P38a R38 ");
+    REQUIRE(!xcb_request_check(f_x, xcb_ungrab_key_checked(f_x, F_A, f_root, XCB_MOD_MASK_ANY)));
+}
+
+static void grabs(int only)
+{
+    static void (*const rows[])(plat *, xcb_window_t) = {grab_release, grab_focus_leaves, grab_focus_returns,
+        grab_key_kept, grab_modifier_kept, grab_foreign_key, grab_replayed};
     f_init();
     plat *p = f_open();
     xcb_window_t other = f_other();
-    void *xtest;
-    f_xtest_fn fake = f_xtest_load(&xtest);
-    REQUIRE(plat_window(p, &(plat_window_cmd){.op = PLAT_MAP}).code == PLAT_OK);
+    f_command(p, (plat_window_cmd){.op = PLAT_MAP});
     (void)f_find(p, PLAT_EV_EXPOSE);
     f_real_focus(f_window);
-    REQUIRE(f_find(p, PLAT_EV_FOCUS).u.focused);
+    f_keys(p, "F1 ");
     /* E: the pressure fixture's 10 Hz cadence and fast first repeat. */
-    REQUIRE(plat_window(p, &(plat_window_cmd){.op = PLAT_KEY_REPEAT, .u.repeat = {1, 10}}).code == PLAT_OK);
-
-    f_fake(fake, XCB_KEY_PRESS, 38, 0, 0);
-    grab_key(p, 38, PLAT_PRESS, 'a');
-    grab_key(p, 38, PLAT_REPEAT, 'a');
-    f_grab(true);
-    f_fake(fake, XCB_KEY_RELEASE, 38, 0, 0);
-    f_grab(false);
-    grab_boundary(p);
-    REQUIRE(f_quiet(p));
-    f_fake(fake, XCB_KEY_PRESS, 38, 0, 0);
-    f_fake(fake, XCB_KEY_RELEASE, 38, 0, 0);
-    grab_key(p, 38, PLAT_PRESS, 'a');
-    grab_key(p, 38, PLAT_RELEASE, 'a');
-
-    f_fake(fake, XCB_KEY_PRESS, 38, 0, 0);
-    grab_key(p, 38, PLAT_PRESS, 'a');
-    f_grab(true);
-    f_fake(fake, XCB_KEY_RELEASE, 38, 0, 0);
-    f_real_focus(other);
-    REQUIRE(!f_find(p, PLAT_EV_FOCUS).u.focused);
-    f_grab(false);
-    grab_boundary(p);
-    REQUIRE(f_quiet(p));
-
-    f_grab(true);
-    f_real_focus(f_window);
-    REQUIRE(f_find(p, PLAT_EV_FOCUS).u.focused);
-    f_grab(false);
-    f_fake(fake, XCB_KEY_PRESS, 38, 0, 0);
-    grab_key(p, 38, PLAT_PRESS, 'a');
-    grab_key(p, 38, PLAT_REPEAT, 'a');
-    f_fake(fake, XCB_KEY_RELEASE, 38, 0, 0);
-    grab_key(p, 38, PLAT_RELEASE, 'a');
-
-    /* Keep Shift and A physically down through the next grab. The duplicate
-     * down models detectable repeat without a second wall-clock repeat delay. */
-    f_fake(fake, XCB_KEY_PRESS, 50, 0, 0);
-    grab_key(p, 50, PLAT_PRESS, XKB_KEY_Shift_L);
-    f_fake(fake, XCB_KEY_PRESS, 38, 0, 0);
-    grab_key(p, 38, PLAT_PRESS, 'A');
-    f_grab(true);
-    f_grab(false);
-    grab_boundary(p);
-    f_key(38, true, XCB_MOD_MASK_SHIFT);
-    f_fake(fake, XCB_KEY_RELEASE, 38, 0, 0);
-    grab_key(p, 38, PLAT_RELEASE, 'A');
-    f_fake(fake, XCB_KEY_PRESS, 38, 0, 0);
-    f_fake(fake, XCB_KEY_RELEASE, 38, 0, 0);
-    grab_key(p, 38, PLAT_PRESS, 'A');
-    grab_key(p, 38, PLAT_RELEASE, 'A');
-    f_fake(fake, XCB_KEY_RELEASE, 50, 0, 0);
-    grab_key(p, 50, PLAT_RELEASE, XKB_KEY_Shift_L);
-    (void)dlclose(xtest);
+    f_command(p, (plat_window_cmd){.op = PLAT_KEY_REPEAT, .u.repeat = {1, 10}});
+    for (int i = 0; i < (int)(sizeof rows / sizeof rows[0]); i++)
+        if (only < 0 || only == i) rows[i](p, other);
     f_close(&p);
     f_fini();
 }
 
-/* Drain through the wire marker and count the smooth wheel delta on the
- * way. Xvfb has real crossing events but no device with scroll axes. */
-static int32_t scroll_to_marker(plat *p)
+/* The smooth scrolling reported before an ordered marker. */
+static int32_t f_scrolled(plat *p)
 {
     f_button(9, true, 0, 0, 0);
     int32_t dy = 0;
     for (;;) {
         plat_event e = f_next(p);
         if (e.kind == PLAT_EV_BUTTON && e.u.pointer.button == 9) return dy;
-        if (e.kind == PLAT_EV_WHEEL && e.u.pointer.smooth) dy += e.u.pointer.dy_q8;
+        if (e.kind != PLAT_EV_WHEEL) continue;
+        /* Every step of these tests scrolls down. */
+        REQUIRE(e.u.pointer.smooth && e.u.pointer.dy_q8 > 0);
+        dy += e.u.pointer.dy_q8;
     }
 }
 
-static void scroll_entry(void)
+static void f_point(bool inside) { f_fake(XCB_MOTION_NOTIFY, 0, inside ? 50 : 560, inside ? 60 : 400); }
+
+static void scroll_entry(int only)
 {
     f_init();
     plat *p = f_open();
     (void)f_other();
-    void *xtest;
-    f_xtest_fn fake = f_xtest_load(&xtest);
-    f_fake(fake, XCB_MOTION_NOTIFY, 0, 560, 400);
-    REQUIRE(plat_window(p, &(plat_window_cmd){.op = PLAT_MAP}).code == PLAT_OK);
+    f_point(false);
+    f_command(p, (plat_window_cmd){.op = PLAT_MAP});
     (void)f_find(p, PLAT_EV_EXPOSE);
-
-    /* A setup-like absolute seed is stale once the pointer enters. A
-     * DeviceChanged sample in the window supplies a valid baseline. */
-    f_xi_value(1, 0);
-    f_fake(fake, XCB_MOTION_NOTIFY, 0, 50, 60);
-    f_xi_value(2, 31); /* review's 30 elsewhere and one here */
-    REQUIRE(scroll_to_marker(p) == 0);
-    f_xi_value(2, 32);
-    REQUIRE(scroll_to_marker(p) == PLAT_WHEEL_UNIT);
-
-    f_fake(fake, XCB_MOTION_NOTIFY, 0, 560, 400);
-    (void)f_find(p, PLAT_EV_LEAVE);
-    f_fake(fake, XCB_MOTION_NOTIFY, 0, 50, 60);
-    f_xi_value(2, 63);
-    REQUIRE(scroll_to_marker(p) == 0);
-    f_xi_value(1, 63);
-    f_xi_value(2, 64);
-    REQUIRE(scroll_to_marker(p) == PLAT_WHEEL_UNIT);
-    (void)dlclose(xtest);
+    f_xi_message(1, 0, false); /* the total known before the first entry */
+    if (only < 0 || only == 0) {
+        /* First entry, after 30 notches elsewhere: the notch here counts. */
+        atomic_store(&f_xi_total, 30);
+        atomic_store(&f_xi_known, true);
+        f_point(true);
+        f_xi_message(2, 31, true);
+        REQUIRE(f_scrolled(p) == PLAT_WHEEL_UNIT);
+        /* The same on a later entry. */
+        f_point(false);
+        atomic_store(&f_xi_total, 61);
+        f_point(true);
+        f_xi_message(2, 62, true);
+        REQUIRE(f_scrolled(p) == PLAT_WHEEL_UNIT);
+    }
+    if (only < 0 || only == 1) {
+        /* Another client's pointer grab takes the wheel without a move. */
+        f_point(true);
+        xcb_grab_pointer_reply_t *g = xcb_grab_pointer_reply(f_x, xcb_grab_pointer(f_x, 0, f_root,
+            XCB_EVENT_MASK_BUTTON_PRESS, XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC, XCB_NONE, XCB_NONE,
+            XCB_CURRENT_TIME), NULL);
+        REQUIRE(g && g->status == XCB_GRAB_STATUS_SUCCESS);
+        free(g);
+        atomic_store(&f_xi_total, 90);
+        atomic_store(&f_xi_known, true);
+        REQUIRE(!xcb_request_check(f_x, xcb_ungrab_pointer_checked(f_x, XCB_CURRENT_TIME)));
+        f_xi_message(2, 91, true);
+        REQUIRE(f_scrolled(p) == PLAT_WHEEL_UNIT);
+    }
+    f_point(false);
+    if (only < 0 || only == 2) {
+        /* The query cannot tell: the first packet is the base, not a jump.
+         * A DeviceChanged is as good as the query. */
+        atomic_store(&f_xi_known, false);
+        f_point(true);
+        f_xi_message(2, 120, true);
+        REQUIRE(f_scrolled(p) == 0);
+        f_xi_message(2, 121, true);
+        REQUIRE(f_scrolled(p) == PLAT_WHEEL_UNIT);
+        f_point(false);
+        f_point(true);
+        f_xi_message(1, 150, true);
+        f_xi_message(2, 151, true);
+        REQUIRE(f_scrolled(p) == PLAT_WHEEL_UNIT);
+        f_point(false);
+    }
+    if (only < 0 || only == 3) {
+        /* The entry and two notches wait while the owner has no credit. The
+         * query is answered with the total after them, so an owner that
+         * compared them with it would scroll backwards. */
+        (void)f_scrolled(p);
+        unsigned full = atomic_load(&f_full_entries);
+        f_fill();
+        f_owner_idle(full + 1);
+        atomic_store(&f_xi_total, 182);
+        atomic_store(&f_xi_known, true);
+        f_point(true);
+        f_xi_message(2, 181, false);
+        f_xi_message(2, 182, false);
+        f_sync(); /* the server has sent both before any credit returns */
+        f_xi_message(2, 183, true);
+        REQUIRE(f_scrolled(p) == 2 * PLAT_WHEEL_UNIT);
+    }
     f_close(&p);
     f_fini();
 }
@@ -580,8 +681,10 @@ int main(int argc, char **argv)
     if (argc == 2 && !strcmp(argv[1], "stalled-close")) { stalled_close(F_STALL_PROPERTY); return 0; }
     if (argc == 2 && !strcmp(argv[1], "stalled-keymap")) { stalled_close(F_STALL_KEYMAP); return 0; }
     if (argc == 2 && !strcmp(argv[1], "reused-socket")) { reused_socket(); return 0; }
-    if (argc != 2 || !strcmp(argv[1], "grabs")) grabs();
-    if (argc != 2 || !strcmp(argv[1], "scroll-entry")) scroll_entry();
+    if (argc == 3 && !strcmp(argv[1], "grabs")) { grabs(atoi(argv[2])); return 0; }
+    if (argc == 3 && !strcmp(argv[1], "scroll-entry")) { scroll_entry(atoi(argv[2])); return 0; }
+    if (argc != 2 || !strcmp(argv[1], "grabs")) grabs(-1);
+    if (argc != 2 || !strcmp(argv[1], "scroll-entry")) scroll_entry(-1);
     if (argc != 2 || !strcmp(argv[1], "unsupported")) unsupported();
     if (argc != 2 || !strcmp(argv[1], "surface")) surface();
     if (argc != 2 || !strcmp(argv[1], "pressure")) pressure();
