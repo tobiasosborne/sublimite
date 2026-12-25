@@ -675,3 +675,32 @@ edit (replaces the by-value sentence of A37):
   mtime and ctime alone, and it brings its own flags. PREPARED fixes inode, size, content and path, so an honest second
   declaration differs in nothing else. Tests: a declaration after chmod resolves; one that differs in inode, size or path
   is ignored and the first still resolves the text.
+
+## A40. The journal when its disk refuses it, rotation's two exceptions, and the start rule (advisor, 2026-12-25; [proposal](v2-savectl-without-journal.md))
+
+- **A full disk or a broken journal never traps text** (v2-a9c). Typing, undo and saving go on. The image moves into a memory
+  file by rotation's image switch; the named image stays as it was, an earlier true state of every text. The row says "Crash
+  recovery is off: <reason>", a save "Saved. Crash recovery is off: <reason>".
+  - The lock on the named journal stays held meanwhile. A save admitted again after a lost writeback goes through the ordinary
+    checks, questions included. Without memory: typing is refused with the reason, and a direct save is the last resort.
+  - A23 rules 2 and 4 are suspended only while the image is in memory. A save over a file that another text rests on is then
+    refused, closed-but-kept drafts included; the message names the text and what the user can do.
+  - The editor also starts this way when it cannot use the image. The way back never overwrites an image whose contents this
+    session did not take over completely: an unreadable one is first renamed aside, replacing nothing, and the user is told
+    its path. If that rename fails, there is no way back in this session.
+  - How long typing waits during the copy is measured before it lands; no limit is set in advance.
+- **A full image with a save or command open** (v2-0fv.30): the limit is raised in place by exactly the room the refused claim
+  needs. The terminal credits stay untouched, the wire does not change, and an ordinary rotation is due once both are closed.
+  ENOSPC stays an error of its own and never raises the number.
+- **A buffer that rotation cannot carry over** (v2-0fv.30): its text is checkpointed by value first if it can be read without
+  the missing file. Otherwise the request ends with SOURCE and the old image stays. No retry loop: again only when the file is
+  proven, a checkpoint landed, the buffer left TABS, or typing went quiet after SUPERSEDED. Typing goes on, the raise above
+  applies, and the user is told once that the recovery file grows and which file is missing.
+- **The start rule** (v2-0fv.34; it corrects section 3 of the proposal). If the journal holds a text by value and its target is
+  not the recorded version, the bytes are compared. Equal: clean. Different: the file is opened, and the journal's text stands
+  beside it as a draft, "Unsaved text from <time>. The file has changed since", never "older", without a time if none is
+  recorded. The draft is shown or reachable by a key the row names. Ctrl+S on it creates NAME.recovered, or NAME.recovered-2
+  and so on, and replaces nothing. It stays in the journal until it is saved or explicitly discarded. File gone: as before,
+  unsaved text under its name.
+- **Pages the kernel dropped after a failed sync** (v2-a8v): a bead of its own before daily use. It starts from the live
+  buffers, not from an in-memory tail.
