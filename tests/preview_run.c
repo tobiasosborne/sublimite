@@ -34,7 +34,7 @@
 
 static pid_t xvfb, editor;
 static char root[512], display[16];
-static const char *binary, *fault, *running = "start";
+static const char *binary, *fault, *displays, *running = "start";
 static xcb_connection_t *x;
 static xcb_window_t top, window;
 
@@ -171,7 +171,8 @@ static void press(uint8_t code, bool down)
 }
 
 enum { CTRL = 0xffe3, SHIFT = 0xffe1, ENTER = 0xff0d, BACK = 0xff08, HOME = 0xff50, END = 0xff57, LEFT = 0xff51,
-       RIGHT = 0xff53, ESC = 0xff1b, KP_ENTER = 0xff8d, ALT = 0xffe9 };    /* X11/keysymdef.h */
+       UP = 0xff52, RIGHT = 0xff53, DOWN = 0xff54, PAGE_UP = 0xff55, PAGE_DOWN = 0xff56, ESC = 0xff1b, KP_ENTER = 0xff8d,
+       ALT = 0xffe9 };    /* X11/keysymdef.h */
 
 static void chord(uint32_t mod, uint32_t mod2, uint32_t sym)
 {
@@ -304,13 +305,14 @@ static bool inked(const picture *p, int row, int col)
 #define ASK_PROTECTED "Write-protected. Ctrl+Enter replaces it"
 #define ASK_BOTH "Changed on disk and write-protected. Ctrl+Enter replaces it"
 #define ASK_DISCARD "Unsaved changes. Ctrl+Enter discards them and closes, Ctrl+S saves"
+#define WIDEN "Widen the window to answer"
 #define NEWS_AGAIN "Changed on disk again, nothing replaced. Ctrl+S asks again"
 #define NEWS_CHANGED "Changed on disk, nothing replaced. Ctrl+S asks again"
 #define NEWS_PROTECTED "Now write-protected, nothing replaced. Ctrl+S asks again"
 #define NEWS_DELETED "Deleted on disk, nothing written. Ctrl+S asks again"
 #define NEWS_NO_FILE "No longer a regular file, nothing replaced"
 static const char *const says_what[] = { "Saved", "Not saved: ", ASK_REPLACE, ASK_DISCARD, ASK_PROTECTED, ASK_BOTH,
-                                         NEWS_AGAIN, NEWS_CHANGED, NEWS_PROTECTED, NEWS_DELETED, NEWS_NO_FILE,
+                                         WIDEN, NEWS_AGAIN, NEWS_CHANGED, NEWS_PROTECTED, NEWS_DELETED, NEWS_NO_FILE,
                                          "Font size 12 pt", "Font size 11 pt", "font size 11 pt" };
 #define FIRST_SAID 1    /* the row of the first */
 static const char *const ask_replace = ASK_REPLACE, *const ask_protected = ASK_PROTECTED,
@@ -464,7 +466,7 @@ static bool calibrated(void)
     return calibrate(&p);
 }
 
-/* argv after the binary; the editor sees only directories of its own. */
+/* argv after the binary; main has set its directories. */
 static void launch(const char *const *args)
 {
     window = 0;
@@ -474,12 +476,7 @@ static void launch(const char *const *args)
         const char *argv[8] = { binary };
         for (int i = 0; args[i]; i++) argv[i + 1] = args[i];
         (void)prctl(PR_SET_PDEATHSIG, SIGKILL);
-        (void)setenv("DISPLAY", display, 1);
-        (void)setenv("HOME", in_root("home"), 1);
-        (void)setenv("XDG_DATA_HOME", in_root("data"), 1);
-        (void)setenv("XDG_CONFIG_HOME", in_root("config"), 1);
-        (void)setenv("XDG_RUNTIME_DIR", in_root("run"), 1);
-        (void)unsetenv("WAYLAND_DISPLAY");
+        (void)setenv("DISPLAY", display, 1);    /* the private one, or main has ended */
         (void)setenv("LD_PRELOAD", fault, 1);
         (void)setenv("PREVIEW_RUN_FAIL_SYNC", in_root("fail-sync"), 1);
         (void)setenv("PREVIEW_RUN_HOLD_SYNC", in_root("hold-sync"), 1);
@@ -489,6 +486,9 @@ static void launch(const char *const *args)
         (void)setenv("PREVIEW_RUN_FULL_DISK", in_root("full-disk"), 1);
         (void)setenv("PREVIEW_RUN_HOLD_LOOP", in_root("hold-loop"), 1);
         (void)setenv("PREVIEW_RUN_HOLD_PRESENT", in_root("hold-present"), 1);
+        (void)setenv("PREVIEW_RUN_LATE_KEYS", in_root("late-keys"), 1);
+        (void)setenv("PREVIEW_RUN_HOLD_TITLE", in_root("hold-title"), 1);
+        (void)setenv("PREVIEW_RUN_HOLD_MARK", in_root("hold-mark"), 1);
         int log = open(in_root("editor.log"), O_WRONLY | O_CREAT | O_TRUNC, 0600);
         (void)dup2(log, 2);
         execv(binary, (char *const *)(uintptr_t)argv);
@@ -1684,11 +1684,16 @@ static void measure(void)
     }
 }
 
+/* (P) What draw_status needs to show all of a message: a cell of the name,
+ * the mark and three spaces beside it. */
+static int whole_cells(const char *message) { return (int)strlen(message) + 5; }
+
 /* The question keeps its place when the window is narrow: name and position
- * give way first, and then its end. */
+ * give way first. Where it does not fit, the row says what to do instead. */
 static void narrow_question(void)
 {
     enum { NARROW = 48 };       /* (G) cells: under half a line of 100 */
+    int status;
     const char *path = in_root("a-rather-long-name-for-a-narrow-window.c");
     put_text(path, file_of("mine"));
     start((const char *const[]){ path, NULL });
@@ -1696,15 +1701,184 @@ static void narrow_question(void)
     WAIT_FOR(shows_caret(0, 1));
     chord(CTRL, 0, 'q');
     WAIT_FOR(says(ask_discard));
-    int whole = (int)strlen(ask_discard) + 5;   /* (P) draw_status: a cell of the name, the mark, three spaces */
-    for (int cols = whole + 4; cols >= NARROW; cols -= whole + 4 - NARROW) {
+    int whole = whole_cells(ask_discard);
+    const int cells[] = { whole + 4, NARROW, whole - 1, whole };
+    for (size_t i = 0; i < sizeof cells / sizeof *cells; i++) {
+        int cols = cells[i];
         resize((uint32_t)(cols * cell.w), 600);
         linger();
         picture p = look();
         CHECK(p.w / cell.w == cols);
-        int fits = cols - 7 < (int)strlen(ask_discard) ? cols - 7 : (int)strlen(ask_discard);
-        WAIT_FOR(says_row(said_in(ask_discard), fits));     /* the rows lose 7 cells to the gutter (P) */
+        if (cols >= whole) {
+            int fits = cols - 7 < (int)strlen(ask_discard) ? cols - 7 : (int)strlen(ask_discard);
+            WAIT_FOR(says_row(said_in(ask_discard), fits)); /* the rows lose 7 cells to the gutter (P) */
+            continue;
+        }
+        WAIT_FOR(says(WIDEN));
+        answer(ENTER);
+        linger();
+        CHECK(alive(&status));
     }
+    answer(ENTER);
+    CHECK(ended() == 0 && journals() == 0);
+}
+
+static void hold_present(void) { put(in_root("hold-present"), "", 0); }
+static void free_present(void) { CHECK(unlink(in_root("hold-present")) == 0); }
+
+/* The question stands, unanswered; the answer it gets now counts. */
+static void still_asks(hurdle h, const char *path)
+{
+    int status;
+    WAIT_FOR(says(question_of(h)));
+    linger();
+    CHECK(alive(&status) && holds_text(path, file_of(first_line(h))));
+    answer(ENTER);
+    if (h == FREE) {
+        CHECK(ended() == 0 && journals() == 0 && holds_text(path, file_of("mine")));
+    } else {
+        WAIT_FOR(holds_text(path, file_of("amine")));
+        WAIT_FOR(says("Saved"));
+        quit(0);
+    }
+    (void)unlink(path);
+}
+
+static void window_away(void)
+{
+    (void)xcb_unmap_window(x, window);
+    (void)xcb_flush(x);
+}
+
+static void window_back(void)
+{
+    (void)xcb_map_window(x, window);
+    (void)xcb_set_input_focus(x, XCB_INPUT_FOCUS_PARENT, window, XCB_CURRENT_TIME);
+    (void)xcb_flush(x);
+}
+
+/* A question asked in a window that is not on the screen, or that left it,
+ * is on no screen: the server calls such frames presented all the same.
+ * From the map on no frame is reported, so no answer may count. */
+static void unmapped_question(void)
+{
+    static const struct { hurdle h; bool seen; useconds_t us; } rows[] = {
+        { FREE, false, 0 }, { FREE, false, 2000 }, { FREE, false, 5000 },  /* (M) the tester's */
+        { FREE, true, 0 }, { BOTH, false, 0 }, { BOTH, true, 5000 } };
+    for (size_t i = 0; i < sizeof rows / sizeof *rows; i++) {
+        hurdle h = rows[i].h;
+        const char *path = unsaved_start("unmapped.txt", h);
+        if (rows[i].seen) {
+            ask_for(h);
+            linger();
+            window_away();
+        } else if (h == FREE) {
+            window_away();
+            close_button();
+        } else {
+            hold_loop();
+            chord(CTRL, 0, 's');
+            window_away();
+            free_loop();
+        }
+        linger();
+        hold_present();
+        window_back();
+        (void)usleep(rows[i].us);
+        answer(ENTER);
+        linger();
+        int status;
+        CHECK(alive(&status) && holds_text(path, file_of(first_line(h))));
+        free_present();
+        still_asks(h, path);
+    }
+}
+
+/* An answer the server took before the question was on the screen, read when
+ * it was there. The window's first key is read late too: plat dates the keys
+ * from it, so the answer seems to come later than it did. */
+static void late_answer(void)
+{
+    int status;
+    for (int save = 0; save < 2; save++) {
+        hurdle h = save ? CHANGED : FREE;
+        const char *path = in_root("late-answer.txt");
+        put_text(path, file_of("mine"));
+        start((const char *const[]){ path, NULL });
+        put(in_root("late-keys"), "", 0);
+        key('a');
+        if (save) put_text(path, file_of("THEIRS"));
+        hold_loop();
+        chord(CTRL, 0, save ? 's' : 'q');
+        for (int i = 0; i < 4; i++) linger();
+        CHECK(unlink(in_root("late-keys")) == 0);
+        linger();
+        put(in_root("late-keys"), "", 0);
+        answer(ENTER);
+        free_loop();
+        WAIT_FOR(says(question_of(h)));
+        for (int i = 0; i < 3; i++) linger();
+        CHECK(unlink(in_root("late-keys")) == 0);
+        linger();
+        CHECK(alive(&status) && holds_text(path, file_of(first_line(h))));
+        still_asks(h, path);
+    }
+}
+
+/* Nor is one that does not fit the window, in its length or its height. */
+static void small_question(void)
+{
+    int status;
+    static const struct { hurdle h; uint32_t w, h_px; } rows[] = {  /* the first three (M) the tester's */
+        { FREE, 1, 1 }, { FREE, 30, 20 }, { FREE, 400, 18 }, { BOTH, 400, 18 },
+        { FREE, 900, 0 }, { FREE, 0, 600 }, { CHANGED, 0, 600 }, { PROTECTED, 0, 600 }, { BOTH, 0, 600 } };
+    for (size_t i = 0; i < sizeof rows / sizeof *rows; i++) {
+        hurdle h = rows[i].h;
+        const char *path = unsaved_start("small-question.txt", h);
+        /* 0 is just too small: a cell too narrow, or a pixel too low for two
+         * chrome rows and one of text (P). */
+        resize(rows[i].w ? rows[i].w : (uint32_t)((whole_cells(question_of(h)) - 1) * cell.w),
+               rows[i].h_px ? rows[i].h_px : (uint32_t)(3 * cell.h - 1));
+        linger();
+        chord(CTRL, 0, h == FREE ? 'q' : 's');
+        linger();
+        answer(ENTER);
+        linger();
+        CHECK(alive(&status) && holds_text(path, file_of(first_line(h))));
+        if (i == 0) {                       /* what cannot be answered can be withdrawn */
+            key(ESC);
+            resize(900, 600);
+            linger();
+            answer(ENTER);
+            linger();
+            CHECK(alive(&status) && !says(ask_discard) && shows_caret(0, 1));
+            chord(CTRL, 0, 'q');
+        } else {                            /* the new size answers nothing before its frame */
+            hold_present();
+            resize(900, 600);
+            answer(ENTER);
+            linger();
+            CHECK(alive(&status) && holds_text(path, file_of(first_line(h))));
+            free_present();
+        }
+        still_asks(h, path);
+    }
+
+    /* Nor one that a larger font cuts after it was whole. */
+    const char *path = unsaved_start("small-question.txt", FREE);
+    resize((uint32_t)(whole_cells(ask_discard) * cell.w), 600);
+    linger();
+    hold_loop();
+    for (int i = 0; i < 6; i++) chord(CTRL, 0, '=');
+    chord(CTRL, 0, 'q');
+    free_loop();
+    linger();
+    linger();
+    answer(ENTER);
+    linger();
+    CHECK(alive(&status) && holds_text(path, file_of("mine")));
+    resize((uint32_t)(2 * whole_cells(ask_discard) * cell.w), 600);
+    linger();
     answer(ENTER);
     CHECK(ended() == 0 && journals() == 0);
 }
@@ -1897,6 +2071,50 @@ static void pointing(void)
     quit(0);
 }
 
+/* A click means what was on the screen when it came, whatever the keys before
+ * it do to the text or the view meanwhile, and none is dropped. */
+static void quick_click(void)
+{
+    enum { ROWS = 100 };
+    static char text[ROWS * 16], want[ROWS * 16 + 64];
+    const char *path = in_root("quick.txt"), *const args[] = { path, NULL };
+    int n = 0;
+    for (int i = 0; i < ROWS; i++) n += snprintf(text + n, sizeof text - (size_t)n, "line %03d end\n", i);
+    put_text(path, text);
+    start(args);
+#define QUEUED(...) do { linger(); hold_loop(); __VA_ARGS__; free_loop(); } while (0)
+    QUEUED(key('a'), click(5, 3, 1), key('b'));
+    WAIT_FOR(shows_caret(5, 4));
+    QUEUED(key(ENTER), click(9, 4, 1), key('c'));       /* its line went down by one */
+    WAIT_FOR(shows_caret(10, 5));
+    QUEUED(key(PAGE_DOWN), click(2, 1, 1), key('d'));   /* the view comes back to it */
+    WAIT_FOR(shows_caret(2, 2));
+    chord(CTRL, 0, HOME);
+    WAIT_FOR(shows_caret(0, 0));
+    key(END);
+    WAIT_FOR(shows_caret(0, 13));
+    QUEUED(key('e'), click(0, 20, 1), key('f'));        /* the end of the line, not of what it was */
+    WAIT_FOR(shows_caret(0, 15));
+    QUEUED(key(ENTER), click(0, 20, 1), key('g'));      /* and not the next line */
+    WAIT_FOR(shows_caret(0, 16));
+    QUEUED(key('h'), pointer(4, 0, 1, true), pointer(4, 2, 0, false), pointer(4, 5, 0, false),
+           pointer(4, 5, 1, false), key('i'));
+    WAIT_FOR(shows_caret(4, 1));
+    QUEUED(key(BACK), click(7, 6, 1), click(7, 6, 1), key('j'));    /* the word */
+#undef QUEUED
+    WAIT_FOR(shows_caret(7, 7));
+    chord(CTRL, 0, 's');
+    n = snprintf(want, sizeof want, "aline 000 endefgh\n\nline 001 end\nldine 002 end\n003 end\nline 004 end\n"
+                 "linb\ne 005 j\n");
+    for (int i = 6; i < ROWS; i++)
+        n += snprintf(want + n, sizeof want - (size_t)n, i == 9 ? "linec %03d end\n" : "line %03d end\n", i);
+    WAIT_FOR(!holds_text(path, text));
+    linger();
+    if (!holds_text(path, want)) (void)fprintf(stderr, "wanted\n%.200s\n", want);
+    CHECK(holds_text(path, want));
+    quit(0);
+}
+
 /* Nor for being seen: the keys were sent before the window went away. */
 static void unseen(void)
 {
@@ -1920,8 +2138,8 @@ static void unseen(void)
     CHECK(ended() == 0 && journals() == 0);
 }
 
-/* Keys that wait cost nothing: the server answers no frame, so the third
- * motion waits, and the letters, sizes and the save stand behind it. */
+/* No key and no save waits for a frame: the server answers none. The size
+ * that does wait for it costs nothing. */
 static void waiting(void)
 {
     const char *path = in_root("waiting.txt"), *const args[] = { path, NULL };
@@ -1935,6 +2153,7 @@ static void waiting(void)
     linger();
     CHECK(kill(xvfb, SIGSTOP) == 0);
     CHECK(unlink(in_root("hold-loop")) == 0);
+    WAIT_FOR(holds(path, "abcd\n", 5));
     linger();
     uint64_t before = ticks();
     (void)usleep(1000000);
@@ -1942,7 +2161,6 @@ static void waiting(void)
     CHECK(kill(xvfb, SIGCONT) == 0);
     (void)printf("waiting for a frame: %llu ticks of 100 in 1 s\n", (unsigned long long)spent);
     CHECK(spent <= 1);                      /* (P) as in idle */
-    WAIT_FOR(holds(path, "abcd\n", 5));
     quit(0);
 }
 
@@ -2031,9 +2249,19 @@ static void cut_short(void)
     answer(ENTER);
     linger();
     CHECK(alive(&status));
+    window_away();                    /* a title without a window tells nobody */
     close_button();
     WAIT_FOR(strstr(title(), "Ctrl+Enter") != NULL);
     linger();
+    for (int i = 0; i < 2; i++) {
+        hold_loop();
+        window_back();
+        answer(ENTER);
+        free_loop();
+        linger();
+        CHECK(alive(&status) && strstr(title(), "Ctrl+Enter"));
+        if (i == 0) window_away();    /* nor when it was told before */
+    }
     answer(ENTER);
     CHECK(ended() == 0 && journals() == 0);
 }
@@ -2109,6 +2337,120 @@ static void large(void)
     quit_discard();
 }
 
+static void trace_read(const char *name, trace_loaded *t)
+{
+    os_dir dir;
+    os_file dump;
+    CHECK(os_dir_open(&dir, root) == OS_OK && os_file_open_at(&dump, &dir, name, OS_OPEN_READ) == OS_OK);
+    CHECK(trace_fmt_load_dump(&dump, t) == 0);
+    os_file_close(&dump);
+    os_dir_close(&dir);
+}
+
+/* The frames after the first key's up to the last key's. */
+static unsigned frames(const char *name)
+{
+    trace_loaded t;
+    uint64_t first = 0, last = 0;
+    trace_read(name, &t);
+    for (size_t i = 0; i < t.nrecs; i++) {
+        if (t.recs[i].ev != TRACE_T3_RENDER_DONE) continue;
+        if (!first) first = t.recs[i].frame_id;
+        last = t.recs[i].frame_id;
+    }
+    trace_fmt_dump_free(&t);
+    CHECK(first);
+    return (unsigned)(last - first);
+}
+
+/* Moves that stand in a queue end where the same moves end one by one, with
+ * the same rows in the window, and only their end is painted. */
+static void queued_moves(void)
+{
+    enum { MOVES = 150, LINES = 300 };
+    static const uint32_t moves[][2] = { { 0, RIGHT }, { 0, DOWN }, { 0, RIGHT }, { 0, UP }, { 0, DOWN }, { 0, END },
+        { 0, LEFT }, { CTRL, RIGHT }, { 0, PAGE_DOWN }, { 0, DOWN }, { SHIFT, RIGHT }, { 0, HOME }, { CTRL, LEFT },
+        { SHIFT, DOWN }, { 0, PAGE_UP }, { 0, RIGHT }, { 0, DOWN } };
+    static char text[LINES * 80], one[LINES * 80 + 1];
+    const char *path = in_root("moves.c"), *const args[] = { "--trace", in_root("moves.trace"), path, NULL };
+    size_t n = 0;
+    for (int i = 0; i < LINES; i++)
+        n += (size_t)snprintf(text + n, sizeof text - n, "%.*s%s %d;\n", i % 5, "\t\t\t\t",
+                              i % 7 == 3 ? "" : i % 3 ? "int m = other_name + 1" : "x = \xe6\xbc\xa2\xe6\xbc\xa2", i);
+    uint32_t *seen = NULL;
+    size_t size = 0;
+    for (int queued = 0; queued < 2; queued++) {
+        put(path, text, n);
+        start(args);
+        key(RIGHT);
+        WAIT_FOR(shows_caret(0, 1));
+        linger();
+        if (queued) hold_loop();
+        unsigned turn = 7;
+        for (int i = 0; i < MOVES; i++) {
+            turn = turn * 1103515245u + 12345u;
+            const uint32_t *m = moves[(turn >> 16) % (sizeof moves / sizeof *moves)];
+            chord(m[0], 0, m[1]);
+            if (!queued) (void)usleep(20000);
+        }
+        if (queued) free_loop();
+        if (!queued) {
+            linger();
+            linger();
+            picture p = look();
+            size = (size_t)p.w * (size_t)p.h * sizeof *p.px;
+            seen = malloc(size);
+            CHECK(seen);
+            memcpy(seen, p.px, size);
+        } else {
+            WAIT_FOR(!memcmp(seen, look().px, size));   /* both have the first size */
+        }
+        key('q');
+        chord(CTRL, 0, 's');
+        WAIT_FOR(!holds(path, text, n));
+        linger();
+        FILE *f = fopen(path, "rb");
+        CHECK(f);
+        if (!queued) {
+            one[fread(one, 1, sizeof one - 1u, f)] = 0;
+        } else {
+            CHECK(holds_text(path, one));
+        }
+        (void)fclose(f);
+        quit(0);
+    }
+    free(seen);
+    unsigned painted = frames("moves.trace");
+    (void)printf("%d queued moves: %u frames\n", MOVES, painted);
+    CHECK(painted <= MOVES / 10);
+}
+
+/* Home from the far end of a long indented line shows its indent again. */
+static void hidden_indent(void)
+{
+    const char *path = in_root("wide.c"), *const args[] = { path, NULL };
+    char text[2048];
+    int n = snprintf(text, sizeof text, "    int wide = 0");
+    while (n < 1900) n += snprintf(text + n, sizeof text - (size_t)n, " + value");
+    (void)snprintf(text + n, sizeof text - (size_t)n, ";\n    line();\n");
+    put_text(path, text);
+    start(args);
+    key(HOME);
+    WAIT_FOR(shows_caret(0, 4));
+    linger();
+    picture p = look();
+    size_t size = (size_t)p.w * (size_t)p.h * sizeof *p.px;
+    uint32_t *seen = malloc(size);
+    CHECK(seen);
+    memcpy(seen, p.px, size);
+    key(END);
+    WAIT_FOR((p = look(), !cells_same(&p, 0, 1, 4)));   /* the two indents no longer line up */
+    key(HOME);
+    WAIT_FOR(!memcmp(seen, look().px, size));
+    free(seen);
+    quit(0);
+}
+
 static void percentile(const trace_loaded *t, enum trace_ev to, const char *name, size_t least)
 {
     static uint64_t lat[TRACE_RING_CAP];
@@ -2151,16 +2493,117 @@ static void typing(void)
     (void)printf("Law 2: guard active=%d, %llu keys, %zu allocations on the UI thread, %zu on others\n",
                  active, keys, own, other);
     CHECK(active == 1 && keys >= KEYS / 2 && own == 0);
-    os_dir dir;
-    os_file dump;
     trace_loaded t;
-    CHECK(os_dir_open(&dir, root) == OS_OK && os_file_open_at(&dump, &dir, "typing.trace", OS_OPEN_READ) == OS_OK);
-    CHECK(trace_fmt_load_dump(&dump, &t) == 0);
+    trace_read("typing.trace", &t);
     percentile(&t, TRACE_T3_RENDER_DONE, "submit", KEYS / 2);
     percentile(&t, TRACE_T4_PRESENT_SUBMITTED, "present", 1);
     trace_fmt_dump_free(&t);
-    os_file_close(&dump);
-    os_dir_close(&dir);
+}
+
+/* A hotkey that another program grabbed holds the whole keyboard back until
+ * that program has looked at it (Cinnamon's window manager does so with each
+ * of its own). Ctrl+Enter, pressed meanwhile and before the question, comes
+ * when it is on the screen. It is no answer. */
+static void frozen_answer(void)
+{
+    enum { F9 = 0xffc6 };
+    int status;
+    for (int row = 0; row < 4; row++) {
+        bool replay = row & 1;
+        hurdle h = row < 2 ? FREE : CHANGED;
+        const char *path = unsaved_start("frozen.txt", h);
+        CHECK(!xcb_request_check(x, xcb_grab_key_checked(x, 1, top, XCB_MOD_MASK_ANY, code_of(F9),
+                                                         XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_SYNC)));
+        chord(CTRL, 0, h == FREE ? 'q' : 's');
+        key(F9);
+        answer(ENTER);
+        WAIT_FOR(says(question_of(h)));
+        for (int i = 0; i < 3; i++) linger();
+        (void)xcb_allow_events(x, replay ? XCB_ALLOW_REPLAY_KEYBOARD : XCB_ALLOW_ASYNC_KEYBOARD, XCB_CURRENT_TIME);
+        (void)xcb_ungrab_key(x, code_of(F9), top, XCB_MOD_MASK_ANY);
+        (void)xcb_flush(x);
+        linger();
+        CHECK(alive(&status) && holds_text(path, file_of(first_line(h))));
+        still_asks(h, path);
+    }
+}
+
+/* A close asks again when the window's thread has set the title of the
+ * question before and not yet sent its mark: the new question, in the title
+ * too, gets its mark later and can be answered. */
+static void title_twice(void)
+{
+    enum { SIZE = 4 << 20 };
+    static char text[SIZE];
+    const char *path = in_root("title.txt"), *const args[] = { path, NULL };
+    for (size_t i = 0; i < SIZE; i++) text[i] = i % 32u == 31u ? '\n' : 'x';
+    put(path, text, SIZE);
+    (void)setenv("PREVIEW_RUN_SMALL_MEMORY", "1", 1);
+    start(args);
+    (void)unsetenv("PREVIEW_RUN_SMALL_MEMORY");
+    key('a');
+    WAIT_FOR(shows_caret(0, 1));
+    CHECK(truncate(path, 100) == 0);
+    chord(CTRL, 0, END);
+    WAIT_FOR(strstr(title(), "another program") != NULL);
+    put(in_root("hold-title"), "", 0);
+    put(in_root("hold-mark"), "", 0);
+    hold_loop();
+    chord(CTRL, 0, 'q');
+    linger();               /* the thread has read all of the chord */
+    free_loop();
+    linger();               /* it is at the title */
+    close_button();         /* the one event it reads between the two */
+    linger();
+    CHECK(unlink(in_root("hold-title")) == 0);
+    WAIT_FOR(strstr(title(), "Ctrl+Enter") != NULL);
+    linger();
+    CHECK(unlink(in_root("hold-mark")) == 0);
+    linger();
+    CHECK(strstr(title(), "Ctrl+Enter"));
+    answer(ENTER);
+    CHECK(ended() == 0 && journals() == 0);
+}
+
+/* What a run without a private display must not do: this server stands for
+ * the user's own. It is in the environment, first as the only one the run may
+ * have, which is taken, and then beside the private ones. No window comes
+ * here either time, and nothing goes to the directories of the environment. */
+static void private_display(void)
+{
+    static const char *const vars[] = { "XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_RUNTIME_DIR", "XDG_CACHE_HOME", "HOME" };
+    const char *theirs = in_root("theirs");
+    char self[600], own[32];
+    ssize_t n = readlink("/proc/self/exe", self, sizeof self - 1u);
+    CHECK(n > 0 && mkdir(theirs, 0700) == 0);
+    self[n] = 0;
+    (void)snprintf(own, sizeof own, "%s-%s", display, display);
+    uint32_t events = XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY;
+    CHECK(!xcb_request_check(x, xcb_change_window_attributes_checked(x, top, XCB_CW_EVENT_MASK, &events)));
+    for (int spare = 0; spare < 2; spare++) {
+        editor = fork();
+        CHECK(editor >= 0);
+        if (editor == 0) {
+            (void)prctl(PR_SET_PDEATHSIG, SIGTERM);
+            (void)setenv("DISPLAY", display, 1);
+            (void)setenv("WAYLAND_DISPLAY", "wayland-0", 1);
+            for (size_t i = 0; i < sizeof vars / sizeof *vars; i++) (void)setenv(vars[i], theirs, 1);
+            if (!spare) {
+                int null = open("/dev/null", O_WRONLY);
+                (void)dup2(null, 1);
+                (void)dup2(null, 2);
+            }
+            execl(self, self, binary, fault, spare ? displays : own, "edit_save_quit", (char *)NULL);
+            _exit(127);
+        }
+        int status = 0;
+        WAIT_FOR(!alive(&status));
+        CHECK(WIFEXITED(status) && WEXITSTATUS(status) == (spare ? 0 : 1));
+    }
+    free(xcb_get_input_focus_reply(x, xcb_get_input_focus(x), NULL));
+    for (xcb_generic_event_t *e; (e = xcb_poll_for_event(x)); free(e))
+        CHECK((e->response_type & 0x7fu) == XCB_MAPPING_NOTIFY);    /* ours, and to every client */
+    CHECK(rmdir(theirs) == 0);
 }
 
 int main(int argc, char **argv)
@@ -2168,14 +2611,15 @@ int main(int argc, char **argv)
 #define CASE(name) { #name, name, false }
 #define ALONE(name) { #name, name, true }     /* it measures: nothing runs beside it */
     static const struct { const char *name; void (*run)(void); bool alone; } cases[] = {
-        CASE(edit_save_quit), CASE(wrong_bytes), CASE(failed_sync), CASE(crash), CASE(server_hangs),
+        CASE(private_display), CASE(edit_save_quit), CASE(wrong_bytes), CASE(failed_sync), CASE(crash), CASE(server_hangs),
         CASE(early_resize), CASE(small_sizes), CASE(unseen), CASE(waiting), CASE(full_disk),
         CASE(replace_asks), CASE(write_protected), CASE(font_sizes), CASE(discard_asks), CASE(double_quit), CASE(double_save),
         CASE(held_quit), CASE(held_save), CASE(questions), CASE(question_replaced), CASE(early_answer), CASE(narrow_question),
+        CASE(unmapped_question), CASE(late_answer), CASE(small_question),
         CASE(held_in_window), CASE(held_in_grab), CASE(no_key_list), CASE(new_facts), CASE(answered_twice),
         CASE(text_moves_on), CASE(measure), CASE(new_file), CASE(save_behind), CASE(slow_quit),
-        CASE(pointing), CASE(failed_says), CASE(saved_twice), CASE(changed_twice), CASE(failed_twice),
-        CASE(saved_then_closed), CASE(failed_not_closed), CASE(cut_short),
+        CASE(pointing), CASE(quick_click), CASE(queued_moves), CASE(hidden_indent), CASE(failed_says), CASE(saved_twice), CASE(changed_twice), CASE(failed_twice),
+        CASE(saved_then_closed), CASE(failed_not_closed), CASE(cut_short), CASE(frozen_answer), CASE(title_twice),
         ALONE(typing), ALONE(large), ALONE(idle) };
     unsigned from, to;
     if (argc < 4 || sscanf(argv[3], ":%u-:%u", &from, &to) != 2) {
@@ -2188,12 +2632,18 @@ int main(int argc, char **argv)
     (void)snprintf(b, sizeof b, argv[2][0] == '/' ? "%.0s%s" : "%s/%s", cwd, argv[2]);
     binary = a;
     fault = b;
+    displays = argv[3];
     (void)snprintf(base, sizeof base, "%s/build/preview-run", cwd);
     (void)mkdir(base, 0700);
     (void)snprintf(root, sizeof root, "%s/%d", base, (int)getpid());
     CHECK(mkdir(root, 0700) == 0);
-    static const char *const dirs[] = { "home", "data", "config", "run" };
-    for (size_t i = 0; i < sizeof dirs / sizeof *dirs; i++) CHECK(mkdir(in_root(dirs[i]), 0700) == 0);
+    /* Nothing started here, the server neither, sees the caller's display or
+     * directories. */
+    static const char *const dirs[][2] = { { "HOME", "home" }, { "XDG_DATA_HOME", "data" },
+        { "XDG_CONFIG_HOME", "config" }, { "XDG_RUNTIME_DIR", "run" }, { "XDG_CACHE_HOME", "cache" } };
+    CHECK(unsetenv("DISPLAY") == 0 && unsetenv("WAYLAND_DISPLAY") == 0 && unsetenv("WAYLAND_SOCKET") == 0);
+    for (size_t i = 0; i < sizeof dirs / sizeof *dirs; i++)
+        CHECK(mkdir(in_root(dirs[i][1]), 0700) == 0 && setenv(dirs[i][0], in_root(dirs[i][1]), 1) == 0);
 
     while (from <= to && !server_start(from)) from++;
     CHECK(from <= to);

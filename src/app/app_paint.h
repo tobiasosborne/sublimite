@@ -22,6 +22,7 @@ typedef struct app_paint_status {
     bool modified;
     app_paint_notice notice;
     const char *message; /* UTF-8 in place of notice, or NULL; lives as long as tabs */
+    const char *narrow; /* in place of a message that does not fit, or NULL to cut it; as message */
 } app_paint_status;
 
 typedef struct app_paint_frame {
@@ -40,8 +41,9 @@ typedef struct app_paint_result {
     render_rc render; /* consulted once layout is READY */
     render_need need;
     render_frame_id frame; /* nonzero on render acceptance */
-    viewport_answer answer; /* install only on LAYOUT_READY with a frame */
+    viewport_answer answer; /* the accepted frame's */
     bool retry_pressure; /* accepted changes may have released a visible glyph */
+    bool whole_message; /* the accepted frame's status row holds all of status.message */
 } app_paint_result;
 
 typedef enum app_paint_hit_kind {
@@ -54,6 +56,7 @@ typedef struct app_paint_hit {
     uint64_t tab; /* stable tab owner */
     uint64_t byte, lo, hi; /* raw boundary and cluster interval; absent gutter byte is UINT64_MAX */
     bool trailing; /* row-seam affinity for viewport */
+    viewport_anchor top; /* of the picture it was found in */
 } app_paint_hit;
 
 /* Prepay the largest configured grid, including both chrome rows and
@@ -76,6 +79,12 @@ render_rc app_paint_bind(app_paint *, render *, font_async *, const render_bindi
  * A new action needs a new intent serial. To repair chrome, ink or rank
  * for a presented intent, reuse its key and serial. */
 layout_result app_paint_begin(app_paint *, const app_paint_frame *);
+/* Lay the begun frame out, no more: nothing is submitted. On READY the
+ * answer is the intent's, true whether its frame is ever painted or not.
+ * The caller may install it and begin the next intent from it, which
+ * supersedes the frame, or go on to app_paint_step, which submits it.
+ * Other results are as in app_paint_step. */
+layout_result app_paint_layout(app_paint *, size_t credit, viewport_answer *);
 /* Advance once. MORE is runnable. On layout WAIT, service the shared reader
  * wake or supply a newer rank snapshot with begin. On render WAIT/BUSY,
  * route feedback and step again, or supersede with a newer committed frame.
@@ -86,7 +95,10 @@ app_paint_result app_paint_step(app_paint *, size_t credit);
 bool app_paint_step_all(app_paint *const *, size_t count, size_t credit, app_paint_result *);
 /* Release pending work before closing layout. Keep owed input for a new begin. */
 void app_paint_cancel(app_paint *);
-/* Q8 physical window pixel coordinates against the last accepted frame. */
+/* Q8 physical window pixel coordinates against the picture on the screen:
+ * the last accepted frame once the renderer reports it shown, until then
+ * the one before. Text, gutter and key are that picture's, which the caller
+ * brings to the present text; tabs are the accepted frame's. */
 app_paint_hit app_paint_hit_at(const app_paint *, int64_t x_q8, int64_t y_q8);
 
 #endif

@@ -5,7 +5,7 @@
 # vendor/ is imported). Register tests and fuzzers in tests/lanes.mk.
 #
 # Targets: all  check  check-lints  check-layers  check-san  check-law2
-#          check-contract  check-tsan  fuzz  fuzz-smoke  clean
+#          check-contract  check-run  check-drive  check-tsan  fuzz  fuzz-smoke  clean
 #          contract-gate  contract-reds (oracle-driven; not part of check)
 #
 # Independent objects use the available CPUs; an explicit make -j still wins.
@@ -265,7 +265,7 @@ $(foreach c,rel san tsan,$(eval $(B)/$(c)/tests/find_bench_test: $(B)/$(c)/bench
 # Its flat journal double must come ahead of the archives, so it is built as a
 # hooks object, which the link rules place there. savectl_writer_test runs the
 # same scenarios on the landed writer.
-SAVECTL_WRAPS := -Wl,--wrap=os_dir_sync,--wrap=os_file_sync,--wrap=os_stat_path,--wrap=os_rename_at,--wrap=os_file_pread,--wrap=work_submit,--wrap=os_vm_reserve
+SAVECTL_WRAPS := -Wl,--wrap=os_file_write,--wrap=os_dir_sync,--wrap=os_file_sync,--wrap=os_stat_path,--wrap=os_rename_at,--wrap=os_file_pread,--wrap=work_submit,--wrap=os_vm_reserve
 savectl_double = $(B)/$(1)/tests/support/savectl_journal_double_test_hooks.o $(B)/$(1)/src/file/file_test_hooks.o
 $(foreach c,rel san tsan,$(eval $(B)/$(c)/tests/savectl_test: $(call savectl_double,$(c))))
 $(foreach c,rel san tsan,$(eval $(B)/$(c)/tests/savectl_writer_test: $(B)/$(c)/src/file/file_test_hooks.o))
@@ -325,6 +325,16 @@ check-run: $(EDIT_BIN) $(B)/preview_run $(B)/preview_run_fault.so $(B)/preview_r
 	for part in 0 1 2; do $$run $$part/3 & pids="$$pids $$!"; done; \
 	for p in $$pids; do wait $$p || bad=1; done; \
 	$$run alone || bad=1; exit $$bad
+# The same binary under a keyboard, a mouse and another program that changes its
+# files: every scenario of tests/drive and the fixed random sessions (v2-p00).
+# Needs python3-xlib, numpy and PIL; fails without them.
+DRIVE_DISPLAYS ?= :360-:379
+DRIVE_JOBS ?= 4
+DRIVE_RUN = env -u DISPLAY -u WAYLAND_DISPLAY python3 -B
+.PHONY: check-drive
+check-drive: $(EDIT_BIN)
+	$(DRIVE_RUN) tests/drive/test_lane.py
+	$(DRIVE_RUN) tests/drive/lane.py --exe $(EDIT_BIN) --displays $(DRIVE_DISPLAYS) --jobs $(DRIVE_JOBS) --out $(B)/drive/lane
 $(B)/preview_run: tests/preview_run.c $(call libs_of,rel,L0) | $(B)
 	$(CC_RELEASE) $(WARN) $(REL_F) -Isrc $< $(call libs_of,rel,L0) -pthread -lxcb -ldl -lm -o $@
 $(B)/preview_run_fault.so: tests/preview_run_fault.c | $(B)
@@ -408,6 +418,7 @@ check:
 	@$(MAKE) --no-print-directory check-law2
 	@$(MAKE) --no-print-directory check-contract
 	@$(MAKE) --no-print-directory check-run
+	@$(MAKE) --no-print-directory check-drive
 	@echo "check: ok"
 
 # Contract self-tests that need no oracle (docs/decisions/v2-he7.16.md): the runner's own
@@ -595,7 +606,7 @@ check-tabs-exports: $(call libs_desc,rel) $(B)/rel/src/main.o
 	python3 -B tools/check_exports.py $(symbol_inputs) --module tabs
 
 # Raster transport witnesses interpose the real owner-side XCB intake.
-RASTER_TRANSPORT_WRAPS := xcb_present_select_input_checked xcb_shm_query_version_reply raster_draw_row xcb_sync_query_fence xcb_poll_for_reply os_now_ns xcb_poll_for_event xcb_poll_for_queued_event xcb_disconnect
+RASTER_TRANSPORT_WRAPS := xcb_present_select_input_checked xcb_shm_query_version_reply raster_draw_row xcb_shm_put_image xcb_sync_query_fence xcb_poll_for_reply os_now_ns xcb_poll_for_event xcb_poll_for_queued_event xcb_disconnect
 LDFLAGS_raster_transport_test := $(foreach s,$(RASTER_TRANSPORT_WRAPS),-Wl,--wrap=$(s))
 RASTER_LAW2_WRAPS := xcb_present_select_input_checked xcb_poll_for_event xcb_poll_for_queued_event
 LDFLAGS_law2_raster_test := $(REL_GUARD) $(foreach s,$(RASTER_LAW2_WRAPS),-Wl,--wrap=$(s))

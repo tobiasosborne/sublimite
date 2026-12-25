@@ -3,6 +3,7 @@
 #include <string.h>
 
 #include "app/app_paint.h"
+#include "app/app_trail.h"
 #include "app/private.h"
 #include "cmd/cmd.h"
 #include "config/config.h"
@@ -30,6 +31,7 @@
 /* (P) What plat can have queued ahead of a size: PLAT_ORDINARY_CAP events, one
  * paused and the close. */
 #define HELD 258u
+_Static_assert(APP_TRAIL_CAP == 2u * HELD, "a held click follows the events before it");
 /* (G) New bindings one frame may ask for before its motion is given up. */
 #define FRAME_TRIES 3u
 /* (G) One layout or edit slice between two looks at the input: a quarter of
@@ -43,6 +45,7 @@
 #define REPEAT_RATE_HZ 40u
 #define DOUBLE_CLICK_NS UINT64_C(400000000)
 #define WHEEL_ROWS 3
+#define MARGIN_ROWS 2u
 /* (G) Bytes one step may scan for a line start or a column (P: 4 pages). */
 #define LINE_SCAN_BYTES 16384u
 #define FONT_POINTS_STEP 1.0
@@ -56,8 +59,9 @@ typedef enum window_phase {
     WINDOW_SHUT_LAYOUT, WINDOW_SHUT_FONT, WINDOW_SHUT_RENDER, WINDOW_SHUT_PLAT
 } window_phase;
 
-/* What the pending frame's answer is for. Input behind a motion waits for
- * it, since the next command starts from its caret. */
+/* What the pending layout's answer is for. Input behind a motion waits for
+ * it, since the next command starts from its caret; it does not wait for the
+ * frame. */
 typedef enum window_answer { ANSWER_VIEW, ANSWER_CARET, ANSWER_WALK } window_answer;
 
 typedef enum window_frame {
@@ -101,7 +105,10 @@ struct app_window {
     plat_native_binding *lease;
     plat_surface surface;
     plat_event held[HELD];      /* input in its order, the oldest at first_held */
+    app_paint_hit seen[HELD];   /* of a pointer's event: what was on the screen there */
+    app_trail trail;            /* the edits a held click may have to follow */
     unsigned first_held, held_count;
+    uint64_t behind;            /* the last event the next frame waits for, or 0 */
     bool deaf;                  /* no room: plat is not listened to */
     bool drag;
     uint64_t click_ns, click_byte;
@@ -129,7 +136,9 @@ struct app_window {
     window_answer answer;
     cmd_id walk;
     viewport_intent intent;
+    bool placed;                /* the intent's answer is in the view */
     viewport_state view;
+    uint32_t margin;            /* rows kept between the caret and the edge */
     uint64_t preferred;
     uint64_t owner;             /* the buffer the fields above speak of */
     bool counted;               /* every line start is known */
@@ -148,7 +157,7 @@ struct app_window {
     window_ask ask;
     uint64_t asks;              /* counts the questions */
     uint64_t frame_asks, shown_asks, title_asks;    /* the one the begun frame, the accepted one, the title shows, or 0 */
-    uint64_t asked_ns;          /* when it was known to be presented, or 0 */
+    uint64_t marks, mark;       /* plat's mark behind the question on the screen, or 0 */
     unsigned agreed;            /* app_consent of the running save that Ctrl+Enter began */
     bool save_due;              /* asked for while a save ran */
     const char *path;           /* as given; NULL once its open has failed */
@@ -201,7 +210,7 @@ static void say(app_window *w, const char *message)
 {
     w->message = message;
     w->ask = ASK_NONE;
-    w->asked_ns = 0;
+    w->mark = 0;
     repaint(w);
 }
 
@@ -212,10 +221,25 @@ static void ask(app_window *w, window_ask what, const char *question)
     w->asks++;
 }
 
-/* The window shows question number asks. */
+/* The window shows question number asks, all of it. Only a key that goes
+ * down from now on can answer it, so plat marks the time among them. */
 static void asked(app_window *w, uint64_t asks)
 {
-    if (w->ask != ASK_NONE && asks == w->asks && !w->asked_ns) w->asked_ns = os_now_ns();
+    if (w->ask == ASK_NONE || asks != w->asks || w->mark) return;
+    plat_window_cmd c = { .op = PLAT_MARK, .u.mark = w->marks + 1u };
+    if (plat_window(w->plat, &c).code == PLAT_OK) w->mark = ++w->marks;
+    else w->a->moved = true;    /* the window's thread is at the one before */
+}
+
+/* What the window showed went with its size or its place on the screen. The
+ * question counts again with the next frame, or title, that has it. What an
+ * unmapped window is given counts for nothing: no key comes before it is
+ * mapped, and that comes through here. A window behind another one counts as
+ * seen. */
+static void unshown(app_window *w)
+{
+    w->mark = 0;
+    w->shown_asks = w->title_asks = 0;
 }
 
 static void withdraw(app_window *w)
@@ -334,7 +358,8 @@ static app_result build(app_window *w)
         .slots = GLYPH_SLOTS, .live_cells = cells };
     size_t paint = (cells + 4u * (size_t)cols) * sizeof(render_cell) +
                    2u * (size_t)cols * (FONT_KEY_MAX_BYTES + 2u * sizeof(size_t) + sizeof(uint64_t)) +
-                   (size_t)rows * sizeof(render_strip) + SHEET_SLOTS * sizeof(render_tile_view) +
+                   (size_t)rows * sizeof(render_strip) + cells * sizeof(layout_hit) +
+                   (rows + 1u) * sizeof(layout_row) + SHEET_SLOTS * sizeof(render_tile_view) +
                    4u * sizeof(tabs_tab) + 65536u;
     font_async_size size;
     const font_sheet *first = font_bootstrap(em_px(w) < 22u ? 15u : 30u);   /* the two bakes */
@@ -464,13 +489,28 @@ static void act(app_window *w, viewport_action action, window_answer answer)
 {
     uint64_t serial = w->intent.serial + 1u;
     w->intent = (viewport_intent){ .serial = serial, .action = action };
+    w->placed = false;
+    w->margin = MARGIN_ROWS;
     w->answer = answer;
     w->frame = FRAME_DUE;
+}
+
+/* Where the place hit was found at is in the present text. The left half of
+ * a character stays before it, the right half behind it. */
+static uint64_t followed(const app_window *w, const app_paint_hit *hit)
+{
+    app_trail_hold hold = hit->kind == APP_PAINT_GUTTER ? APP_TRAIL_LINE_START :
+                          hit->lo == hit->hi ? APP_TRAIL_LINE_END :
+                          hit->byte == hit->lo ? APP_TRAIL_NEXT : APP_TRAIL_PREVIOUS;
+    return app_trail_follow(&w->trail, hit->key.text, hit->byte, hold);
 }
 
 void app_window_change(app_window *w, const app_buffer *b, const edit_change *c)
 {
     if (b != live(w) || b->owner != w->owner) return;
+    edit_boundary at;
+    edit_read(b->edit, &at);
+    app_trail_add(&w->trail, c, piece_snapshot_view(at.snapshot), at.revision + 1u);
     w->change = *c;
     w->change_from = c->revision;   /* text serials are revisions plus one */
     w->view.top.byte = viewport_rebase(w->view.top.byte, c->off, c->old_len, c->new_len, false);
@@ -532,6 +572,7 @@ static void adopt(app_window *w, app_buffer *b)
     w->preferred = UINT64_MAX;
     w->seen_saves = b->saves_ended;
     w->change = (edit_change){ 0 };
+    app_trail_clear(&w->trail);
     act(w, VIEWPORT_RESTORE, ANSWER_VIEW);
 }
 
@@ -767,9 +808,9 @@ static bool enters(const plat_key *k) { return cmd_key(k->keysym, 0, NULL, 0).id
 
 /* Ctrl+Enter answers the question that was presented before the key went
  * down. While one stands that was not, it does nothing at all. */
-static window_run agree(app_window *w, uint64_t received_ns)
+static window_run agree(app_window *w, uint64_t mark)
 {
-    if (w->ask == ASK_NONE || !w->asked_ns || received_ns < w->asked_ns) return RUN_DONE;
+    if (w->ask == ASK_NONE || !w->mark || mark != w->mark) return RUN_DONE;
     if (w->ask == ASK_DISCARD) {
         withdraw(w);
         quit(w, true);
@@ -788,7 +829,7 @@ static window_run key(app_window *w, const plat_event *e)
     if (enters(k)) {
         /* A stale press may be of a key that went down in another window. */
         unsigned mods = k->mods & ~(unsigned)(PLAT_MOD_CAPS | PLAT_MOD_NUM);
-        if (k->action == PLAT_PRESS && !k->stale && mods == PLAT_MOD_CTRL) return agree(w, e->t0_ns);
+        if (k->action == PLAT_PRESS && !k->stale && mods == PLAT_MOD_CTRL) return agree(w, k->mark);
     }
     if (k->action == PLAT_RELEASE) return RUN_DONE;
     cmd c = cmd_key(k->keysym, k->mods, k->utf8, k->text == PLAT_TEXT_INLINE ? k->len : 0);
@@ -810,7 +851,16 @@ static window_run key(app_window *w, const plat_event *e)
     return r;
 }
 
-static window_run button(app_window *w, const plat_event *e)
+/* The view shows the text hit was found in, at the same place. */
+static bool still(const app_window *w, const app_paint_hit *hit, uint64_t text)
+{
+    const viewport_anchor *a = &hit->top, *b = &w->view.top;
+    return hit->key.text == text && a->byte == b->byte && a->hscroll_cols == b->hscroll_cols &&
+           a->subrow_q8 == b->subrow_q8;
+}
+
+/* hit is what e's place showed when it came. */
+static window_run button(app_window *w, const plat_event *e, const app_paint_hit *hit)
 {
     const plat_pointer *p = &e->u.pointer;
     bool move = e->kind == PLAT_EV_MOTION;
@@ -821,29 +871,32 @@ static window_run button(app_window *w, const plat_event *e)
         return RUN_DONE;
     }
     app_buffer *b = ready(w);
-    if (!b) return move ? RUN_DONE : waits(w);
-    app_paint_hit hit = app_paint_hit_at(w->paint, (int64_t)p->x_px * RENDER_Q8_ONE,
-                                         (int64_t)p->y_px * RENDER_Q8_ONE);
-    if (hit.kind != APP_PAINT_TEXT && (hit.kind != APP_PAINT_GUTTER || hit.byte == UINT64_MAX))
+    if (!b) return waits(w);
+    if (hit->kind != APP_PAINT_TEXT && (hit->kind != APP_PAINT_GUTTER || hit->byte == UINT64_MAX))
         return RUN_DONE;
+    if (hit->key.buffer != b->owner) return RUN_DONE;
     edit_boundary at;
     edit_read(b->edit, &at);
-    if (hit.key.buffer != b->owner || hit.key.text != at.revision + 1u) return RUN_DONE;
+    uint64_t byte = followed(w, hit);
     if (!move) {
-        bool again = e->t0_ns - w->click_ns < DOUBLE_CLICK_NS && hit.byte == w->click_byte;
+        bool again = e->t0_ns - w->click_ns < DOUBLE_CLICK_NS && byte == w->click_byte;
         w->clicks = again ? w->clicks % 3u + 1u : 1u;
         w->click_ns = e->t0_ns;
-        w->click_byte = hit.byte;
+        w->click_byte = byte;
         w->drag = w->clicks == 1u;
         if (w->message) say(w, NULL);
     }
     bool extend = move || (p->mods & PLAT_MOD_SHIFT);
-    if (app_buffers_caret(b, hit.byte, extend ? at.selection.active.anchor : hit.byte).status != APP_OK)
+    if (app_buffers_caret(b, byte, extend ? at.selection.active.anchor : byte).status != APP_OK)
         return RUN_DONE;
     w->preferred = UINT64_MAX;
-    w->view.top.visual_end = hit.trailing;
+    w->view.top.visual_end = hit->trailing;
     if (w->clicks > 1u && !move) act(w, w->clicks == 2u ? VIEWPORT_SELECT_WORD : VIEWPORT_SELECT_LINE, ANSWER_CARET);
-    else act(w, VIEWPORT_RESTORE, ANSWER_VIEW);
+    else if (still(w, hit, at.revision + 1u)) act(w, VIEWPORT_RESTORE, ANSWER_VIEW);
+    else {
+        act(w, VIEWPORT_FOLLOW, ANSWER_VIEW);   /* its text may be out of the view by now */
+        w->margin = 0;
+    }
     if (!w->input_first) w->input_first = e->seq;
     w->input_last = e->seq;
     return RUN_DONE;
@@ -852,6 +905,7 @@ static window_run button(app_window *w, const plat_event *e)
 static void surface(app_window *w, const plat_surface *s)
 {
     w->surface = *s;
+    unshown(w);
     if (w->phase != WINDOW_SURFACE) {
         w->bind_due = true;
         return;
@@ -865,12 +919,12 @@ static void surface(app_window *w, const plat_surface *s)
     else app_fail(w->a, r.why);
 }
 
-static window_run event(app_window *w, const plat_event *e)
+static window_run event(app_window *w, const plat_event *e, const app_paint_hit *hit)
 {
     switch (e->kind) {
     case PLAT_EV_KEY: return key(w, e);
     case PLAT_EV_BUTTON:
-    case PLAT_EV_MOTION: return button(w, e);
+    case PLAT_EV_MOTION: return button(w, e, hit);
     case PLAT_EV_CLOSE: return leave(w);
     case PLAT_EV_SURFACE: case PLAT_EV_EXPOSE: case PLAT_EV_LOST: break;    /* receive's */
     case PLAT_EV_FOCUS: if (!e->u.focused) w->drag = false; break;
@@ -885,7 +939,15 @@ static void enqueue(app_window *w, const plat_event *e)
     /* Before the first surface plat is read past a full queue, because the
      * surface may stand behind it. */
     if (w->held_count == HELD || (w->held_count == HELD - 1u && e->kind != PLAT_EV_CLOSE)) return;
-    w->held[(w->first_held + w->held_count++) % HELD] = *e;
+    /* Of moves in a row only the last counts. */
+    bool again = w->held_count && e->kind == PLAT_EV_MOTION &&
+                 w->held[(w->first_held + w->held_count - 1u) % HELD].kind == PLAT_EV_MOTION;
+    if (!again) w->held_count++;
+    unsigned at = (w->first_held + w->held_count - 1u) % HELD;
+    w->held[at] = *e;
+    if (e->kind == PLAT_EV_BUTTON || e->kind == PLAT_EV_MOTION)
+        w->seen[at] = app_paint_hit_at(w->paint, (int64_t)e->u.pointer.x_px * RENDER_Q8_ONE,
+                                       (int64_t)e->u.pointer.y_px * RENDER_Q8_ONE);
 }
 
 /* The window's size and its damage are state: they count at once, whatever
@@ -937,7 +999,7 @@ static void input(app_window *w)
             wheel += e->u.pointer.dy_q8;
             if (!first) first = e->seq;
             last = e->seq;
-        } else if (wheel || event(w, e) == RUN_AGAIN) {
+        } else if (wheel || event(w, e, &w->seen[w->first_held]) == RUN_AGAIN) {
             break;
         }
         w->first_held = (w->first_held + 1u) % HELD;
@@ -1007,19 +1069,22 @@ static layout_result begin(app_window *w, app_buffer *b)
     w->intent.origin = w->view;
     w->intent.selection = (viewport_selection){ at.selection.active.cursor, at.selection.active.anchor,
                                                 w->preferred };
-    app_paint_frame f = { .intent = w->intent,
+    viewport_intent intent = w->intent;
+    if (w->placed) intent.action = VIEWPORT_RESTORE;    /* it has moved the view already */
+    app_paint_frame f = { .intent = intent,
         .source = { .snapshot = at.snapshot, .validate = file_backing_validate,
                     .rank_serial = b->rank_serial },
         .previous_text = w->change_from, .change = w->change, .tabs = w->tabs,
-        .status = { .modified = unsaved(b), .message = status_message(w, b) },
-        .gutter_cols = w->gutter, .tab_cols = w->style.width, .margin_rows = 2,
+        .status = { .modified = unsaved(b), .message = status_message(w, b),
+                    .narrow = w->ask == ASK_NONE ? NULL : "Widen the window to answer" },
+        .gutter_cols = w->gutter, .tab_cols = w->style.width, .margin_rows = w->margin,
         .input_first = w->input_first, .input_last = w->input_last };
     w->ink = font_async_paint_serial(w->font, w->face.version);
     w->frame_asks = w->ask == ASK_NONE ? 0 : w->asks;
     return app_paint_begin(w->paint, &f);
 }
 
-/* The accepted frame's answer becomes the state. */
+/* The layout's answer becomes the state, painted or not. */
 static void install(app_window *w, app_buffer *b, const viewport_answer *answer)
 {
     edit_boundary at;
@@ -1027,6 +1092,7 @@ static void install(app_window *w, app_buffer *b, const viewport_answer *answer)
     viewport_selection s = w->intent.selection;
     window_answer kind = w->answer;
     w->answer = ANSWER_VIEW;
+    w->placed = true;
     if (!viewport_accept(&w->view, &s, &w->intent, answer)) return;
     if (kind == ANSWER_WALK) {
         cmd c = { .id = w->walk };
@@ -1054,6 +1120,26 @@ static void again(app_window *w)
     w->frame = FRAME_CLEAN;
 }
 
+/* No frame of this text can be painted, one with a message neither: the
+ * title tells it. The next key tries again. */
+static void unreadable(app_window *w)
+{
+    w->lost = true;
+    w->a->moved = true;
+    w->answer = ANSWER_VIEW;
+    w->frame = FRAME_CLEAN;
+}
+
+/* Input that came while the frame was laid out goes before it: what is
+ * painted is the latest state. Only what stood in the queue when that began
+ * does, so that a stream of input cannot hold every frame back. */
+static bool catches_up(app_window *w)
+{
+    if (!w->held_count) return false;
+    if (!w->behind) w->behind = w->held[(w->first_held + w->held_count - 1u) % HELD].seq;
+    return w->held[w->first_held].seq <= w->behind;
+}
+
 static void paint(app_window *w)
 {
     app_buffer *b = live(w);
@@ -1069,8 +1155,8 @@ static void paint(app_window *w)
             }
             w->frame = FRAME_PENDING;
         }
-        app_paint_result r = app_paint_step(w->paint, UTF8_GRAPHEME_BUDGET);
-        switch (r.layout) {
+        viewport_answer answer;
+        switch (app_paint_layout(w->paint, UTF8_GRAPHEME_BUDGET, &answer)) {
         case LAYOUT_MORE: continue;
         case LAYOUT_WAIT: return;       /* the reader's wake */
         case LAYOUT_STALE:
@@ -1078,25 +1164,39 @@ static void paint(app_window *w)
             again(w);
             return;
         case LAYOUT_CONFLICT:
-            /* No frame of this text can be painted, one with a message
-             * neither: the title tells it. The next key tries again. */
-            w->lost = true;
-            w->a->moved = true;
-            w->answer = ANSWER_VIEW;
-            w->frame = FRAME_CLEAN;
+            unreadable(w);
             return;
         case LAYOUT_READY: break;
         }
+        install(w, b, &answer);
+        if (catches_up(w)) {
+            input(w);
+            if (w->a->session == SESSION_DRAINING || w->a->end.step != APP_STEP_MORE || live(w) != b) return;
+        }
+        if (w->frame == FRAME_DUE) continue;    /* a newer state takes the frame's place */
+        receive(w);     /* what came until now was meant for the picture before this one */
+        if (w->a->end.step != APP_STEP_MORE) return;
+        app_paint_result r = app_paint_step(w->paint, UTF8_GRAPHEME_BUDGET);
+        if (r.layout == LAYOUT_CONFLICT) {
+            unreadable(w);
+            return;
+        }
+        ASSERT(r.layout == LAYOUT_READY);
         switch (r.render) {
         case RENDER_OK:
             measure_submit(w);
-            w->shown_asks = w->frame_asks;
+            /* bind gives a low window more rows than it has. A size or map
+             * taken just before the submit is not in this frame: the next
+             * binding's counts. No test holds the window at that point. */
+            w->shown_asks = r.whole_message && !w->bind_due && w->binding.client_height <= w->surface.pixel_h
+                          ? w->frame_asks : 0;
+            if (!w->shown_asks) w->mark = 0;    /* it was in the picture before */
             w->lost = false;
             w->tries = 0;
             w->frame = r.retry_pressure || w->frame == FRAME_AGAIN ? FRAME_DUE : FRAME_CLEAN;
             w->input_first = w->input_last = 0;
+            w->behind = 0;
             w->a->moved = true;
-            install(w, b, &r.answer);
             return;
         case RENDER_MORE: continue;
         case RENDER_STALE: continue;
@@ -1162,7 +1262,10 @@ static void title(app_window *w, const app_buffer *b)
 {
     window_title want = w->lost ? w->ask != ASK_NONE ? TITLE_ASKS : TITLE_LOST
                                 : unsaved(b) ? TITLE_MARKED : TITLE_PLAIN;
-    if (want == w->titled && (want != TITLE_ASKS || w->title_asks == w->asks)) return;
+    if (want == w->titled && (want != TITLE_ASKS || w->title_asks == w->asks)) {
+        asked(w, w->title_asks);    /* its mark may have been refused */
+        return;
+    }
     plat_window_cmd c = { .op = PLAT_TITLE };
     switch (want) {
     case TITLE_NONE:

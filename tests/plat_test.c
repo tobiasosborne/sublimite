@@ -207,6 +207,118 @@ static void pointer_activation(void)
     f_fini();
 }
 
+/* A press with the server's time, as a real key has it. */
+static void press_now(void)
+{
+    uint32_t mask = XCB_EVENT_MASK_PROPERTY_CHANGE;
+    xcb_connection_t *c = xcb_connect(xvfb_display, NULL);
+    REQUIRE(!xcb_connection_has_error(c));
+    xcb_window_t w = xcb_generate_id(c);
+    xcb_create_window(c, 0, w, f_root, 0, 0, 1, 1, 0, XCB_WINDOW_CLASS_INPUT_ONLY, XCB_COPY_FROM_PARENT,
+                      XCB_CW_EVENT_MASK, &mask);
+    xcb_change_property(c, XCB_PROP_MODE_APPEND, w, XCB_ATOM_WM_NAME, XCB_ATOM_STRING, 8, 0, NULL);
+    REQUIRE(xcb_flush(c) > 0);
+    xcb_generic_event_t *e = xcb_wait_for_event(c);
+    REQUIRE(e && e->response_type == XCB_PROPERTY_NOTIFY);
+    xcb_key_press_event_t key = {.response_type = XCB_KEY_PRESS, .detail = 38, .root = f_root, .event = f_window,
+        .same_screen = 1, .time = ((xcb_property_notify_event_t *)e)->time};
+    free(e);
+    f_send(&key, sizeof key);
+    xcb_disconnect(c);
+}
+
+/* A press counts as behind a mark only if the server's clock has it later
+ * than the mark, however late either is read. */
+static void mark_press(plat *p, uint64_t mark)
+{
+    os_sleep_ns(UINT64_C(2000000));     /* P: the server counts whole milliseconds */
+    press_now();
+    f_key(38, false, 0);
+    plat_event e = f_find(p, PLAT_EV_KEY);
+    REQUIRE(e.u.key.action == PLAT_PRESS && e.u.key.mark == mark);
+    e = f_find(p, PLAT_EV_KEY);
+    REQUIRE(e.u.key.action == PLAT_RELEASE && e.u.key.mark == 0);
+}
+
+/* Commands keep their order, so a title that is there was behind the mark. */
+static void mark_taken(plat *p, uint64_t mark)
+{
+    char title[] = "mark 00";
+    title[5] = (char)('0' + mark / 10 % 10);
+    title[6] = (char)('0' + mark % 10);
+    f_command(p, (plat_window_cmd){.op = PLAT_MARK, .u.mark = mark});
+    f_command(p, (plat_window_cmd){.op = PLAT_TITLE, .u.title = title});
+    f_title(title);
+}
+
+static void marks(void)
+{
+    f_init();
+    plat *p = f_open();
+    REQUIRE(plat_window(p, &(plat_window_cmd){.op = PLAT_MARK}).code == PLAT_INVALID);
+    mark_press(p, 0);
+    uint64_t mark = 7;
+    for (; mark < 10; mark++) {
+        /* The server has the press before the mark; the window's thread
+         * reads it after it sent the mark. */
+        atomic_store(&f_deaf, true);
+        press_now();
+        f_sync();
+        mark_taken(p, mark);
+        atomic_store(&f_deaf, false);
+        plat_event e = f_find(p, PLAT_EV_KEY);
+        REQUIRE(e.u.key.action == PLAT_PRESS && e.u.key.mark == 0);
+        f_key(38, false, 0);
+        e = f_find(p, PLAT_EV_KEY);
+        REQUIRE(e.u.key.action == PLAT_RELEASE);
+        mark_press(p, mark);
+    }
+
+    /* A press between two marks that are both on their way is before the newer. */
+    atomic_store(&f_deaf, true);
+    mark_taken(p, mark++);
+    os_sleep_ns(UINT64_C(2000000));
+    press_now();
+    f_sync();
+    os_sleep_ns(UINT64_C(2000000));
+    mark_taken(p, mark);
+    atomic_store(&f_deaf, false);
+    plat_event e = f_find(p, PLAT_EV_KEY);
+    REQUIRE(e.u.key.action == PLAT_PRESS && e.u.key.mark == 0);
+    f_key(38, false, 0);
+    e = f_find(p, PLAT_EV_KEY);
+    REQUIRE(e.u.key.action == PLAT_RELEASE);
+    mark_press(p, mark);
+
+    /* The times alone, read in the right order. The clock wraps after 2^32
+     * ms (P). A time of 0 is none, also where the clock may have come to it. */
+    static const struct { uint32_t mark_ms, press_ms; bool later; } rows[] = {
+        {1000, 1001, true}, {1000, 1000, false}, {1000, 999, false}, {1000, 0, false},
+        {UINT32_MAX, 1, true}, {UINT32_MAX, UINT32_MAX, false}, {UINT32_MAX - 9u, 20, true},
+        {5, UINT32_MAX - 4u, false}, {UINT32_MAX, 0, false}, {0, 1, true}, {0, 0, false},
+        {0, UINT32_MAX, false}, {INT32_MAX, (uint32_t)INT32_MAX + 1u, true},
+    };
+    atomic_store(&f_timed, true);
+    for (size_t i = 0; i < sizeof rows / sizeof *rows; i++) {
+        atomic_store(&f_property_ms, rows[i].mark_ms);
+        atomic_store(&f_press_ms, rows[i].press_ms);
+        mark_taken(p, ++mark);
+        mark_press(p, rows[i].later ? mark : 0);
+    }
+    atomic_store(&f_timed, false);
+
+    /* A mark whose notice is lost counts for no press, and the next one does. */
+    atomic_store(&f_lose_properties, true);
+    mark_taken(p, ++mark);
+    mark_press(p, 0);
+    atomic_store(&f_lose_properties, false);
+    mark_press(p, 0);
+    mark_taken(p, ++mark);
+    mark_press(p, mark);
+    f_close(&p);
+    f_fini();
+}
+
 static void lost(bool full)
 {
     f_init();
@@ -793,6 +905,7 @@ int main(int argc, char **argv)
     if (argc != 2 || !strcmp(argv[1], "surface")) surface();
     if (argc != 2 || !strcmp(argv[1], "pressure")) pressure();
     if (argc != 2 || !strcmp(argv[1], "pointer")) pointer_activation();
+    if (argc != 2 || !strcmp(argv[1], "marks")) marks();
     if (argc != 2 || !strcmp(argv[1], "lost")) { lost(false); lost(true); }
     if (argc != 2 || !strcmp(argv[1], "stress")) stress();
     if (argc != 2) {

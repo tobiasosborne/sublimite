@@ -58,7 +58,8 @@ static inline void ap_open_on(ap_fixture *f, uint32_t cols, uint32_t rows,
      * covers fixed painter metadata, with room for four tab records. */
     size_t paint_bytes = (cells + 4 * (size_t)cols) * sizeof(render_cell) +
         2 * (size_t)cols * (FONT_KEY_MAX_BYTES + 2 * sizeof(size_t) + sizeof(uint64_t)) +
-        AP_SHEET * sizeof(render_tile_view) + 4 * sizeof(tabs_tab);
+        AP_SHEET * sizeof(render_tile_view) + 4 * sizeof(tabs_tab) +
+        rows * (sizeof(layout_row) + cols * sizeof(layout_hit));
     assert(base_arena_init(&f->paint_arena, paint_bytes) == 0);
     assert(tabs_init(&f->paint_arena, 4, &f->tabs)); /* room for paging and reordering */
     tabs_view live;

@@ -1381,6 +1381,28 @@ static inline void s_custody_handovers(void)
     expect_written(&r, 1, 0, 0, 1);
     buf_close(&r, 0);
     rig_stop(&r);
+    /* The disk of the user's file is full, at once or within the text. */
+    for (int64_t room = 0; room <= 3; room += 3) {
+        AGAIN(room ? "disk full after 3 bytes" : "disk full");
+        buf_open(&r, 0, &a, "full.txt", "disk", false);
+        type(&a, "x ");
+        atomic_store(&disk_room, room);
+        CHECK(save(&a) == SAVECTL_OK);
+        pump(&r);
+        expect(&a, SAVECTL_IDLE_CLEAN, SAVECTL_SAVE_FAILED, SAVECTL_FILE_IO, true);
+        CHECK(atomic_load(&disk_room) == 0 && model(&a).failure.native_error == OS_E_NOSPC);
+        CHECK(a.last.result == SAVECTL_PRIOR && holds(a.path, "disk") && a.fences == 0);
+        CHECK(count_names(r.dir, ".sublimite-v2-") == 0);
+        expect_written(&r, 0, 0, 0, 0);
+        type(&a, "y "); /* the text was kept, and goes on */
+        atomic_store(&disk_room, -1);
+        CHECK(save(&a) == SAVECTL_OK);
+        pump(&r);
+        expect(&a, SAVECTL_IDLE_CLEAN, SAVECTL_SAVED, SAVECTL_OK, false);
+        CHECK(holds(a.path, "y x disk"));
+        buf_close(&r, 0);
+        rig_stop(&r);
+    }
     AGAIN("temp sync refused");
     buf_open(&r, 0, &a, "ts.txt", "disk", false);
     type(&a, "x ");
