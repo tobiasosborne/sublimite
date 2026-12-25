@@ -40,6 +40,7 @@ struct app_paint {
     render *renderer;
     font_async *font;
     render_limits limits;
+    uint32_t runtime_slots;
     render_binding binding;
     bool staged;
     paint_phase phase;
@@ -85,17 +86,30 @@ static render_cell blank(uint32_t fg, uint32_t bg)
     return (render_cell){.atlas_slot = RENDER_NO_SLOT, .fg = fg, .bg = bg};
 }
 
-bool app_paint_open(base_arena *arena, layout *l, const render_limits *limits, app_paint **out)
+render_rc app_paint_open(base_arena *arena, layout *l, const render_limits *limits,
+                         const font_async_caps *font, app_paint **out, render_need *need)
 {
-    if (!arena || !l || !limits || !out || !limits->cols || limits->cols > UINT32_MAX / 2 ||
-        limits->rows < CHROME_ROWS || limits->rows == UINT32_MAX)
-        return false;
+    if (need) *need = (render_need){0};
+    if (!arena || !arena->base || !l || !limits || !font || !out || !limits->cols ||
+        limits->cols > UINT32_MAX / 2 || limits->rows < CHROME_ROWS || limits->rows == UINT32_MAX)
+        return RENDER_INVALID;
     size_t cols = limits->cols, rows = (size_t)limits->rows + 1, cell_bytes, tab_bytes;
     size_t count;
-    if (__builtin_mul_overflow(cols, rows, &count) ||
-        __builtin_mul_overflow(count, sizeof(render_cell), &cell_bytes) ||
-        __builtin_mul_overflow(cols, 2 * sizeof(tab_glyph), &tab_bytes))
-        return false;
+    if (__builtin_mul_overflow(cols, rows, &count))
+        count = SIZE_MAX;
+    size_t cell_limit = limits->cells < font->live_cells ? limits->cells : font->live_cells;
+    if (count > cell_limit || __builtin_mul_overflow(count, sizeof(render_cell), &cell_bytes)) {
+        if (need) *need = (render_need){RENDER_FIELD_CELLS, count, cell_limit};
+        return RENDER_CAPACITY;
+    }
+    size_t slots = limits->runtime_slots;
+    if (slots > RENDER_NO_SLOT - SHEET_SLOTS) slots = RENDER_NO_SLOT - SHEET_SLOTS;
+    if (font->slots > slots) {
+        if (need) *need = (render_need){RENDER_FIELD_RUNTIME, font->slots, slots};
+        return RENDER_CAPACITY;
+    }
+    if (__builtin_mul_overflow(cols, 2 * sizeof(tab_glyph), &tab_bytes))
+        return RENDER_CAPACITY;
 
     base_arena_mark_t mark = base_arena_mark(arena);
     app_paint *p = base_arena_alloc(arena, sizeof *p, _Alignof(app_paint));
@@ -106,9 +120,10 @@ bool app_paint_open(base_arena *arena, layout *l, const render_limits *limits, a
     tab_glyph *keys = base_arena_alloc(arena, tab_bytes, _Alignof(tab_glyph));
     if (!p || !grid || !chrome || !owners || !runs || !keys) {
         base_arena_reset_to_mark(arena, mark);
-        return false;
+        return RENDER_CAPACITY;
     }
-    *p = (app_paint){.layout = l, .limits = *limits, .rows = grid, .runs = runs, .tab_glyphs = keys};
+    *p = (app_paint){.layout = l, .limits = *limits, .runtime_slots = (uint32_t)font->slots,
+        .rows = grid, .runs = runs, .tab_glyphs = keys};
     for (size_t i = 0; i < 2; ++i) {
         p->pictures[i].tabs = chrome + 2 * i * cols;
         p->pictures[i].status = p->pictures[i].tabs + cols;
@@ -120,7 +135,7 @@ bool app_paint_open(base_arena *arena, layout *l, const render_limits *limits, a
     memset(runs, 0, rows / 2 * sizeof *runs);
     memset(keys, 0, tab_bytes);
     *out = p;
-    return true;
+    return RENDER_OK;
 }
 
 static picture *candidate(app_paint *p) { return &p->pictures[1 - p->front]; }
@@ -196,7 +211,18 @@ render_rc app_paint_bind(app_paint *p, render *renderer, font_async *font,
         (p->font && p->font != font) || b->overscan != 1 || b->rows < CHROME_ROWS ||
         b->sheet.first != 0 || b->sheet.count != SHEET_SLOTS || b->runtime.first != SHEET_SLOTS)
         return RENDER_INVALID;
-    if (b->cols > p->limits.cols || b->rows > p->limits.rows) return RENDER_CAPACITY;
+    if (b->cols > p->limits.cols) {
+        if (need) *need = (render_need){RENDER_FIELD_COLS, b->cols, p->limits.cols};
+        return RENDER_CAPACITY;
+    }
+    if (b->rows > p->limits.rows) {
+        if (need) *need = (render_need){RENDER_FIELD_ROWS, b->rows, p->limits.rows};
+        return RENDER_CAPACITY;
+    }
+    if (b->runtime.count != p->runtime_slots) {
+        if (need) *need = (render_need){RENDER_FIELD_RUNTIME, p->runtime_slots, b->runtime.count};
+        return RENDER_INVALID;
+    }
 
     font_async_version v = version(b->font);
     const font_sheet *s = font_async_sheet(font, v);

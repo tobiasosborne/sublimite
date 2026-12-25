@@ -108,6 +108,36 @@ static void flat(const char *text, uint64_t caret)
     }
 }
 
+static void admit_capacity(void)
+{
+    ap_fixture f;
+    ap_open(&f, COLS, ROWS, 2, "");
+    size_t cells = COLS * (ROWS + 1);
+    render_limits limits = {.cols = COLS, .rows = ROWS, .cells = cells, .runtime_slots = 2};
+    font_async_caps caps = {.slots = 2, .live_cells = cells - 1};
+    render_need need;
+    app_paint *out = f.paint;
+    base_arena_mark_t mark = base_arena_mark(&f.paint_arena);
+    assert(app_paint_open(&f.paint_arena, f.layout, &limits, &caps, &out, &need) == RENDER_CAPACITY);
+    assert(need.field == RENDER_FIELD_CELLS && need.required == cells && need.supported == cells - 1);
+    assert(out == f.paint && base_arena_mark(&f.paint_arena) == mark);
+
+    caps.live_cells = cells;
+    --limits.runtime_slots;
+    assert(app_paint_open(&f.paint_arena, f.layout, &limits, &caps, &out, &need) == RENDER_CAPACITY);
+    assert(need.field == RENDER_FIELD_RUNTIME && need.required == 2 && need.supported == 1);
+    render_binding wrong = f.binding;
+    --wrong.runtime.count;
+    assert(app_paint_bind(f.paint, f.render, f.font, &wrong, &need) == RENDER_INVALID);
+    assert(need.field == RENDER_FIELD_RUNTIME && need.required == 2 && need.supported == 1);
+    wrong = f.binding;
+    ++wrong.cols;
+    assert(app_paint_bind(f.paint, f.render, f.font, &wrong, &need) == RENDER_CAPACITY);
+    assert(need.field == RENDER_FIELD_COLS && need.required == COLS + 1 && need.supported == COLS);
+    ap_submit(&f);
+    ap_close(&f);
+}
+
 static void sequence(void)
 {
     ap_fixture f;
@@ -344,6 +374,39 @@ static void settled_damage(void)
     ap_close(&f);
 }
 
+static void over_capacity(void)
+{
+    /* Two runtime slots for the three distinct, single-cell text keys. */
+    ap_fixture f;
+    ap_open(&f, COLS, ROWS, 2, "éàç");
+    assert(ap_submit(&f).retry_pressure);
+    assert(!ap_submit(&f).retry_pressure);
+    assert(os_waitset_add(&f.wait, os_wake_fd(work_pool_wake(&f.font_workers)), OS_WAIT_IN, 2) == OS_OK);
+    uint64_t deadline = os_now_ns() + UINT64_C(10000000000);
+    font_async_version v = {1, 1};
+    render_image_id a, b;
+    while (!font_async_identity(f.font, v, AP_SHEET, &a) ||
+           !font_async_identity(f.font, v, AP_SHEET + 1, &b)) {
+        work_mailbox_drain(&f.font_workers, font_mail, f.font);
+        font_async_update update = {0};
+        font_async_rc rc = font_async_step(f.font, 8, &update);
+        assert(rc == FONT_ASYNC_MORE || rc == FONT_ASYNC_WAIT || rc == FONT_ASYNC_OK);
+        if (rc == FONT_ASYNC_WAIT) ap_wait(&f, deadline);
+    }
+    uint64_t ink = font_async_paint_serial(f.font, v);
+    assert(ap_submit(&f).retry_pressure);
+    assert(!ap_submit(&f).retry_pressure);
+    assert(font_async_paint_serial(f.font, v) == ink);
+    assert(picture[1][5].atlas_slot == a.slot && picture[1][5].glyph_index == a.version);
+    assert(picture[1][6].atlas_slot == b.slot && picture[1][6].glyph_index == b.version);
+    assert(picture[1][7].atlas_slot == RENDER_ASCII_COUNT && picture[1][7].glyph_index == 1);
+    work_mailbox_drain(&f.font_workers, font_mail, f.font);
+    font_async_update update = {0};
+    assert(font_async_step(f.font, 8, &update) == FONT_ASYNC_OK);
+    assert(update.paint_serial == ink);
+    ap_close(&f);
+}
+
 static void font_activation(void)
 {
     ap_fixture f;
@@ -477,12 +540,14 @@ static void shared_reader(void)
 
 int main(int argc, char **argv)
 {
+    if (argc == 1 || !strcmp(argv[1], "capacity")) admit_capacity();
     if (argc == 1 || !strcmp(argv[1], "sequence")) sequence();
     if (argc == 1 || !strcmp(argv[1], "chrome-scroll")) chrome_scroll();
     if (argc == 1 || !strcmp(argv[1], "status-fields")) status_fields();
     if (argc == 1 || !strcmp(argv[1], "wrap-relabel")) wrap_and_relabel();
     if (argc == 1 || !strcmp(argv[1], "pressure")) pressure_and_chrome_keys();
     if (argc == 1 || !strcmp(argv[1], "settlement")) settled_damage();
+    if (argc == 2 && !strcmp(argv[1], "over-capacity")) over_capacity();
     if (argc == 1 || !strcmp(argv[1], "activation")) font_activation();
     if (argc == 1 || !strcmp(argv[1], "shared-reader")) shared_reader();
     puts("app_paint: frame, refusal, edit ancestry, row damage, font keys and settlement, reader, pointer, status and scroll");

@@ -6,6 +6,14 @@ shared binding with `app_paint_bind` after configure or a font replacement. The 
 a tab row, a status row and one extra scrolling text row. The UI loop supplies one layout owner per
 painter and can share one navigation reader among painters.
 
+Use the work area of the target screen at the smallest allowed cell size to choose the largest
+grid. The caller budgets `cols × (rows + 1)` live cells in font_async, including both fixed
+rows and the overscan. The presenter checks this budget at open and checks the caller's slot
+count against the renderer's capacity and each binding. Resizes inside the admitted grid reuse
+the same storage. A larger grid returns RENDER_CAPACITY with the missing dimension, and needs
+a new painter and font service sized off the input path. `font_async_caps.live_cells` is fixed
+through that service's lifetime.
+
 For an edit that inserts a byte at the caret, the caller's frame can look like this.
 
 ```c
@@ -46,7 +54,8 @@ to install the viewport. For rank, chrome, pressure or ink repair, pass the same
 key and serial with a zero input range. A newer rank snapshot resumes a suspended seek with its
 original action. A presented seek, scroll or follow is repaired with RESTORE and its accepted
 answer. A pressure result schedules one input-free retry, and later eligible frames revisit refused
-artwork in screen order. The pointer returns accepted buffer and tab owners and the L4 hit interval.
+artwork in screen order. Use `app_paint_cancel` before closing the layout.
+`app_paint_hit_at` returns accepted buffer and tab owners and the L4 hit interval.
 Within a cluster, `byte == hi` indicates the after edge. `trailing` carries viewport row affinity.
 
 ## Design choices
@@ -115,10 +124,10 @@ font settlement. All readings below are non-probative due to load above 2.
   frame ID with LAYOUT_CONFLICT, drops the now-mismatched hit map and requires FULL on the next
   begin. The two public calls need a shared commit guarantee for that race if an accepted
   render packet must always have a presented layout.
-- The font_async review found a pressure loop when a candidate screen contains more distinct
-  non-ASCII glyphs than the admitted slots. The fixtures here give the real font service room
-  for their distinct keys and inject PRESSURE for the independent retry check. The S+1
-  integration case waits for the scheduled internal font_async fix.
+- The S+1 witness gives two font slots to three distinct text glyphs. It fails on the original
+  font_async and passes with the fix at `0f45c717`: two glyphs settle, the third keeps a marker,
+  and a repeat decoration runs without more admissions or paint changes. The independent
+  retry-order witness injects PRESSURE and checks title, bullet and text ordering.
 - The prescribed contract display range `:230–:235` is refused by the base checkout's
   `tests/contract/sandbox.py` validator, which permits `:120–:199`. The unmodified runner
   returns 2 before starting Xvfb. The requested range needs an upstream reservation.
@@ -132,7 +141,11 @@ The inert-guard fixture expects the old base suite to reject first, and `law2_ap
 now rejects the inert guard first. The fixtures reported 29 of 31 passing. Their source is outside
 this bead's ownership.
 
-The standalone contract display probe returned 2. A scratch copy of the harness with its
+`make check-layers` and `make check-law2` returned 0 with six isolated links and 14 release
+suites. `make check-tsan` returned 0 with 24 threaded suites. The app-only export inventory
+also returned 0 with all nine entry points reserved for the L5 loop.
+
+`make check-contract` and the standalone runner display probe returned 2. A scratch copy of the harness with its
 range validator set to the prescribed `:230–:235` returned 0 with 64 passing records on
 `:230`, `:231` and `:232`. The real harness owns and reaps each Xvfb by PID with `-noreset`.
 The tracked harness is the source of the official display refusal.

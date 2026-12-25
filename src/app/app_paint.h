@@ -55,9 +55,12 @@ typedef struct app_paint_hit {
     bool trailing; /* row-seam affinity for viewport */
 } app_paint_hit;
 
-/* Prepay submit storage. Failure rolls back the arena and leaves out alone.
- * Use the returned adapters when opening font_async and render. */
-bool app_paint_open(base_arena *, layout *, const render_limits *, app_paint **);
+/* Prepay the largest configured grid, including both chrome rows and
+ * the extra text row. Pass the same font caps the caller uses at font open.
+ * A cell/slot shortfall is RENDER_CAPACITY with required and supported
+ * counts in need. Failure preserves the arena and out. */
+render_rc app_paint_open(base_arena *, layout *, const render_limits *, const font_async_caps *,
+                         app_paint **, render_need *);
 font_async_sources app_paint_font_sources(app_paint *);
 render_image_state app_paint_identity(void *, render_generation, uint32_t slot, render_image_id *);
 

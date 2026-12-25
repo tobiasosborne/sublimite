@@ -53,19 +53,25 @@ static inline void ap_open_on(ap_fixture *f, uint32_t cols, uint32_t rows,
     assert(base_arena_init(&f->layout_arena, (size_t)VIEWPORT_DISPLAY_MAX * 256) == 0);
     assert(layout_open(&f->layout_arena, (layout_limits){rows - 1, cols, UTF8_GRAPHEME_BUDGET},
                        reader, &f->layout) == LAYOUT_READY);
-    assert(base_arena_init(&f->paint_arena, (cells + cols) * 64 + sizeof(tabs_tab) * 16) == 0);
+    /* Budget the cell grid, double-buffered chrome, two deferred glyph
+     * tokens and two owners per column. A sheet's worth of descriptors
+     * covers fixed painter metadata, with room for four tab records. */
+    size_t paint_bytes = (cells + 4 * (size_t)cols) * sizeof(render_cell) +
+        2 * (size_t)cols * (FONT_KEY_MAX_BYTES + 2 * sizeof(size_t) + sizeof(uint64_t)) +
+        AP_SHEET * sizeof(render_tile_view) + 4 * sizeof(tabs_tab);
+    assert(base_arena_init(&f->paint_arena, paint_bytes) == 0);
     assert(tabs_init(&f->paint_arena, 4, &f->tabs)); /* room for paging and reordering */
     tabs_view live;
     assert(tabs_open(f->tabs, 1, (const uint8_t *)"draft", sizeof "draft" - 1,
                      false, (tabs_view){0}, &live));
-    assert(app_paint_open(&f->paint_arena, f->layout, &limits, &f->paint));
-    assert(piece_reserve_create(&f->reserve) == PIECE_OK);
-    assert(piece_open_copy(f->reserve, (const uint8_t *)content, strlen(content), &f->tree) == PIECE_OK);
-    assert(piece_snapshot_take(f->tree, &f->snapshot) == PIECE_OK);
     /* Font work caps from the rendered trial fixtures in v2-4tr.2. */
     font_async_caps caps = {.font = {.faces = 4, .face_bytes = 4u << 20, .scratch_bytes = 2u << 20,
         .max_outlines = 31, .max_edges = 512, .max_shape_visits = 32768,
         .max_cell_width = w, .max_cell_height = h}, .slots = slots, .live_cells = cells};
+    assert(app_paint_open(&f->paint_arena, f->layout, &limits, &caps, &f->paint, NULL) == RENDER_OK);
+    assert(piece_reserve_create(&f->reserve) == PIECE_OK);
+    assert(piece_open_copy(f->reserve, (const uint8_t *)content, strlen(content), &f->tree) == PIECE_OK);
+    assert(piece_snapshot_take(f->tree, &f->snapshot) == PIECE_OK);
     font_async_size size;
     assert(font_async_measure(&caps, &size) == FONT_ASYNC_OK);
     assert(base_arena_init(&f->font_arena, size.service_bytes) == 0);
