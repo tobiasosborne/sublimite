@@ -475,3 +475,13 @@ LDFLAGS_law2_font_test := $(REL_GUARD)
 
 $(B)/rel/bench/font_async_bench: $(B)/rel/bench/font_async_bench.o $(call libs_of,rel,L3 L1 L0)
 	$(CC_RELEASE) $(REL_F) -pthread $^ $(LDLIBS) -o $@
+
+# Tabs: the work count comes from the hooks variant (v2-4tr.5).
+$(foreach c,rel san tsan,$(eval $(B)/$(c)/tests/tabs_test: $(B)/$(c)/src/tabs/tabs_test_hooks.o))
+LDFLAGS_law2_tabs_test := $(REL_GUARD)
+$(B)/rel/bench/tabs_bench: $(B)/rel/bench/tabs_bench.o $(call libs_of,rel,L4 L1 L0)
+	$(CC_RELEASE) $(REL_F) -pthread $^ $(LDLIBS) -o $@
+check-lints: check-tabs-exports
+.PHONY: check-tabs-exports
+check-tabs-exports: $(call libs_desc,rel) $(B)/rel/src/main.o
+	python3 -B tools/check_exports.py $(symbol_inputs) --module tabs

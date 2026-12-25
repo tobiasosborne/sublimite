@@ -13,7 +13,15 @@ v2 is a clean-slate rebuild on branch `v2`. v1 (`main`, `~/.local/bin/sublimite`
 5. **Settled decisions stay settled.** C11 (`-std=c11 -Wall -Wextra -Werror -Wshadow -Wconversion -Wswitch-enum`); Linux is first-class (X11 GL 3.3 + XShm raster; Wayland EGL-only); Windows is second-class (keep only `os.h` / `plat.h` portability seams; no Windows builds in MVP); no GUI toolkit; raw xcb/xkbcommon/wayland-client; GL 3.3 via dlopen on a worker; piece tree + chunked add buffer; static link; AGPL-3.0-or-later. Do not re-ask. Speculative features listed in `docs/PLAN_V2.md` §1 stay out until a real repro opens a post-cutover bead.
 6. **Docs in lockstep.** A design choice made while coding goes into `docs/decisions/<bead>.md`; a review into `docs/reviews/`; each session ends with a `docs/worklog/YYYY-MM-DD.md` entry and an updated `HANDOFF.md`.
 7. **Tracking is beads only** (`bd`). No TODO files, no issue lists in markdown.
-8. **Reviews are triaged, not transcribed.** A finding becomes its own bead only if it would affect trial use (data loss, crash, hang, wrong text on screen, typing lag). Everything else goes into one backlog bead per review, pulled only when a user, fuzzer or trace points at it.
+8. **At most two review rounds, then accept or reject** (Tobias, 2026-12-25: "max 2 rounds: if nits and minors left then
+   accept. if blockers or majors reject."). One review, one fix round, one re-check; there is no third look of any kind.
+   Every finding carries a severity. BLOCKER: loses or corrupts text, crashes, hangs, or breaks the build. MAJOR: wrong
+   text or clearly wrong behaviour that a user or a planned caller will reach, or a broken signed contract on such a
+   path. MINOR or NIT: everything else, including faults that need an unusual font, a forged input or a state nothing can
+   reach. The reviewer states the path that reaches a BLOCKER or MAJOR; without a path it is MINOR. Only MINORs and NITs
+   left, after either round: land, and file them in one backlog bead, pulled only when a user, fuzzer or trace points at
+   one. A BLOCKER or MAJOR left after round 2: rejected, and the advisor decides once. Docs, briefs and test-only changes
+   get no review.
 9. **Red-green TDD.** Write the failing test (or fuzz op / bench) first, see it fail, implement to green, refactor. The bead report shows the red run and the green run.
 
 ## v2 mechanical anti-decay rules (script-enforced in `make check-lints`)
