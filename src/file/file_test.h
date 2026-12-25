@@ -24,9 +24,8 @@ enum {
     FILE_STEP_DIR_SYNCED
 };
 
-/* Install the step hook used by this file's save jobs and, when f is
- * NULL, by the synchronous file_temp_* core. */
-void file_test_set_step_hook(file *f, void (*step)(void *ctx, int step),
-                             void *ctx);
+/* Install the step hook of the file_temp_* core (every thread; install it
+ * before the job that is to see it is submitted). */
+void file_test_set_step_hook(void (*step)(void *ctx, int step), void *ctx);
 
 #endif

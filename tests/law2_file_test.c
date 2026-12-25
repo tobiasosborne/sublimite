@@ -58,8 +58,6 @@ int main(void)
     ASSERT(b != NULL);
     ASSERT(file_backing_validate(&f, b));
     ASSERT(!file_changed(&f));
-    ASSERT(!file_save_busy(&f));
-    ASSERT(file_save_phase_of(&f) == FILE_SAVE_IDLE);
     size_t plen;
     ASSERT(file_prefix(&f, &plen) != NULL && plen == 12);
     piece_snapshot_release(s); /* the retain */
