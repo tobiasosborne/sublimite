@@ -784,6 +784,40 @@ void os_unmap(os_map *m)
     m->addr = NULL;
     m->len = 0;
 }
+
+os_err os_shared_map_create(os_shared_map *out, size_t len, int *fd)
+{
+    *out = (os_shared_map){0};
+    *fd = -1;
+    if (!len || len > (uint64_t)INT64_MAX) return fail_with(OS_E_INVAL);
+    os_file f = {memfd_create(EDIT_APP_ID "-shared", MFD_CLOEXEC | MFD_ALLOW_SEALING)};
+    if (f.fd < 0) return fail();
+    int allocated;
+    RETRY(allocated, fallocate(f.fd, 0, 0, (off_t)len));
+    os_err rc = allocated < 0 ? fail() : OS_OK;
+    if (rc == OS_OK && fcntl(f.fd, F_ADD_SEALS, F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL) < 0)
+        rc = fail();
+    if (rc == OS_OK) {
+        void *p = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED, f.fd, 0);
+        if (p != MAP_FAILED) {
+            *out = (os_shared_map){p, len};
+            *fd = f.fd;
+            return OS_OK;
+        }
+        rc = fail();
+    }
+    int saved = errno;
+    os_file_close(&f);
+    errno = saved;
+    return rc;
+}
+
+void os_shared_map_release(os_shared_map *m)
+{
+    if (m->addr) (void)munmap(m->addr, m->len);
+    *m = (os_shared_map){0};
+}
+
 os_err os_vm_reserve(void **out, size_t len)
 {
     *out = NULL;

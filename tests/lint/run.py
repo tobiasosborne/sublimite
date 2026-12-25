@@ -107,7 +107,10 @@ def factory_symbols():
         obj = root / 'probe.o'
         for symbol, module, expected in (('plat_open', 'plat_factory', 0),
                                          ('plat_window', 'plat_factory', 1),
-                                         ('plat_open', 'x11', 1)):
+                                         ('plat_open', 'x11', 1),
+                                         ('render_driver_xshm', 'raster', 0),
+                                         ('render_driver_xshm', 'x11', 1),
+                                         ('render_driver_null', 'raster', 1)):
             subprocess.run(['cc', '-xc', '-c', '-o', obj, '-'],
                            input=f'void {symbol}(void) {{}}\n', text=True, check=True)
             subprocess.run(['ar', 'rcs', archive, obj], check=True)
@@ -121,7 +124,7 @@ def factory_symbols():
                 print(f'factory-symbols: FAIL {module}/{symbol}, expected exit {expected}, got {result.returncode}')
                 print(result.stdout + result.stderr, end='')
                 return False
-    print('factory-symbols: only plat_factory owns plat_open and its other symbols require the module prefix')
+    print('factory-symbols: only plat_factory owns plat_open, only raster render_driver_xshm, and their other symbols require the module prefix')
     return True
 
 
