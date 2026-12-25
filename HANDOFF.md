@@ -7,7 +7,7 @@ Read order: this file → `CLAUDE.md` → `docs/PLAN_V2.md` → `docs/decisions/
 - v2 replaces v1. v1 is in cold maintenance: no v1 work (A32).
 - **Goal:** the earliest X11 editor Tobias can use, without giving up crash safety. The scope of the first trial is A32.
 - Landed on 2026-12-25: 1.34 file follow-up, 1.35 checkpoint abort, 2.2 render, 2.3 viewport, 2.4 layout, 2.5 guard by
-  thread, 2.6 font. Details are in the [worklog](docs/worklog/2026-12-25.md).
+  thread, 2.6 font, 2.7 tabs. Details are in the [worklog](docs/worklog/2026-12-25.md).
 - All Wave 1 and Wave 2 contracts are signed. Do not write a new spec where one exists. If code shows a signed text is
   wrong, amend it with the evidence.
 
@@ -30,9 +30,9 @@ has a brief in `docs/briefs/`. `bd list --status in_progress` names what is runn
 
 | Branch | What it is |
 |---|---|
-| `t3/implement-x11-platform-window` 251f325 | X11 window (v2-4tr.3), first round. The follow-up runs: errata PE1 to PE4 in the plat spec, `docs/briefs/W2-plat-window-followup.md`. |
-| `t3/implement-tab-strip-module` 0a3b91b | Tabs (v2-4tr.5), finished, in landing review. |
-| (no push yet) | 2b-1 writer (v2-0fv.28) and font_async (v2-4tr.2), running. |
+| `t3/implement-x11-platform-window` e9d9d8c | X11 window (v2-4tr.3), finished, in landing review as local `t3/land-plat-window` 25558b2 (merged with v2; children start with an empty signal mask). |
+| `t3/implement-journal-writer` 827f675 | 2b-1 journal writer (v2-0fv.28), finished, in landing review as local `t3/land-journal-writer` e6eb9d7. |
+| (no push yet) | font_async (v2-4tr.2), running. Next in Track B: raster, `docs/briefs/W2-raster.md`, after the plat window lands. |
 | `t3/implement-edit-core` dd58ba7 | edit-core, to be finished after 2b-1. Only `tests/lanes.mk` conflicts. |
 | `t3/journal-runtime` a94af15 | Journal runtime from before A28. A source of parts, not a base. |
 | `t3/wip-2b1-append-bench` c0a571e | Append latency bench. **Its default run writes over 1 TB. Do not run or land it as it is.** |
