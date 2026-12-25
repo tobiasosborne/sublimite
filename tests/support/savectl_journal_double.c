@@ -118,7 +118,7 @@ static journal_request *request(journal *j, kind k)
                                                .result = {.status = JOURNAL_WAIT}};
             return &j->requests[i];
         }
-    CONTRACT(!"a request is leaked");
+    CONTRACT(j == NULL); /* a request is leaked */
     return NULL;
 }
 static journal_position grow(journal *j, size_t bytes)
@@ -223,7 +223,7 @@ journal_err journal_append(journal *j, const journal_record *r, journal_request 
             CONTRACT(save.cancelled.checkpoint_commit_sequence <= j->info.last_commit);
             step = CUT_ENDED;
             break;
-        default: CONTRACT(!"phase"); return JOURNAL_IO;
+        default: CONTRACT(j == NULL); /* phase */ return JOURNAL_IO;
         }
     }
     if (step == CUT_PREPARED) {
@@ -364,7 +364,6 @@ journal_err journal_checkpoint_request(journal *j, uint64_t owner, piece_snapsho
     if (refused(j, SJ_CHECKPOINT, &e) || (e = condition(j)) != JOURNAL_OK) return e;
     if (j->units < SJ_CHECKPOINT_UNITS) return JOURNAL_LIMIT;
     j->units -= SJ_CHECKPOINT_UNITS;
-    j->info.checkpoints++;
     j->info.checkpoint_current = goal.current_id;
     j->info.checkpoint_saved = goal.saved_id;
     if (target != NULL) {
@@ -398,6 +397,7 @@ static void run_checkpoints(journal *j)
             continue;
         }
         visible(j, q, 4 * JOURNAL_HEADER_BYTES);
+        j->info.checkpoints++;
         j->info.last_commit = q->result.position.sequence;
         if (!q->owned) q->kind = K_FREE;
     }

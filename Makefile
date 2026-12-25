@@ -245,6 +245,16 @@ $(foreach c,san tsan fuzz,$(eval $(B)/$(c)/src/render/render.o $(B)/$(c)/src/ren
 LDFLAGS_file_test := -Wl,--wrap=os_file_sync,--wrap=os_dir_sync,--wrap=os_fault_register,--wrap=os_rename_at,--wrap=os_fault_poll,--wrap=os_fault_retire,--wrap=os_unmap,--wrap=os_stat_at,--wrap=os_file_pread,--wrap=openat
 $(foreach c,rel san tsan,$(eval $(B)/$(c)/tests/file_test: $(B)/$(c)/src/file/file_test_hooks.o))
 $(foreach c,rel san tsan,$(eval $(B)/$(c)/tests/find_bench_test: $(B)/$(c)/bench/find_bench))
+# savectl (v2-0fv.32): faults at the os and work seams and the file step hooks.
+# Its flat journal double comes ahead of the archives, in savectl_test only;
+# savectl_writer_test runs the same scenarios on the landed writer.
+SAVECTL_WRAPS := -Wl,--wrap=os_dir_sync,--wrap=os_file_sync,--wrap=os_stat_path,--wrap=os_rename_at,--wrap=os_file_pread,--wrap=work_submit
+SAVECTL_DOUBLE = $(B)/$(1)/tests/support/savectl_journal_double.o $(B)/$(1)/src/file/file_test_hooks.o
+$(foreach c,rel san tsan,$(eval $(B)/$(c)/tests/savectl_test: $(call SAVECTL_DOUBLE,$(c))))
+$(foreach c,rel san tsan,$(eval $(B)/$(c)/tests/savectl_test: private LDLIBS := $(SAVECTL_WRAPS) $(LDLIBS)))
+$(foreach c,rel san tsan,$(eval $(B)/$(c)/tests/savectl_test: private LDFLAGS_savectl_test := $(B)/$(c)/tests/support/savectl_journal_double.o))
+$(foreach c,rel san tsan,$(eval $(B)/$(c)/tests/savectl_writer_test: $(B)/$(c)/src/file/file_test_hooks.o))
+LDFLAGS_savectl_writer_test := $(SAVECTL_WRAPS),--wrap=os_file_pwrite_once,--wrap=os_file_sync_data
 # Undo (v2-0fv.8) runs on the real tree (v2-0fv.17). Its suite observes the
 # span/count arrays offered to the batch planner and can refuse a replay step;
 # it shares piece_harness.h, so it links the piece hooks object too.

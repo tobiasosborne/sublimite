@@ -1,0 +1,1111 @@
+/* The call sequences that both of savectl's suites run, one on the flat
+ * journal and one on the landed writer, with the same literal expectations at
+ * every quiet point. That is the comparison of what the controller sees. */
+#ifndef TESTS_SAVECTL_SCENARIOS_H
+#define TESTS_SAVECTL_SCENARIOS_H
+
+#include "savectl_rig.h"
+
+#define TEST(name) rig_test = name; rig_t r; rig_start(&r); buf a; (void)a
+#define AGAIN(name) rig_test = name; rig_start(&r)
+
+static inline void expect(const buf *b, savectl_phase phase, savectl_outcome outcome,
+                          savectl_err error, bool dirty)
+{
+    savectl_model m = model(b);
+    if (m.phase == phase && m.outcome == outcome && m.failure.error == error && m.dirty == dirty)
+        return;
+    fprintf(stderr, "%s: phase %d outcome %d error %d (origin %d, %d, %d) dirty %d; "
+            "expected %d %d %d %d\n", rig_test, m.phase, m.outcome, m.failure.error,
+            m.failure.origin, m.failure.service_error, m.failure.native_error, m.dirty,
+            phase, outcome, error, dirty);
+    BROKEN("model");
+}
+static inline void expect_written(const rig_t *r, unsigned prepared, unsigned declared,
+                                  unsigned finished, unsigned cancelled)
+{
+    written w = wrote(r);
+    if (w.prepared == prepared && w.declared == declared && w.finished == finished &&
+        w.cancelled == cancelled) return;
+    fprintf(stderr, "%s: wrote %u %u %u %u, expected %u %u %u %u\n", rig_test, w.prepared,
+            w.declared, w.finished, w.cancelled, prepared, declared, finished, cancelled);
+    BROKEN("records");
+}
+/* Admit a save and stop it with PREPARED durable and the rename not done. */
+static inline void to_writing(rig_t *r, buf *b)
+{
+    b->fence_after = 1;
+    b->fence_answer = SAVECTL_BUSY;
+    CHECK(save(b) == SAVECTL_OK);
+    pump(r);
+    expect(b, SAVECTL_WRITING, SAVECTL_ADMITTED, SAVECTL_OK, true);
+    expect_written(r, wrote(r).prepared, wrote(r).declared, wrote(r).finished, wrote(r).cancelled);
+}
+
+/* ---- the 22 states ------------------------------------------------------------------- */
+typedef enum action { A_SAVE, A_RESOLVE, A_RELOAD, A_KEEP, A_TAKE, A_REBASE, A_DESTROY, A_COUNT } action;
+
+/* The signed answers (spec, table and "out-of-order actions"), by hand.
+ * resolve is accepted in a stuck DIRSYNC_RETRY, FINISHING, RECOVERY_PENDING_*
+ * and CONFLICT_CANCEL, also during close. */
+#define B SAVECTL_BUSY
+#define O SAVECTL_OK
+#define C SAVECTL_CLOSED
+#define X SAVECTL_CHANGED
+static const savectl_err answers[11][2][A_COUNT] = {
+    /*                                save resolve reload keep take rebase destroy, then closing */
+    [SAVECTL_IDLE_CLEAN] =              {{O, B, O, B, B, O, B}, {C, B, C, C, C, C, B}},
+    [SAVECTL_IDLE_CHANGED] =            {{X, B, O, O, B, X, B}, {C, B, C, C, C, C, B}},
+    [SAVECTL_RELOADING] =               {{B, B, B, B, O, B, B}, {C, B, C, C, C, C, B}},
+    [SAVECTL_PREPARING] =               {{B, B, B, B, B, B, B}, {C, B, C, C, C, C, B}},
+    [SAVECTL_WRITING] =                 {{B, B, B, B, B, B, B}, {C, B, C, C, C, C, B}},
+    [SAVECTL_VERIFYING_FD] =            {{B, B, B, B, B, B, B}, {C, B, C, C, C, C, B}},
+    [SAVECTL_DIRSYNC_RETRY] =           {{B, O, B, B, B, B, B}, {C, O, C, C, C, C, B}},
+    [SAVECTL_FINISHING] =               {{B, O, B, B, B, B, B}, {C, O, C, C, C, C, B}},
+    [SAVECTL_RECOVERY_PENDING_CLEAN] =  {{B, O, B, B, B, B, B}, {C, O, C, C, C, C, B}},
+    [SAVECTL_RECOVERY_PENDING_CHANGED] ={{B, O, B, B, B, B, B}, {C, O, C, C, C, C, B}},
+    [SAVECTL_CONFLICT_CANCEL] =         {{B, O, B, B, B, B, B}, {C, O, C, C, C, C, B}},
+};
+#undef B
+#undef O
+#undef C
+#undef X
+
+static inline savectl_err act(buf *b, action a)
+{
+    switch (a) {
+    case A_SAVE: return save(b);
+    case A_RESOLVE: return savectl_resolve(b->s);
+    case A_RELOAD: return savectl_reload(b->s);
+    case A_KEEP: return savectl_keep(b->s);
+    case A_TAKE: {
+        savectl_reload_result got;
+        savectl_err e = savectl_take_reload(b->s, b->next_id + 1, &got);
+        if (e == SAVECTL_OK) { /* install it, as the host does */
+            piece_close(b->tree);
+            b->tree = got.tree;
+            b->spent[0] = got.source;
+            b->id = ++b->next_id;
+        }
+        return e;
+    }
+    case A_REBASE: {
+        file_target t;
+        observe(b->path, &t);
+        return savectl_rebase_target(b->s, &t);
+    }
+    case A_DESTROY: return savectl_destroy(b->s);
+    case A_COUNT: break;
+    }
+    BROKEN("action");
+    return SAVECTL_OK;
+}
+
+/* Bring a buffer to a phase and leave it there; every hold is one that a
+ * session, a disk or a foreign program can cause. */
+static inline void reach(rig_t *r, buf *b, savectl_phase phase_)
+{
+    buf_open(r, 0, b, "state.txt", "text on disk", false);
+    type(b, "typed ");
+    switch (phase_) {
+    case SAVECTL_IDLE_CLEAN: break;
+    case SAVECTL_IDLE_CHANGED:
+        replace_file(b->path, "foreign");
+        savectl_file_event(b->s);
+        pump(r);
+        break;
+    case SAVECTL_RELOADING:
+        CHECK(savectl_reload(b->s) == SAVECTL_OK);
+        pump(r);
+        break;
+    case SAVECTL_PREPARING:
+        b->fence_answer = SAVECTL_BUSY;
+        CHECK(save(b) == SAVECTL_OK);
+        pump(r);
+        break;
+    case SAVECTL_WRITING: to_writing(r, b); break;
+    case SAVECTL_VERIFYING_FD:
+        to_writing(r, b);
+        gate_at(GATE_VERIFY);
+        b->fence_answer = SAVECTL_OK;
+        pump(r);
+        break;
+    case SAVECTL_DIRSYNC_RETRY:
+        to_writing(r, b);
+        atomic_store(&fault_dir_sync, 1);
+        b->fence_answer = SAVECTL_OK;
+        pump(r);
+        break;
+    case SAVECTL_FINISHING: /* the disk refuses the look before FINISHED */
+        to_writing(r, b);
+        gate_at(GATE_VERIFY);
+        b->fence_answer = SAVECTL_OK;
+        pump(r);
+        atomic_store(&fault_stat_path, 1);
+        gate_release();
+        pump(r);
+        break;
+    case SAVECTL_RECOVERY_PENDING_CLEAN:
+        to_writing(r, b);
+        b->fence_answer = SAVECTL_LIMIT;
+        pump(r);
+        break;
+    case SAVECTL_RECOVERY_PENDING_CHANGED:
+        to_writing(r, b);
+        replace_file(b->path, "foreign");
+        b->fence_answer = SAVECTL_OK;
+        pump(r);
+        break;
+    case SAVECTL_CONFLICT_CANCEL:
+        foreign_at(FILE_STEP_RENAMED, b->path, "foreign");
+        CHECK(save(b) == SAVECTL_OK);
+        pump(r);
+        break;
+    }
+    if (phase(b) != phase_) {
+        fprintf(stderr, "state %d not reached: phase %d\n", phase_, phase(b));
+        BROKEN("reach");
+    }
+}
+static inline bool same_model(const savectl_model *x, const savectl_model *y)
+{
+    return x->phase == y->phase && x->closing == y->closing && x->current_id == y->current_id &&
+           x->saved_id == y->saved_id && x->request_id == y->request_id && x->dirty == y->dirty &&
+           x->outcome == y->outcome && x->failure.error == y->failure.error &&
+           x->failure.origin == y->failure.origin &&
+           x->failure.service_error == y->failure.service_error &&
+           x->failure.native_error == y->failure.native_error;
+}
+static inline void let_go(buf *b)
+{
+    b->fence_answer = SAVECTL_OK;
+    gate_release();
+    atomic_store(&fault_dir_sync, 0);
+}
+
+static inline void s_states(void)
+{
+    static char what[64];
+    for (int p = 0; p < 11; p++)
+        for (int closing = 0; closing < 2; closing++) {
+            /* All refused actions in one state: each answers, none changes. */
+            (void)snprintf(what, sizeof what, "state %d closing %d", p, closing);
+            TEST(what);
+            reach(&r, &a, (savectl_phase)p);
+            if (closing) savectl_close_begin(a.s);
+            savectl_model before = model(&a);
+            CHECK(before.phase == (savectl_phase)p && before.closing == (savectl_closing)closing);
+            file_expectation target = *savectl_target_identity(a.s);
+            written w = wrote(&r);
+            unsigned renamed = atomic_load(&renames), fences = a.fences, releases = a.releases;
+            for (int again = 0; again < 2; again++)
+                for (int act_ = 0; act_ < A_COUNT; act_++) {
+                    savectl_err want = answers[p][closing][act_];
+                    if (want == SAVECTL_OK) continue;
+                    savectl_err got = act(&a, (action)act_);
+                    if (got != want) {
+                        fprintf(stderr, "%s action %d: %d, expected %d\n", what, act_, got, want);
+                        BROKEN("answer");
+                    }
+                    savectl_model after = model(&a);
+                    CHECK(same_model(&before, &after));
+                }
+            CHECK(file_expectation_diff(&target, savectl_target_identity(a.s)) == FILE_CHG_NONE);
+            written w2 = wrote(&r);
+            CHECK(w.prepared == w2.prepared && w.declared == w2.declared &&
+                  w.finished == w2.finished && w.cancelled == w2.cancelled &&
+                  w.checkpoints == w2.checkpoints);
+            CHECK(atomic_load(&renames) == renamed && a.fences == fences && a.releases == releases);
+            if (!closing) { /* quiescent: more turns are not news either */
+                pump(&r);
+                savectl_model after = model(&a);
+                CHECK(same_model(&before, &after) && !savectl_runnable(a.s));
+            }
+            let_go(&a);
+            buf_close(&r, 0);
+            rig_stop(&r);
+            /* Every accepted action, each from its own copy of the state. */
+            for (int act_ = 0; act_ < A_COUNT; act_++) {
+                if (answers[p][closing][act_] != SAVECTL_OK) continue;
+                rig_t r1;
+                rig_start(&r1);
+                buf b;
+                reach(&r1, &b, (savectl_phase)p);
+                if (closing) savectl_close_begin(b.s);
+                CHECK(act(&b, (action)act_) == SAVECTL_OK);
+                if (act_ == A_RESOLVE) CHECK(savectl_resolve(b.s) == SAVECTL_BUSY); /* pending */
+                let_go(&b);
+                pump(&r1);
+                buf_close(&r1, 0);
+                rig_stop(&r1);
+            }
+        }
+}
+
+/* ---- T1 to T5 ----------------------------------------------------------------------------- */
+static inline void s_t1_ordinary_save(void)
+{
+    TEST("T1");
+    buf_open(&r, 0, &a, "t1.txt", "world", false);
+    expect(&a, SAVECTL_IDLE_CLEAN, SAVECTL_NO_SAVE, SAVECTL_OK, false);
+    type(&a, "hello ");
+    uint64_t cut = a.id;
+    /* Saved means a durable finish: held one barrier short of it, not yet. */
+    to_writing(&r, &a);
+    CHECK(holds(a.path, "world"));
+    bk_hold_barriers(r.log, true);
+    a.fence_answer = SAVECTL_OK;
+    pump(&r);
+    expect(&a, SAVECTL_FINISHING, SAVECTL_ADMITTED, SAVECTL_OK, true);
+    CHECK(holds(a.path, "hello world") && a.releases == 0);
+    expect_written(&r, 1, 1, 1, 0);
+    type(&a, "oh "); /* typing goes on */
+    bk_hold_barriers(r.log, false);
+    pump(&r);
+    expect(&a, SAVECTL_IDLE_CLEAN, SAVECTL_SAVED, SAVECTL_OK, true);
+    CHECK(model(&a).saved_id == cut && a.releases == 1 && a.last.result == SAVECTL_INSTALLED);
+    CHECK(a.last.installed.stat.id.index[0] == a.incoming.index[0] && a.last.installed.key != 0);
+    untype(&a, 3, cut); /* undo to the cutoff */
+    CHECK(!model(&a).dirty);
+    /* The adopted expectation admits the next save without a new look. */
+    type(&a, "2 ");
+    CHECK(save(&a) == SAVECTL_OK);
+    pump(&r);
+    expect(&a, SAVECTL_IDLE_CLEAN, SAVECTL_SAVED, SAVECTL_OK, false);
+    CHECK(holds(a.path, "2 hello world"));
+    expect_written(&r, 2, 2, 2, 0);
+    CHECK(wrote(&r).checkpoints == 0);
+    buf_close(&r, 0);
+    rig_stop(&r);
+}
+/* The session's half of T2: the peer's text by value, durable. */
+static inline void protect_peer(rig_t *r, buf *peer)
+{
+    file_target t;
+    observe(peer->path, &t);
+    const os_stat *st = &t.expectation.stat;
+    journal_target jt = {.binding = JOURNAL_TARGET_BOUND, .presence = JOURNAL_PRESENT,
+                         .expected = {st->id.volume, st->id.index[0], st->id.index[1], st->size,
+                                      st->mtime_ns, st->ctime_ns},
+                         .path = (const uint8_t *)t.path, .path_len = strlen(t.path)};
+    journal_request *q = NULL, *sync = NULL;
+    CHECK(rig_checkpoint(peer, &jt, &q) == SAVECTL_OK);
+    pump(r);
+    journal_result got = journal_request_result(q);
+    CHECK(got.status == JOURNAL_OK);
+    CHECK(journal_sync(r->log, NULL, got.position, &sync) == JOURNAL_OK);
+    pump(r);
+    CHECK(journal_request_result(sync).publication == JOURNAL_DURABLE);
+    journal_request_release(sync);
+    journal_request_release(q);
+}
+static inline void s_t2_save_as_over_a_peer(void)
+{
+    TEST("T2");
+    buf p;
+    buf_open(&r, 0, &a, "h.txt", "from H", false);
+    buf_open(&r, 1, &p, "g.txt", "in G", false);
+    type(&a, "saver ");
+    type(&p, "draft ");
+    a.fence_answer = SAVECTL_BUSY; /* the peer still depends on G */
+    unsigned before = atomic_load(&renames);
+    CHECK(save_as(&a, p.path) == SAVECTL_OK);
+    pump(&r);
+    expect(&a, SAVECTL_PREPARING, SAVECTL_ADMITTED, SAVECTL_OK, true);
+    CHECK(holds(p.path, "in G"));
+    expect_written(&r, 0, 0, 0, 0); /* no PREPARED before the peer is safe */
+    protect_peer(&r, &p);
+    a.fence_answer = SAVECTL_OK;
+    pump(&r);
+    expect(&a, SAVECTL_IDLE_CLEAN, SAVECTL_SAVED, SAVECTL_OK, false);
+    CHECK(holds(p.path, "saver from H") && holds(a.path, "from H"));
+    CHECK(atomic_load(&renames) == before + 1 && a.last.result == SAVECTL_INSTALLED);
+    CHECK(savectl_target_identity(a.s)->stat.id.index[0] == a.incoming.index[0]);
+    /* The peer keeps its draft and its own state. */
+    CHECK(savectl_rebase_target(p.s, NULL) == SAVECTL_OK);
+    expect(&p, SAVECTL_IDLE_CLEAN, SAVECTL_NO_SAVE, SAVECTL_OK, true);
+    CHECK(savectl_target_identity(p.s) == NULL && model(&p).saved_id == 0);
+    memcpy(a.path, p.path, sizeof a.path);
+    buf_close(&r, 0);
+    buf_close(&r, 1);
+    rig_stop(&r);
+}
+static inline void s_t3_unavailable_owner(void)
+{
+    TEST("T3");
+    buf_open(&r, 0, &a, "t3.txt", "old", false);
+    type(&a, "new ");
+    to_writing(&r, &a); /* the owner goes away between PREPARED and the rename */
+    for (int i = 0; i < 5; i++) pump(&r);
+    CHECK(holds(a.path, "old") && !savectl_runnable(a.s));
+    savectl_close_begin(a.s);
+    pump(&r);
+    expect(&a, SAVECTL_RECOVERY_PENDING_CLEAN, SAVECTL_SAVE_FAILED, SAVECTL_CLOSED, true);
+    CHECK(savectl_destroy(a.s) == SAVECTL_BUSY && a.releases == 0);
+    CHECK(savectl_resolve(a.s) == SAVECTL_OK);
+    pump(&r);
+    expect(&a, SAVECTL_IDLE_CLEAN, SAVECTL_CANCELLED, SAVECTL_CLOSED, true);
+    CHECK(a.releases == 1 && a.last.result == SAVECTL_PRIOR && holds(a.path, "old"));
+    written w = wrote(&r);
+    CHECK(w.cancel.cancelled.outcome == JOURNAL_SAVE_CANCEL_PRIOR_TARGET &&
+          w.cancel.cancelled.flags == JOURNAL_SAVE_CANCEL_HAS_SAVED &&
+          w.cancel.cancelled.saved_content_id == 1 &&
+          w.cancel.cancelled.checkpoint_commit_sequence == 0);
+    expect_written(&r, 1, 0, 0, 1);
+    buf_close(&r, 0);
+    rig_stop(&r);
+}
+static inline void s_t4_undo_while_the_temp_is_written(void)
+{
+    TEST("T4");
+    buf_open(&r, 0, &a, "t4.txt", "XY", false);
+    CHECK(piece_replace(a.tree, 0, 1, NULL, 0) == PIECE_OK); /* delete X */
+    a.id = a.next_id = 2;
+    savectl_content_identity(a.s, 2);
+    gate_at(FILE_STEP_MID_WRITE);
+    CHECK(save(&a) == SAVECTL_OK);
+    pump(&r);
+    expect(&a, SAVECTL_PREPARING, SAVECTL_ADMITTED, SAVECTL_OK, true);
+    CHECK(piece_replace(a.tree, 0, 0, (const uint8_t *)"X", 1) == PIECE_OK); /* undo */
+    a.id = 1;
+    savectl_content_identity(a.s, 1);
+    CHECK(!model(&a).dirty); /* the file still is XY */
+    gate_release();
+    pump(&r);
+    expect(&a, SAVECTL_IDLE_CLEAN, SAVECTL_SAVED, SAVECTL_OK, true);
+    CHECK(model(&a).saved_id == 2 && holds(a.path, "Y"));
+    buf_close(&r, 0);
+    rig_stop(&r);
+}
+
+/* Bug 2 of v1: a foreign rename right after ours was adopted as saved. */
+static inline void s_t5_at_renamed(void)
+{
+    TEST("T5 at RENAMED");
+    buf_open(&r, 0, &a, "t5.txt", "!", false);
+    type(&a, "old");
+    foreign_at(FILE_STEP_RENAMED, a.path, "foreign");
+    CHECK(save(&a) == SAVECTL_OK);
+    pump(&r);
+    expect(&a, SAVECTL_CONFLICT_CANCEL, SAVECTL_SAVE_FAILED, SAVECTL_CHANGED, true);
+    CHECK(model(&a).saved_id == 0 && a.releases == 0 && holds(a.path, "foreign"));
+    CHECK(wrote(&r).checkpoints == 1); /* asked for on entry, not on resolve */
+    CHECK(savectl_resolve(a.s) == SAVECTL_OK);
+    pump(&r);
+    expect(&a, SAVECTL_IDLE_CHANGED, SAVECTL_CANCELLED, SAVECTL_CHANGED, true);
+    CHECK(a.last.result == SAVECTL_FOREIGN && holds(a.path, "foreign"));
+    written w = wrote(&r);
+    CHECK(w.cancel.cancelled.outcome == JOURNAL_SAVE_CANCEL_CONFLICT &&
+          w.cancel.cancelled.flags == 0 && w.cancel.cancelled.saved_content_id == 0 &&
+          w.cancel.cancelled.checkpoint_commit_sequence == w.commit);
+    expect_written(&r, 1, 0, 0, 1);
+    buf_close(&r, 0);
+    rig_stop(&r);
+}
+static inline void s_t5_in_directory_retry(void)
+{
+    TEST("T5 in directory retry");
+    reach(&r, &a, SAVECTL_DIRSYNC_RETRY);
+    expect(&a, SAVECTL_DIRSYNC_RETRY, SAVECTL_SAVE_FAILED, SAVECTL_FILE_IO, true);
+    replace_file(a.path, "foreign");
+    CHECK(savectl_resolve(a.s) == SAVECTL_OK);
+    pump(&r);
+    expect(&a, SAVECTL_CONFLICT_CANCEL, SAVECTL_SAVE_FAILED, SAVECTL_CHANGED, true);
+    CHECK(savectl_resolve(a.s) == SAVECTL_OK);
+    pump(&r);
+    expect(&a, SAVECTL_IDLE_CHANGED, SAVECTL_CANCELLED, SAVECTL_CHANGED, true);
+    CHECK(holds(a.path, "foreign") && a.last.result == SAVECTL_FOREIGN);
+    expect_written(&r, 1, 0, 0, 1);
+    buf_close(&r, 0);
+    rig_stop(&r);
+}
+/* FINISHED is torn, then the name is taken, then FINISHED proves complete. */
+static inline void s_t5_possible_finished(void)
+{
+    TEST("T5 possible FINISHED");
+    buf_open(&r, 0, &a, "t5p.txt", "!", false);
+    type(&a, "old");
+    bk_tear(r.log, TORN_FINISHED);
+    CHECK(save(&a) == SAVECTL_OK);
+    pump(&r);
+    expect(&a, SAVECTL_FINISHING, SAVECTL_SAVE_FAILED, SAVECTL_JOURNAL_IO, true);
+    CHECK(holds(a.path, "old!") && a.releases == 0);
+    replace_file(a.path, "foreign");
+    CHECK(savectl_resolve(a.s) == SAVECTL_OK);
+    pump(&r);
+    expect(&a, SAVECTL_CONFLICT_CANCEL, SAVECTL_SAVE_FAILED, SAVECTL_CHANGED, true);
+    CHECK(savectl_resolve(a.s) == SAVECTL_BUSY && a.releases == 0);
+    bk_reconcile(r.log);
+    pump(&r);
+    expect(&a, SAVECTL_IDLE_CHANGED, SAVECTL_SAVE_FAILED, SAVECTL_CHANGED, true);
+    CHECK(model(&a).saved_id == 0 && a.releases == 1 && a.last.result == SAVECTL_FOREIGN);
+    CHECK(holds(a.path, "foreign") && wrote(&r).checkpoints == 1);
+    expect_written(&r, 1, 1, 1, 0);
+    buf_close(&r, 0);
+    rig_stop(&r);
+}
+/* The same torn FINISHED, and nobody took the name: it finishes. */
+static inline void s_possible_finished_saves(void)
+{
+    TEST("possible FINISHED saves");
+    buf_open(&r, 0, &a, "torn.txt", "!", false);
+    type(&a, "old");
+    bk_tear(r.log, TORN_FINISHED);
+    CHECK(save(&a) == SAVECTL_OK);
+    pump(&r);
+    expect(&a, SAVECTL_FINISHING, SAVECTL_SAVE_FAILED, SAVECTL_JOURNAL_IO, true);
+    bk_reconcile(r.log);
+    pump(&r);
+    expect(&a, SAVECTL_IDLE_CLEAN, SAVECTL_SAVED, SAVECTL_OK, false);
+    expect_written(&r, 1, 1, 1, 0);
+    buf_close(&r, 0);
+    rig_stop(&r);
+}
+/* What a changed file answers while its protection is on its way to the disk. */
+static inline void expect_protecting(buf *b)
+{
+    static const savectl_err want[A_DESTROY] = {
+        [A_SAVE] = SAVECTL_CHANGED, [A_RESOLVE] = SAVECTL_BUSY, [A_RELOAD] = SAVECTL_BUSY,
+        [A_KEEP] = SAVECTL_BUSY, [A_TAKE] = SAVECTL_BUSY, [A_REBASE] = SAVECTL_CHANGED};
+    for (int x = 0; x < A_DESTROY; x++) CHECK(act(b, (action)x) == want[x]);
+}
+static inline void s_idle_detection(void)
+{
+    TEST("idle detection");
+    buf_open(&r, 0, &a, "idle.txt", "!", false);
+    type(&a, "old");
+    a.hold_barriers_at_protect = true;
+    replace_file(a.path, "foreign");
+    savectl_file_event(a.s);
+    pump(&r);
+    expect(&a, SAVECTL_IDLE_CHANGED, SAVECTL_NO_SAVE, SAVECTL_CHANGED, true);
+    CHECK(model(&a).saved_id == 0 && a.checkpoints == 1);
+    expect_protecting(&a);
+    savectl_close_begin(a.s);
+    pump(&r);
+    CHECK(savectl_destroy(a.s) == SAVECTL_BUSY);
+    a.hold_barriers_at_protect = false;
+    bk_hold_barriers(r.log, false);
+    pump(&r);
+    buf_close(&r, 0);
+    rig_stop(&r);
+}
+static inline void s_t5_complete_finished(void)
+{
+    TEST("T5 complete FINISHED");
+    buf_open(&r, 0, &a, "t5c.txt", "!", false);
+    type(&a, "old");
+    to_writing(&r, &a);
+    bk_hold_barriers(r.log, true);
+    a.fence_answer = SAVECTL_OK;
+    pump(&r);
+    expect(&a, SAVECTL_FINISHING, SAVECTL_ADMITTED, SAVECTL_OK, true);
+    expect_written(&r, 1, 1, 1, 0);
+    replace_file(a.path, "foreign");
+    a.hold_barriers_at_protect = true;
+    bk_hold_barriers(r.log, false);
+    pump(&r);
+    /* The barrier of the protection is out: all of this is already true. */
+    expect(&a, SAVECTL_IDLE_CHANGED, SAVECTL_SAVE_FAILED, SAVECTL_CHANGED, true);
+    CHECK(model(&a).saved_id == 0 && a.checkpoints == 1 && a.releases == 0);
+    expect_protecting(&a); /* as an idle detection at the same step */
+    savectl_close_begin(a.s);
+    pump(&r);
+    CHECK(savectl_destroy(a.s) == SAVECTL_BUSY && a.releases == 0);
+    a.hold_barriers_at_protect = false;
+    bk_hold_barriers(r.log, false);
+    pump(&r);
+    CHECK(a.releases == 1 && a.last.result == SAVECTL_FOREIGN);
+    expect(&a, SAVECTL_IDLE_CHANGED, SAVECTL_SAVE_FAILED, SAVECTL_CHANGED, true);
+    expect_written(&r, 1, 1, 1, 0); /* one terminal, and FINISHED was it */
+    CHECK(holds(a.path, "foreign"));
+    buf_close(&r, 0);
+    rig_stop(&r);
+}
+
+/* ---- failures and their retries --------------------------------------------------------------- */
+static inline void s_dirsync_retry(void)
+{
+    TEST("directory retry");
+    reach(&r, &a, SAVECTL_DIRSYNC_RETRY);
+    unsigned renamed = atomic_load(&renames);
+    atomic_store(&fault_dir_sync, 1); /* fails once more: stays */
+    CHECK(savectl_resolve(a.s) == SAVECTL_OK);
+    pump(&r);
+    expect(&a, SAVECTL_DIRSYNC_RETRY, SAVECTL_SAVE_FAILED, SAVECTL_FILE_IO, true);
+    CHECK(savectl_resolve(a.s) == SAVECTL_OK);
+    pump(&r);
+    expect(&a, SAVECTL_IDLE_CLEAN, SAVECTL_SAVED, SAVECTL_OK, false);
+    CHECK(atomic_load(&renames) == renamed && holds(a.path, "typed text on disk"));
+    CHECK(savectl_target_identity(a.s)->stat.id.index[0] == a.incoming.index[0]);
+    expect_written(&r, 1, 1, 1, 0);
+    buf_close(&r, 0);
+    rig_stop(&r);
+}
+static inline void s_finish_retry(void)
+{
+    TEST("finish retry");
+    reach(&r, &a, SAVECTL_FINISHING);
+    expect(&a, SAVECTL_FINISHING, SAVECTL_SAVE_FAILED, SAVECTL_FILE_IO, true);
+    CHECK(savectl_resolve(a.s) == SAVECTL_OK);
+    pump(&r);
+    expect(&a, SAVECTL_IDLE_CLEAN, SAVECTL_SAVED, SAVECTL_OK, false);
+    expect_written(&r, 1, 1, 1, 0);
+    buf_close(&r, 0);
+    rig_stop(&r);
+}
+/* Torn records of every kind, and the session's reconciliation. */
+static inline void s_torn_records(void)
+{
+    static const torn kinds[] = {TORN_PREPARED, TORN_DECLARED, TORN_CANCELLED};
+    for (size_t i = 0; i < 3; i++) {
+        TEST(i == 0 ? "torn PREPARED" : i == 1 ? "torn declaration" : "torn CANCELLED");
+        buf_open(&r, 0, &a, "torn.txt", "disk", false);
+        type(&a, "x ");
+        bk_tear(r.log, kinds[i]);
+        if (kinds[i] == TORN_CANCELLED) {
+            to_writing(&r, &a);
+            a.fence_answer = SAVECTL_LIMIT;
+            pump(&r);
+            expect(&a, SAVECTL_RECOVERY_PENDING_CLEAN, SAVECTL_SAVE_FAILED, SAVECTL_LIMIT, true);
+            CHECK(savectl_resolve(a.s) == SAVECTL_OK);
+            pump(&r);
+            expect(&a, SAVECTL_RECOVERY_PENDING_CLEAN, SAVECTL_SAVE_FAILED, SAVECTL_JOURNAL_IO, true);
+            CHECK(a.releases == 0);
+            bk_reconcile(r.log);
+            pump(&r);
+            expect(&a, SAVECTL_IDLE_CLEAN, SAVECTL_CANCELLED, SAVECTL_JOURNAL_IO, true);
+            expect_written(&r, 1, 0, 0, 1);
+        } else if (kinds[i] == TORN_DECLARED) {
+            CHECK(save(&a) == SAVECTL_OK);
+            pump(&r);
+            expect(&a, SAVECTL_FINISHING, SAVECTL_SAVE_FAILED, SAVECTL_JOURNAL_IO, true);
+            bk_reconcile(r.log);
+            pump(&r);
+            expect(&a, SAVECTL_IDLE_CLEAN, SAVECTL_SAVED, SAVECTL_OK, false);
+            expect_written(&r, 1, 1, 1, 0);
+        } else {
+            CHECK(save(&a) == SAVECTL_OK);
+            pump(&r);
+            expect(&a, SAVECTL_RECOVERY_PENDING_CLEAN, SAVECTL_SAVE_FAILED, SAVECTL_JOURNAL_IO, true);
+            CHECK(savectl_resolve(a.s) == SAVECTL_OK);
+            pump(&r); /* a possible PREPARED is classified before it is cancelled */
+            expect(&a, SAVECTL_RECOVERY_PENDING_CLEAN, SAVECTL_SAVE_FAILED, SAVECTL_JOURNAL_IO, true);
+            bk_reconcile(r.log);
+            pump(&r);
+            expect(&a, SAVECTL_IDLE_CLEAN, SAVECTL_CANCELLED, SAVECTL_JOURNAL_IO, true);
+            expect_written(&r, 1, 0, 0, 1);
+            CHECK(holds(a.path, "disk"));
+        }
+        buf_close(&r, 0);
+        rig_stop(&r);
+    }
+}
+static inline void s_changed_before_the_rename(void)
+{
+    TEST("changed before the rename");
+    reach(&r, &a, SAVECTL_RECOVERY_PENDING_CHANGED);
+    expect(&a, SAVECTL_RECOVERY_PENDING_CHANGED, SAVECTL_SAVE_FAILED, SAVECTL_CHANGED, true);
+    CHECK(wrote(&r).checkpoints == 1 && holds(a.path, "foreign") && model(&a).saved_id == 0);
+    CHECK(savectl_resolve(a.s) == SAVECTL_OK);
+    pump(&r);
+    expect(&a, SAVECTL_IDLE_CHANGED, SAVECTL_CANCELLED, SAVECTL_CHANGED, true);
+    CHECK(a.last.result == SAVECTL_FOREIGN);
+    /* Keep accepts the foreign file as the one to replace, later. */
+    CHECK(savectl_keep(a.s) == SAVECTL_OK);
+    pump(&r);
+    expect(&a, SAVECTL_IDLE_CLEAN, SAVECTL_CANCELLED, SAVECTL_OK, true);
+    CHECK(save(&a) == SAVECTL_OK);
+    pump(&r);
+    expect(&a, SAVECTL_IDLE_CLEAN, SAVECTL_SAVED, SAVECTL_OK, false);
+    CHECK(holds(a.path, "typed text on disk"));
+    buf_close(&r, 0);
+    rig_stop(&r);
+}
+
+/* ---- F5: the source of the custody ----------------------------------------------------------- */
+/* The mapped original is written in place after the temp was made from it, and
+ * the host has opened the file anew meanwhile, so that a valid newer source
+ * exists. The temp's own source decides, and it refuses the rename. */
+static inline void s_custody_source(void)
+{
+    TEST("custody source");
+    char other[OS_PATH_MAX];
+    CHECK(snprintf(other, sizeof other, "%s/other.txt", r.dir) > 0);
+    buf_open(&r, 0, &a, "mapped.txt", "mapped original bytes", true);
+    type(&a, "y ");
+    a.fence_after = 1;
+    a.fence_answer = SAVECTL_BUSY;
+    CHECK(save_as(&a, other) == SAVECTL_OK);
+    pump(&r);
+    CHECK(phase(&a) == SAVECTL_WRITING);
+    write_file(a.path, "MAPPED", 6, 0); /* in place: the same inode */
+    file *newer = calloc(1, sizeof *newer);
+    CHECK(newer != NULL && file_open_begin(newer, r.pool, a.path, NULL) == FILE_OK);
+    pump(&r);
+    CHECK(file_open_ready(newer));
+    unsigned renamed = atomic_load(&renames);
+    a.fence_answer = SAVECTL_OK;
+    pump(&r);
+    expect(&a, SAVECTL_RECOVERY_PENDING_CLEAN, SAVECTL_SAVE_FAILED, SAVECTL_SOURCE, true);
+    CHECK(atomic_load(&renames) == renamed && count_names(r.dir, "other.txt") == 0);
+    CHECK(savectl_resolve(a.s) == SAVECTL_OK);
+    pump(&r);
+    /* The live text reads the same broken map, so no checkpoint of it is true.
+     * The token stays, and so does the diagnosis. */
+    expect(&a, SAVECTL_RECOVERY_PENDING_CHANGED, SAVECTL_SAVE_FAILED, SAVECTL_SOURCE, true);
+    CHECK(wrote(&r).checkpoints == 0 && a.releases == 0);
+    /* Once the host has text of its own, the same steps end the save. */
+    piece_close(a.tree);
+    CHECK(piece_open_copy(r.reserve, (const uint8_t *)"salvaged", 8, &a.tree) == PIECE_OK);
+    a.id = ++a.next_id;
+    savectl_content_identity(a.s, a.id);
+    CHECK(savectl_resolve(a.s) == SAVECTL_OK);
+    pump(&r);
+    CHECK(wrote(&r).checkpoints == 1 && savectl_resolve(a.s) == SAVECTL_OK);
+    pump(&r);
+    expect(&a, SAVECTL_IDLE_CHANGED, SAVECTL_CANCELLED, SAVECTL_SOURCE, true);
+    expect_written(&r, 1, 0, 0, 1);
+    buf_close(&r, 0);
+    close_source(&r, newer);
+    free(newer);
+    rig_stop(&r);
+}
+/* The mapped backing outlives its other owners until the job has ended. */
+static inline void s_mapped_lease(void)
+{
+    TEST("mapped lease");
+    buf_open(&r, 0, &a, "lease.txt", "mapped original bytes", true);
+    type(&a, "y ");
+    gate_at(FILE_STEP_TEMP_CREATED); /* nothing is read yet */
+    CHECK(save(&a) == SAVECTL_OK);
+    pump(&r);
+    piece_close(a.tree);
+    CHECK(piece_open_copy(r.reserve, NULL, 0, &a.tree) == PIECE_OK);
+    close_source(&r, a.file);
+    free(a.file);
+    a.file = NULL;
+    savectl_close_begin(a.s); /* and the controller drops its own reference */
+    CHECK(savectl_destroy(a.s) == SAVECTL_BUSY);
+    gate_release();
+    pump(&r);
+    CHECK(model(&a).outcome == SAVECTL_SAVE_FAILED && a.last.result == SAVECTL_PRIOR);
+    buf_close(&r, 0);
+
+    buf_open(&r, 0, &a, "lease.txt", "mapped original bytes", true);
+    type(&a, "y ");
+    gate_at(FILE_STEP_TEMP_CREATED);
+    CHECK(save(&a) == SAVECTL_OK);
+    pump(&r);
+    piece_close(a.tree);
+    CHECK(piece_open_copy(r.reserve, NULL, 0, &a.tree) == PIECE_OK);
+    close_source(&r, a.file);
+    free(a.file);
+    a.file = NULL;
+    gate_release();
+    pump(&r);
+    CHECK(model(&a).outcome == SAVECTL_SAVED && holds(a.path, "y mapped original bytes"));
+    buf_close(&r, 0);
+    rig_stop(&r);
+}
+
+/* ---- Save As, Keep, reload, close ------------------------------------------------------------- */
+static inline void s_save_as(void)
+{
+    TEST("save as");
+    buf_open(&r, 0, &a, NULL, NULL, false); /* untitled */
+    CHECK(savectl_target_identity(a.s) == NULL && model(&a).dirty);
+    type(&a, "first");
+    char path[OS_PATH_MAX];
+    CHECK(snprintf(path, sizeof path, "%s/new.txt", r.dir) > 0);
+    a.fence_after = 1;
+    a.fence_answer = SAVECTL_BUSY;
+    CHECK(save_as(&a, path) == SAVECTL_OK);
+    pump(&r);
+    CHECK(savectl_target_identity(a.s) == NULL); /* no binding before it is proved */
+    /* The name appears meanwhile: NOREPLACE keeps it. */
+    write_file(path, "theirs", 6, O_EXCL);
+    a.fence_answer = SAVECTL_OK;
+    pump(&r);
+    expect(&a, SAVECTL_RECOVERY_PENDING_CHANGED, SAVECTL_SAVE_FAILED, SAVECTL_CHANGED, true);
+    CHECK(holds(path, "theirs"));
+    CHECK(savectl_resolve(a.s) == SAVECTL_OK);
+    pump(&r);
+    CHECK(savectl_target_identity(a.s) == NULL && a.last.result == SAVECTL_FOREIGN);
+    buf_close(&r, 0);
+    CHECK(unlink(path) == 0);
+
+    buf_open(&r, 0, &a, "own.txt", "own", false);
+    type(&a, "x ");
+    CHECK(save_as(&a, path) == SAVECTL_OK);
+    pump(&r);
+    expect(&a, SAVECTL_IDLE_CLEAN, SAVECTL_SAVED, SAVECTL_OK, false);
+    CHECK(holds(path, "x own") && holds(a.path, "own"));
+    CHECK(savectl_target_identity(a.s)->stat.id.index[0] == a.incoming.index[0]);
+    buf_close(&r, 0);
+    rig_stop(&r);
+}
+static inline void s_keep(void)
+{
+    TEST("keep");
+    reach(&r, &a, SAVECTL_IDLE_CHANGED);
+    expect(&a, SAVECTL_IDLE_CHANGED, SAVECTL_NO_SAVE, SAVECTL_CHANGED, true);
+    CHECK(wrote(&r).checkpoints == 1);
+    a.checkpoint_answer = SAVECTL_NOMEM; /* a failed Keep leaves the prompt */
+    CHECK(savectl_keep(a.s) == SAVECTL_OK);
+    pump(&r);
+    CHECK(phase(&a) == SAVECTL_IDLE_CHANGED && model(&a).failure.error == SAVECTL_NOMEM);
+    a.checkpoint_answer = SAVECTL_OK;
+    CHECK(savectl_keep(a.s) == SAVECTL_OK);
+    pump(&r);
+    expect(&a, SAVECTL_IDLE_CLEAN, SAVECTL_NO_SAVE, SAVECTL_OK, true);
+    CHECK(model(&a).saved_id == 0 && holds(a.path, "foreign"));
+    CHECK(save(&a) == SAVECTL_OK);
+    pump(&r);
+    expect(&a, SAVECTL_IDLE_CLEAN, SAVECTL_SAVED, SAVECTL_OK, false);
+    CHECK(holds(a.path, "typed text on disk"));
+    /* Clean after it: another look finds nothing. */
+    savectl_file_event(a.s);
+    pump(&r);
+    expect(&a, SAVECTL_IDLE_CLEAN, SAVECTL_SAVED, SAVECTL_OK, false);
+    buf_close(&r, 0);
+    rig_stop(&r);
+}
+static inline void s_reload(void)
+{
+    TEST("reload");
+    reach(&r, &a, SAVECTL_IDLE_CHANGED);
+    CHECK(savectl_reload(a.s) == SAVECTL_OK);
+    pump(&r);
+    CHECK(phase(&a) == SAVECTL_RELOADING);
+    /* An edit, even one undone to the same id, makes the result old. */
+    uint64_t was = a.id;
+    type(&a, "z");
+    untype(&a, 1, was);
+    savectl_reload_result none;
+    CHECK(savectl_take_reload(a.s, 99, &none) == SAVECTL_CHANGED);
+    pump(&r);
+    expect(&a, SAVECTL_IDLE_CHANGED, SAVECTL_NO_SAVE, SAVECTL_CHANGED, true);
+    /* So does a newer hint. */
+    CHECK(savectl_reload(a.s) == SAVECTL_OK);
+    pump(&r);
+    savectl_file_event(a.s);
+    CHECK(savectl_take_reload(a.s, 99, &none) == SAVECTL_CHANGED);
+    pump(&r);
+    CHECK(phase(&a) == SAVECTL_IDLE_CHANGED);
+    CHECK(savectl_reload(a.s) == SAVECTL_OK);
+    pump(&r);
+    CHECK(adopt_reload(&a));
+    expect(&a, SAVECTL_IDLE_CLEAN, SAVECTL_NO_SAVE, SAVECTL_OK, false);
+    type(&a, "mine ");
+    CHECK(save(&a) == SAVECTL_BUSY); /* the former source is on its way out */
+    pump(&r);
+    CHECK(save(&a) == SAVECTL_OK);
+    pump(&r);
+    expect(&a, SAVECTL_IDLE_CLEAN, SAVECTL_SAVED, SAVECTL_OK, false);
+    CHECK(holds(a.path, "mine foreign"));
+    buf_close(&r, 0);
+    rig_stop(&r);
+}
+/* Close at every phase, with the effect already exposed still settled. */
+static inline void s_close_each_phase(void)
+{
+    static char what[64];
+    for (int p = 0; p < 11; p++) {
+        (void)snprintf(what, sizeof what, "close in state %d", p);
+        TEST(what);
+        reach(&r, &a, (savectl_phase)p);
+        savectl_close_begin(a.s);
+        savectl_close_begin(a.s); /* idempotent */
+        CHECK(savectl_destroy(a.s) == SAVECTL_BUSY);
+        let_go(&a);
+        pump(&r);
+        while (savectl_destroy(a.s) != SAVECTL_OK) {
+            CHECK(savectl_resolve(a.s) == SAVECTL_OK); /* the only way on is resolve */
+            pump(&r);
+        }
+        CHECK(a.releases == a.admissions);
+        bool ours = p == SAVECTL_VERIFYING_FD || p == SAVECTL_DIRSYNC_RETRY || p == SAVECTL_FINISHING;
+        bool theirs = p == SAVECTL_IDLE_CHANGED || p == SAVECTL_RECOVERY_PENDING_CHANGED ||
+                      p == SAVECTL_CONFLICT_CANCEL;
+        CHECK(holds(a.path, ours ? "typed text on disk" : theirs ? "foreign" : "text on disk"));
+        /* A second controller takes over the owner, for the common clean-up. */
+        file_target t;
+        observe(a.path, &t);
+        savectl_options o = buf_options(&a, NULL, &t);
+        CHECK(savectl_create(&a.s, &o) == SAVECTL_OK);
+        buf_close(&r, 0);
+        rig_stop(&r);
+    }
+    /* A write in progress stops at the poll; a queued one never starts. */
+    for (int queued = 0; queued < 2; queued++) {
+        TEST(queued ? "close before the write" : "close in the write");
+        buf_open(&r, 0, &a, "w.txt", "disk", false);
+        type(&a, "x ");
+        if (queued) hold_worker(&r);
+        else gate_at(FILE_STEP_MID_WRITE);
+        CHECK(save(&a) == SAVECTL_OK);
+        pump(&r);
+        savectl_close_begin(a.s);
+        CHECK(savectl_destroy(a.s) == SAVECTL_BUSY);
+        if (queued) release_worker(&r);
+        else gate_release();
+        pump(&r);
+        expect(&a, SAVECTL_IDLE_CLEAN, SAVECTL_SAVE_FAILED, SAVECTL_CLOSED, true);
+        CHECK(a.last.result == SAVECTL_PRIOR && a.fences == 0 && holds(a.path, "disk"));
+        expect_written(&r, 0, 0, 0, 0);
+        buf_close(&r, 0);
+        rig_stop(&r);
+    }
+}
+
+/* ---- custody at every hand-over --------------------------------------------------------------- */
+static inline void s_custody_handovers(void)
+{
+    /* Each job in turn is refused by the pool, then delayed behind another. */
+    for (int refused = 0; refused < 2; refused++) {
+        TEST(refused ? "refused submits" : "delayed jobs");
+        buf_open(&r, 0, &a, "hand.txt", "disk", false);
+        type(&a, "x ");
+        CHECK(save(&a) == SAVECTL_OK);
+        uint64_t until = os_now_ns() + UINT64_C(20000000000);
+        bool refuse = refused != 0;
+        while (phase(&a) != SAVECTL_IDLE_CLEAN) {
+            CHECK(os_now_ns() < until);
+            if (refuse) {
+                atomic_store(&fault_submit, 1);
+            } else if (!r.worker_held && refused == 0) {
+                hold_worker(&r);
+            }
+            for (int i = 0; i < 3; i++) {
+                (void)work_mailbox_drain(r.pool, rig_route, &r);
+                journal_service(r.log);
+                savectl_tick(a.s);
+            }
+            if (r.worker_held) release_worker(&r);
+            atomic_store(&fault_submit, 0);
+            pump(&r);
+        }
+        expect(&a, SAVECTL_IDLE_CLEAN, SAVECTL_SAVED, SAVECTL_OK, false);
+        CHECK(holds(a.path, "x disk") && a.releases == 1);
+        buf_close(&r, 0);
+        rig_stop(&r);
+    }
+    /* Renames that fail: refused, and lost without evidence. */
+    rig_t r;
+    buf a;
+    AGAIN("rename refused");
+    buf_open(&r, 0, &a, "ren.txt", "disk", false);
+    type(&a, "x ");
+    atomic_store(&fault_rename, RENAME_REFUSED);
+    CHECK(save(&a) == SAVECTL_OK);
+    pump(&r);
+    expect(&a, SAVECTL_RECOVERY_PENDING_CLEAN, SAVECTL_SAVE_FAILED, SAVECTL_FILE_IO, true);
+    CHECK(savectl_resolve(a.s) == SAVECTL_OK);
+    pump(&r);
+    expect(&a, SAVECTL_IDLE_CLEAN, SAVECTL_CANCELLED, SAVECTL_FILE_IO, true);
+    CHECK(count_names(r.dir, ".sublimite-v2-") == 0 && holds(a.path, "disk"));
+    CHECK(model(&a).saved_id == 1); /* the prior file was seen intact */
+    CHECK(save(&a) == SAVECTL_OK);
+    pump(&r);
+    expect(&a, SAVECTL_IDLE_CLEAN, SAVECTL_SAVED, SAVECTL_OK, false);
+    buf_close(&r, 0);
+    rig_stop(&r);
+    AGAIN("temp sync refused");
+    buf_open(&r, 0, &a, "ts.txt", "disk", false);
+    type(&a, "x ");
+    atomic_store(&fault_file_sync, 1);
+    CHECK(save(&a) == SAVECTL_OK);
+    pump(&r);
+    expect(&a, SAVECTL_IDLE_CLEAN, SAVECTL_SAVE_FAILED, SAVECTL_FILE_IO, true);
+    CHECK(a.last.result == SAVECTL_PRIOR && holds(a.path, "disk") && a.fences == 0);
+    expect_written(&r, 0, 0, 0, 0);
+    buf_close(&r, 0);
+    rig_stop(&r);
+}
+
+/* ---- admission, looks and messages ------------------------------------------------------------- */
+static inline void s_bad_paths(void)
+{
+    TEST("bad paths");
+    buf_open(&r, 0, &a, "good.txt", "disk", false);
+    type(&a, "x ");
+    file_target t;
+    observe(a.path, &t);
+    file_target bad = t;
+    CHECK(snprintf(bad.path, sizeof bad.path, "relative.txt") > 0);
+    CHECK(save_to(&a, &bad) == SAVECTL_FILE_IO && model(&a).failure.native_error == OS_E_INVAL);
+    CHECK(snprintf(bad.path, sizeof bad.path, "%s/", r.dir) > 0);
+    CHECK(save_to(&a, &bad) == SAVECTL_FILE_IO && model(&a).failure.native_error == OS_E_ISDIR);
+    memset(bad.path, 'a', sizeof bad.path); /* no end at all */
+    bad.path[0] = '/';
+    CHECK(save_to(&a, &bad) == SAVECTL_FILE_IO);
+    bad.path[OS_NAME_MAX + 2] = '\0'; /* a leaf longer than any name */
+    CHECK(save_to(&a, &bad) == SAVECTL_FILE_IO &&
+          model(&a).failure.native_error == OS_E_NAMETOOLONG);
+    observe(r.dir, &bad);
+    CHECK(save_to(&a, &bad) == SAVECTL_UNSUPPORTED);
+    /* A new observation of the bound name grants nothing. */
+    replace_file(a.path, "foreign");
+    observe(a.path, &bad);
+    CHECK(save_to(&a, &bad) == SAVECTL_CHANGED && holds(a.path, "foreign"));
+    /* A stale boundary. */
+    t.expectation = *savectl_target_identity(a.s);
+    a.id++;
+    CHECK(save_to(&a, &t) == SAVECTL_BUSY);
+    a.id--;
+    CHECK(model(&a).outcome == SAVECTL_NO_SAVE && a.admissions == 0);
+    expect_written(&r, 0, 0, 0, 0);
+    buf_close(&r, 0);
+    rig_stop(&r);
+}
+static inline void s_checks(void)
+{
+    TEST("checks");
+    buf_open(&r, 0, &a, "look.txt", "disk", false);
+    /* An unmodified buffer stays clean, so that it can be reloaded silently. */
+    replace_file(a.path, "foreign");
+    savectl_file_event(a.s);
+    savectl_file_event(a.s);
+    CHECK(save(&a) == SAVECTL_BUSY); /* a check is due before any save */
+    pump(&r);
+    expect(&a, SAVECTL_IDLE_CHANGED, SAVECTL_NO_SAVE, SAVECTL_CHANGED, false);
+    CHECK(savectl_reload(a.s) == SAVECTL_OK);
+    pump(&r);
+    CHECK(adopt_reload(&a));
+    pump(&r);
+    /* A look that fails names its cause, keeps the binding and bars saves. */
+    type(&a, "x ");
+    atomic_store(&fault_stat_path, 1);
+    savectl_file_event(a.s);
+    pump(&r);
+    expect(&a, SAVECTL_IDLE_CLEAN, SAVECTL_NO_SAVE, SAVECTL_FILE_IO, true);
+    CHECK(!savectl_runnable(a.s) && save(&a) == SAVECTL_FILE_IO);
+    pump(&r);
+    CHECK(save(&a) == SAVECTL_OK);
+    pump(&r);
+    expect(&a, SAVECTL_IDLE_CLEAN, SAVECTL_SAVED, SAVECTL_OK, false);
+    /* Hints about our own rename are not news. */
+    savectl_file_event(a.s);
+    pump(&r);
+    expect(&a, SAVECTL_IDLE_CLEAN, SAVECTL_SAVED, SAVECTL_OK, false);
+    CHECK(wrote(&r).checkpoints == 1);
+    buf_close(&r, 0);
+    rig_stop(&r);
+}
+typedef struct mail { work_msg m[32]; int n; } mail;
+static inline void keep_mail(const work_msg *m, void *ud)
+{
+    mail *box = ud;
+    CHECK(box->n < 32);
+    box->m[box->n++] = *m;
+}
+static inline void s_messages(void)
+{
+    TEST("messages");
+    buf_open(&r, 0, &a, "mail.txt", "disk", false);
+    static mail first, second;
+    first.n = second.n = 0;
+    CHECK(savectl_reload(a.s) == SAVECTL_OK);
+    while (first.n == 0 || rig_jobs(&r)) (void)work_mailbox_drain(r.pool, keep_mail, &first);
+    savectl_tick(a.s);
+    int ours = 0;
+    for (int i = 0; i < first.n; i++) ours += savectl_receive(a.s, &first.m[i]);
+    CHECK(ours > 0);
+    pump(&r);
+    savectl_model ready = model(&a), after;
+    for (int i = 0; i < first.n; i++) (void)savectl_receive(a.s, &first.m[i]); /* again */
+    pump(&r);
+    after = model(&a);
+    CHECK(same_model(&ready, &after) && adopt_reload(&a));
+    CHECK(savectl_reload(a.s) == SAVECTL_BUSY); /* the former source is on its way out */
+    pump(&r);
+    /* The slot of the first acquisition is used again, held, by the second. */
+    hold_worker(&r);
+    CHECK(savectl_reload(a.s) == SAVECTL_OK);
+    for (int i = 0; i < first.n; i++) CHECK(!savectl_receive(a.s, &first.m[i]));
+    work_msg alien = {.kind = 1, .slot_ = 63, .epoch_ = 12345};
+    CHECK(!savectl_receive(a.s, &alien));
+    pump(&r);
+    CHECK(phase(&a) == SAVECTL_RELOADING);
+    savectl_reload_result none;
+    CHECK(savectl_take_reload(a.s, 77, &none) == SAVECTL_BUSY);
+    release_worker(&r);
+    while (rig_jobs(&r)) (void)work_mailbox_drain(r.pool, keep_mail, &second);
+    (void)work_mailbox_drain(r.pool, keep_mail, &second);
+    savectl_close_begin(a.s); /* the message is late: the controller went on */
+    pump(&r);
+    CHECK(savectl_destroy(a.s) == SAVECTL_OK);
+    file_target t;
+    observe(a.path, &t);
+    savectl_options o = buf_options(&a, NULL, &t);
+    CHECK(savectl_create(&a.s, &o) == SAVECTL_OK);
+    for (int i = 0; i < second.n; i++) CHECK(!savectl_receive(a.s, &second.m[i]));
+    buf_close(&r, 0);
+    rig_stop(&r);
+}
+
+/* ---- two at once -------------------------------------------------------------------------------- */
+static inline void s_two_controllers(void)
+{
+    TEST("two controllers");
+    buf p;
+    buf_open(&r, 0, &a, "one.txt", "1", false);
+    buf_open(&r, 1, &p, "two.txt", "2", true);
+    for (int round = 0; round < 3; round++) {
+        type(&a, "a");
+        type(&p, "p");
+        hold_worker(&r);
+        CHECK(save(&a) == SAVECTL_OK && save(&p) == SAVECTL_OK);
+        CHECK(model(&a).request_id != model(&p).request_id);
+        if (round == 1) foreign_at(FILE_STEP_RENAMED, a.path, "foreign");
+        release_worker(&r);
+        pump(&r);
+        expect(&p, SAVECTL_IDLE_CLEAN, SAVECTL_SAVED, SAVECTL_OK, false);
+        if (round == 1) {
+            expect(&a, SAVECTL_CONFLICT_CANCEL, SAVECTL_SAVE_FAILED, SAVECTL_CHANGED, true);
+            CHECK(savectl_resolve(a.s) == SAVECTL_OK);
+            pump(&r);
+            CHECK(savectl_keep(a.s) == SAVECTL_OK);
+            pump(&r);
+        } else {
+            expect(&a, SAVECTL_IDLE_CLEAN, SAVECTL_SAVED, SAVECTL_OK, false);
+        }
+    }
+    CHECK(holds(a.path, "aaa1") && holds(p.path, "ppp2"));
+    expect_written(&r, 6, 5, 5, 1);
+    buf_close(&r, 0);
+    buf_close(&r, 1);
+    rig_stop(&r);
+}
+
+static inline void run_scenarios(void)
+{
+    s_t1_ordinary_save();
+    s_t2_save_as_over_a_peer();
+    s_t3_unavailable_owner();
+    s_t4_undo_while_the_temp_is_written();
+    s_t5_at_renamed();
+    s_t5_in_directory_retry();
+    s_t5_possible_finished();
+    s_idle_detection();
+    s_t5_complete_finished();
+    s_possible_finished_saves();
+    s_dirsync_retry();
+    s_finish_retry();
+    s_torn_records();
+    s_changed_before_the_rename();
+    s_custody_source();
+    s_mapped_lease();
+    s_bad_paths();
+    s_checks();
+    s_messages();
+    s_save_as();
+    s_keep();
+    s_reload();
+    s_close_each_phase();
+    s_custody_handovers();
+    s_two_controllers();
+    s_states();
+}
+#endif

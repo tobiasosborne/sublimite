@@ -1141,6 +1141,13 @@ static void issue(savectl *s)
 
 /* ---- the reload ------------------------------------------------------------------------------ */
 
+/* The host that takes a reload releases the same extent after its
+ * file_close_finish (docs/decisions/v2-0fv.32.md). */
+static size_t file_extent(void)
+{
+    size_t page = os_page_size();
+    return (sizeof(struct file) + page - 1) / page * page;
+}
 static bool revoked(const savectl *s)
 {
     return s->closing == SAVECTL_CLOSE_PENDING || s->revision != s->reload_revision ||
@@ -1170,7 +1177,7 @@ static void land_acquisition(savectl *s)
 static void free_acquired(savectl *s)
 {
     file_close_finish(s->acquired);
-    os_vm_release(s->acquired, sizeof *s->acquired);
+    os_vm_release(s->acquired, file_extent());
     s->acquired = NULL;
     s->phase = s->former;
     rest(s);
@@ -1544,10 +1551,13 @@ savectl_err savectl_reload(savectl *s)
     if (s->bound != BOUND) return SAVECTL_FILE_IO; /* there is nothing to read */
     if (s->retired != NULL) return SAVECTL_BUSY;
     void *room;
-    if (os_vm_reserve(&room, sizeof(struct file)) != OS_OK) return SAVECTL_BUSY;
+    if (os_vm_reserve(&room, file_extent()) != OS_OK) {
+        blame(s, SAVECTL_NOMEM); /* the signed answers have no word for it */
+        return SAVECTL_BUSY;
+    }
     int rc = file_open_begin(room, s->pool, s->binding.path, NULL);
     if (rc != FILE_OK) { /* the pool is full: nothing was submitted */
-        os_vm_release(room, sizeof(struct file));
+        os_vm_release(room, file_extent());
         return of_file(rc);
     }
     drop(s, R_CHECKPOINT);
