@@ -7,6 +7,7 @@ A scenario returns (what is wrong or None, notes), or raises Wrong. Any other en
 """
 
 import argparse
+from contextlib import contextmanager, nullcontext
 import json
 import multiprocessing
 import os
@@ -17,7 +18,10 @@ import signal
 import sys
 import time
 
-from attack import difference
+from Xlib import error as xerror
+
+import answers
+from attack import calibrate, difference
 from drive import SCRATCH, Editor, Server, die_with_parent, reported, target_for
 import questions
 from questions import Wrong, need
@@ -363,8 +367,22 @@ def new_name(editor):
 
 ALL = [big_file, big_line, key_storm, undo_run, resize_typing, held_key, save_typing, quit_saving, early_resize,
        small_window, held_arrow, fast_saves, hidden_indent, quick_click, write_protected, new_name,
-       *questions.ALL]
-ENDED = {quit_saving, early_resize, *questions.ENDED}     # these end the editor themselves
+       *questions.ALL, *answers.ALL]
+ENDED = {quit_saving, early_resize, *questions.ENDED, *answers.ENDED}     # these end the editor themselves
+
+
+@contextmanager
+def stage(base, play):
+    """An Xvfb in a directory of its own, for some with a small disk beside it. All of it goes."""
+    try:
+        with answers.small_disk(base) if play in answers.SMALL_DISK else nullcontext():
+            server = Server(base, offset=ALL.index(play))
+            try:
+                yield server
+            finally:
+                server.close()
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
 
 
 def one(job):
@@ -375,24 +393,24 @@ def one(job):
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(3))
     play = next(f for f in ALL if f.__name__ == name)
     base = SCRATCH / f"edge-{name}-{os.getpid()}"
-    try:
-        server = Server(base, offset=ALL.index(play))
+    with stage(base, play) as server:
+        target = target_for("v2", exe)
+        if play in answers.ALL:             # they read the status row
+            calibrate(server, target, sanitized=sanitized, base=base)
+        editor = Editor(server, target, base / answers.SMALL_DISK.get(play, ""), sanitized=sanitized)
         try:
-            editor = Editor(server, target_for("v2", exe), base, sanitized=sanitized)
-            try:
-                kind, wrong, note, took = played(play, editor)
-                if editor.alive():
+            kind, wrong, note, took = played(play, editor)
+            if editor.alive():
+                try:
                     editor.screenshot(out / f"{name}.png")
-                if kind != "ok":
-                    for log in editor.logs.iterdir():
-                        shutil.copyfile(log, out / f"{name}-{log.name}")
-                return name, kind, wrong, note, took
-            finally:
-                editor.close()
+                except (xerror.BadDrawable, xerror.BadWindow, xerror.BadMatch) as error:    # the window is gone
+                    note = [*note, f"no picture: {type(error).__name__}"]
+            if kind != "ok":
+                for log in editor.logs.iterdir():
+                    shutil.copyfile(log, out / f"{name}-{log.name}")
+            return name, kind, wrong, note, took
         finally:
-            server.close()
-    finally:
-        shutil.rmtree(base, ignore_errors=True)
+            editor.close()
 
 
 def played(play, editor):
@@ -427,8 +445,9 @@ def main():
     args.out.mkdir(parents=True, exist_ok=True)
     jobs = [(n, args.exe, args.sanitized, args.out) for n in args.names or names]
     results = []
-    with multiprocessing.get_context("spawn").Pool(args.jobs, maxtasksperchild=1) as pool:
-        for name, kind, wrong, note, took in pool.imap_unordered(one, jobs) if len(jobs) > 1 else map(one, jobs):
+    alone = len(jobs) == 1      # in this process: a pool's threads would forbid the user namespace of small_disk
+    with nullcontext() if alone else multiprocessing.get_context("spawn").Pool(args.jobs, maxtasksperchild=1) as pool:
+        for name, kind, wrong, note, took in map(one, jobs) if alone else pool.imap_unordered(one, jobs):
             results.append((name, kind, wrong))
             known = f" (known: {EXPECTED[name][0]})" if name in EXPECTED else ""
             print(f"{'ok  ' if kind == 'ok' else 'FAIL'} {name} ({took:.0f} s){known}: {'; '.join(note)} {wrong}",

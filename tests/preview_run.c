@@ -516,6 +516,9 @@ static void launch(const char *const *args)
         (void)setenv("PREVIEW_RUN_FAIL_READ", in_root("fail-read"), 1);
         (void)setenv("PREVIEW_RUN_HOLD_READ", in_root("hold-read"), 1);
         (void)setenv("PREVIEW_RUN_HOLD_PRESENT", in_root("hold-present"), 1);
+        (void)setenv("PREVIEW_RUN_LATE_KEYS", in_root("late-keys"), 1);
+        (void)setenv("PREVIEW_RUN_HOLD_TITLE", in_root("hold-title"), 1);
+        (void)setenv("PREVIEW_RUN_HOLD_MARK", in_root("hold-mark"), 1);
         int log = open(in_root("editor.log"), O_WRONLY | O_CREAT | O_TRUNC, 0600);
         (void)dup2(log, 2);
         execv(binary, (char *const *)(uintptr_t)argv);
@@ -2307,6 +2310,37 @@ static void unmapped_question(void)
     }
 }
 
+/* An answer the server took before the question was on the screen, read when
+ * it was there. The window's first key is read late too: plat dates the keys
+ * from it, so the answer seems to come later than it did. */
+static void late_answer(void)
+{
+    int status;
+    for (int save = 0; save < 2; save++) {
+        hurdle h = save ? CHANGED : FREE;
+        const char *path = in_root("late-answer.txt");
+        put_text(path, file_of("mine"));
+        start((const char *const[]){ path, NULL });
+        put(in_root("late-keys"), "", 0);
+        key('a');
+        if (save) put_text(path, file_of("THEIRS"));
+        hold_loop();
+        chord(CTRL, 0, save ? 's' : 'q');
+        for (int i = 0; i < 4; i++) linger();
+        CHECK(unlink(in_root("late-keys")) == 0);
+        linger();
+        put(in_root("late-keys"), "", 0);
+        answer(ENTER);
+        free_loop();
+        WAIT_FOR(says(question_of(h)));
+        for (int i = 0; i < 3; i++) linger();
+        CHECK(unlink(in_root("late-keys")) == 0);
+        linger();
+        CHECK(alive(&status) && holds_text(path, file_of(first_line(h))));
+        still_asks(h, path);
+    }
+}
+
 /* Nor is one that does not fit the window, in its length or its height. */
 static void small_question(void)
 {
@@ -3178,6 +3212,72 @@ static void typing(void)
     trace_fmt_dump_free(&t);
 }
 
+/* A hotkey that another program grabbed holds the whole keyboard back until
+ * that program has looked at it (Cinnamon's window manager does so with each
+ * of its own). Ctrl+Enter, pressed meanwhile and before the question, comes
+ * when it is on the screen. It is no answer. */
+static void frozen_answer(void)
+{
+    enum { F9 = 0xffc6 };
+    int status;
+    for (int row = 0; row < 4; row++) {
+        bool replay = row & 1;
+        hurdle h = row < 2 ? FREE : CHANGED;
+        const char *path = unsaved_start("frozen.txt", h);
+        CHECK(!xcb_request_check(x, xcb_grab_key_checked(x, 1, top, XCB_MOD_MASK_ANY, code_of(F9),
+                                                         XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_SYNC)));
+        chord(CTRL, 0, h == FREE ? 'q' : 's');
+        key(F9);
+        answer(ENTER);
+        WAIT_FOR(says(question_of(h)));
+        for (int i = 0; i < 3; i++) linger();
+        (void)xcb_allow_events(x, replay ? XCB_ALLOW_REPLAY_KEYBOARD : XCB_ALLOW_ASYNC_KEYBOARD, XCB_CURRENT_TIME);
+        (void)xcb_ungrab_key(x, code_of(F9), top, XCB_MOD_MASK_ANY);
+        (void)xcb_flush(x);
+        linger();
+        CHECK(alive(&status) && holds_text(path, file_of(first_line(h))));
+        still_asks(h, path);
+    }
+}
+
+/* A close asks again when the window's thread has set the title of the
+ * question before and not yet sent its mark: the new question, in the title
+ * too, gets its mark later and can be answered. */
+static void title_twice(void)
+{
+    enum { SIZE = 4 << 20 };
+    static char text[SIZE];
+    const char *path = in_root("title.txt"), *const args[] = { path, NULL };
+    for (size_t i = 0; i < SIZE; i++) text[i] = i % 32u == 31u ? '\n' : 'x';
+    put(path, text, SIZE);
+    (void)setenv("PREVIEW_RUN_SMALL_MEMORY", "1", 1);
+    launch(args);
+    WAIT_FOR(calibrated() && cell.x == 10 * cell.w);    /* 131073 lines are counted */
+    (void)unsetenv("PREVIEW_RUN_SMALL_MEMORY");
+    key('a');
+    WAIT_FOR(shows_caret(0, 1));
+    CHECK(truncate(path, 100) == 0);
+    chord(CTRL, 0, END);
+    WAIT_FOR(strstr(title(), "another program") != NULL);
+    put(in_root("hold-title"), "", 0);
+    put(in_root("hold-mark"), "", 0);
+    hold_loop();
+    chord(CTRL, 0, 'q');
+    linger();               /* the thread has read all of the chord */
+    free_loop();
+    linger();               /* it is at the title */
+    close_button();         /* the one event it reads between the two */
+    linger();
+    CHECK(unlink(in_root("hold-title")) == 0);
+    WAIT_FOR(strstr(title(), "Ctrl+Enter") != NULL);
+    linger();
+    CHECK(unlink(in_root("hold-mark")) == 0);
+    linger();
+    CHECK(strstr(title(), "Ctrl+Enter"));
+    answer(ENTER);
+    CHECK(ended() == 0 && journals() == 0);
+}
+
 /* What a run without a private display must not do: this server stands for
  * the user's own. It is in the environment, first as the only one the run may
  * have, which is taken, and then beside the private ones. No window comes
@@ -3230,11 +3330,11 @@ int main(int argc, char **argv)
         CASE(full_start_file), CASE(full_once), CASE(last_sync),
         CASE(replace_asks), CASE(write_protected), CASE(font_sizes), CASE(discard_asks), CASE(double_quit), CASE(double_save),
         CASE(held_quit), CASE(held_save), CASE(questions), CASE(question_replaced), CASE(early_answer), CASE(narrow_question),
-        CASE(unmapped_question), CASE(small_question),
+        CASE(unmapped_question), CASE(late_answer), CASE(small_question),
         CASE(held_in_window), CASE(held_in_grab), CASE(no_key_list), CASE(new_facts), CASE(answered_twice),
         CASE(text_moves_on), CASE(measure), CASE(new_file), CASE(save_behind), CASE(slow_quit),
         CASE(pointing), CASE(quick_click), CASE(queued_moves), CASE(hidden_indent), CASE(failed_says), CASE(saved_twice), CASE(changed_twice), CASE(failed_twice),
-        CASE(saved_then_closed), CASE(failed_not_closed), CASE(cut_short),
+        CASE(saved_then_closed), CASE(failed_not_closed), CASE(cut_short), CASE(frozen_answer), CASE(title_twice),
         ALONE(typing), ALONE(large), ALONE(idle) };
     unsigned from, to;
     if (argc < 4 || sscanf(argv[3], ":%u-:%u", &from, &to) != 2) {

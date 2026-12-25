@@ -173,7 +173,7 @@ struct app_window {
     window_ask ask;
     uint64_t asks;              /* counts the questions */
     uint64_t frame_asks, shown_asks, title_asks;    /* the one the begun frame, the accepted one, the title shows, or 0 */
-    uint64_t asked_ns;          /* since when it is known to be on the screen, or 0 */
+    uint64_t marks, mark;       /* plat's mark behind the question on the screen, or 0 */
     size_t asked_of;            /* the unsaved texts that ASK_DISCARD spoke of */
     unsigned agreed;            /* app_consent of the running save that Ctrl+Enter began */
     uint64_t due;               /* the owner whose save was asked for while one ran, or 0 */
@@ -233,7 +233,7 @@ static void say(app_window *w, const char *message)
 {
     w->message = message;
     w->ask = ASK_NONE;
-    w->asked_ns = 0;
+    w->mark = 0;
     w->telling = false;
     repaint(w);
 }
@@ -245,10 +245,14 @@ static void ask(app_window *w, window_ask what, const char *question)
     w->asks++;
 }
 
-/* The window shows question number asks, all of it. */
+/* The window shows question number asks, all of it. Only a key that goes
+ * down from now on can answer it, so plat marks the time among them. */
 static void asked(app_window *w, uint64_t asks)
 {
-    if (w->ask != ASK_NONE && asks == w->asks && !w->asked_ns) w->asked_ns = os_now_ns();
+    if (w->ask == ASK_NONE || asks != w->asks || w->mark) return;
+    plat_window_cmd c = { .op = PLAT_MARK, .u.mark = w->marks + 1u };
+    if (plat_window(w->plat, &c).code == PLAT_OK) w->mark = ++w->marks;
+    else w->a->moved = true;    /* the window's thread is at the one before */
 }
 
 /* What the window showed went with its size or its place on the screen. The
@@ -258,7 +262,7 @@ static void asked(app_window *w, uint64_t asks)
  * seen. */
 static void unshown(app_window *w)
 {
-    w->asked_ns = 0;
+    w->mark = 0;
     w->shown_asks = w->title_asks = 0;
 }
 
@@ -1033,9 +1037,9 @@ static bool enters(const plat_key *k) { return cmd_key(k->keysym, 0, NULL, 0).id
 
 /* Ctrl+Enter answers the question that was presented before the key went
  * down. While one stands that was not, it does nothing at all. */
-static window_run agree(app_window *w, uint64_t received_ns)
+static window_run agree(app_window *w, uint64_t mark)
 {
-    if (w->ask == ASK_NONE || !w->asked_ns || received_ns < w->asked_ns) return RUN_DONE;
+    if (w->ask == ASK_NONE || !w->mark || mark != w->mark) return RUN_DONE;
     if (w->ask == ASK_DISCARD) {
         withdraw(w);
         quit(w, true);
@@ -1060,7 +1064,7 @@ static window_run key(app_window *w, const plat_event *e)
     if (enters(k)) {
         /* A stale press may be of a key that went down in another window. */
         unsigned mods = k->mods & ~(unsigned)(PLAT_MOD_CAPS | PLAT_MOD_NUM);
-        if (k->action == PLAT_PRESS && !k->stale && mods == PLAT_MOD_CTRL) return agree(w, e->t0_ns);
+        if (k->action == PLAT_PRESS && !k->stale && mods == PLAT_MOD_CTRL) return agree(w, k->mark);
     }
     if (k->action == PLAT_RELEASE) return RUN_DONE;
     cmd c = cmd_key(k->keysym, k->mods, k->utf8, k->text == PLAT_TEXT_INLINE ? k->len : 0);
@@ -1434,7 +1438,7 @@ static void paint(app_window *w)
              * binding's counts. No test holds the window at that point. */
             w->shown_asks = r.whole_message && !w->bind_due && w->binding.client_height <= w->surface.pixel_h
                           ? w->frame_asks : 0;
-            if (!w->shown_asks) w->asked_ns = 0;    /* it was in the picture before */
+            if (!w->shown_asks) w->mark = 0;    /* it was in the picture before */
             w->shown_tells = w->frame_tells;
             w->lost = false;
             w->tries = 0;
@@ -1513,7 +1517,10 @@ static void title(app_window *w)
     bool marked = b ? app_buffer_unsaved(b) : !blank(w);
     window_title want = w->lost ? w->ask != ASK_NONE ? TITLE_ASKS : TITLE_LOST
                                 : marked ? TITLE_MARKED : TITLE_PLAIN;
-    if (want == w->titled && (want != TITLE_ASKS || w->title_asks == w->asks)) return;
+    if (want == w->titled && (want != TITLE_ASKS || w->title_asks == w->asks)) {
+        asked(w, w->title_asks);    /* its mark may have been refused */
+        return;
+    }
     plat_window_cmd c = { .op = PLAT_TITLE };
     switch (want) {
     case TITLE_NONE:

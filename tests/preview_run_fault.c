@@ -8,9 +8,13 @@
  * while that of PREVIEW_RUN_FAIL_READ does, no read of a file of a MiB or
  * more succeeds;
  * while that of PREVIEW_RUN_HOLD_PRESENT does, no frame counts as presented;
+ * while that of PREVIEW_RUN_LATE_KEYS does, the window's thread finds nothing to read;
+ * while that of PREVIEW_RUN_HOLD_MARK does, the window's thread waits before it sends a mark,
+ * and while that of PREVIEW_RUN_HOLD_TITLE does, before it sets a property;
  * while that of PREVIEW_RUN_HOLD_LOOP does, app_step stops before it reads its events. */
 #include <dlfcn.h>
 #include <errno.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -124,6 +128,27 @@ xcb_generic_event_t *xcb_poll_for_event(xcb_connection_t *c)
         memcpy(&real, &f, sizeof real);
     }
     const char *flag = getenv("PREVIEW_RUN_HOLD_PRESENT");
-    while (flag && c == __atomic_load_n(&presents, __ATOMIC_ACQUIRE) && access(flag, F_OK) == 0) (void)usleep(1000);
+    bool frames = c == __atomic_load_n(&presents, __ATOMIC_ACQUIRE);
+    while (flag && frames && access(flag, F_OK) == 0) (void)usleep(1000);
+    flag = getenv("PREVIEW_RUN_LATE_KEYS");
+    if (flag && !frames && access(flag, F_OK) == 0) {
+        (void)usleep(1000);     /* the socket stays readable */
+        return NULL;
+    }
     return real(c);
+}
+
+/* A mark is an append to a property, a title replaces one. */
+xcb_void_cookie_t xcb_change_property(xcb_connection_t *c, uint8_t mode, xcb_window_t window, xcb_atom_t property,
+    xcb_atom_t type, uint8_t format, uint32_t n, const void *data)
+{
+    static xcb_void_cookie_t (*real)(xcb_connection_t *, uint8_t, xcb_window_t, xcb_atom_t, xcb_atom_t, uint8_t,
+        uint32_t, const void *);
+    if (!real) {
+        void *f = dlsym(RTLD_NEXT, "xcb_change_property");
+        memcpy(&real, &f, sizeof real);
+    }
+    const char *flag = getenv(mode == XCB_PROP_MODE_APPEND ? "PREVIEW_RUN_HOLD_MARK" : "PREVIEW_RUN_HOLD_TITLE");
+    while (flag && access(flag, F_OK) == 0) (void)usleep(1000);
+    return real(c, mode, window, property, type, format, n, data);
 }

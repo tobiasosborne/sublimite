@@ -19,7 +19,7 @@ typedef struct {
     xcb_connection_t *c;
     xcb_window_t window;
     xcb_screen_t screen;
-    xcb_atom_t wm_protocols, wm_delete, net_active, activate_prop, gtk_theme, utf8, net_name;
+    xcb_atom_t wm_protocols, wm_delete, net_active, activate_prop, mark_prop, gtk_theme, utf8, net_name;
     x11_display display;
     plat_surface surface;
     struct xkb_context *xkb;
@@ -32,6 +32,8 @@ typedef struct {
     bool focused, activate_pending, mapped, ungrab_keymap;
     uint32_t last_time, blink_ms, xi_query;
     uint64_t blink_next;
+    uint64_t mark, mark_sent;           /* the mark whose notice has come, the one whose notice is due; or 0 */
+    uint32_t mark_request, mark_time;   /* the full sequence number of mark_sent, the server's time of mark */
     int native_error;
 } x11_window;
 
@@ -300,10 +302,12 @@ static plat_result setup(x11_window *x, const plat_startup *cfg, plat_native_tar
     x->wm_delete = atom(x->c, "WM_DELETE_WINDOW");
     x->net_active = atom(x->c, "_NET_ACTIVE_WINDOW");
     x->activate_prop = atom(x->c, "_SUBLIMITE_V2_ACTIVATE_TIME");
+    x->mark_prop = atom(x->c, "_SUBLIMITE_V2_MARK");
     x->gtk_theme = atom(x->c, "_GTK_THEME_VARIANT");
     x->utf8 = atom(x->c, "UTF8_STRING");
     x->net_name = atom(x->c, "_NET_WM_NAME");
-    if (!x->wm_protocols || !x->wm_delete || !x->net_active || !x->activate_prop || !x->gtk_theme || !x->utf8 || !x->net_name)
+    if (!x->wm_protocols || !x->wm_delete || !x->net_active || !x->activate_prop || !x->mark_prop || !x->gtk_theme ||
+        !x->utf8 || !x->net_name)
         goto failed;
     size_t title_len = strlen(cfg->title);
     const size_t overhead = sizeof(xcb_change_property_request_t) + 3u;
@@ -388,6 +392,13 @@ static bool apply_command(x11_window *x, const plat_command *value, uint64_t now
     case PLAT_KEY_REPEAT:
         x11_repeat_configure(&x->input, cmd->u.repeat.delay_ms, cmd->u.repeat.rate_hz, now);
         return true;
+    case PLAT_MARK:
+        /* Nothing added to a property, for the notice with the server's time. */
+        x->mark = 0;
+        x->mark_sent = cmd->u.mark;
+        x->mark_request = xcb_change_property(x->c, XCB_PROP_MODE_APPEND, x->window, x->mark_prop,
+                                              XCB_ATOM_STRING, 8, 0, NULL).sequence;
+        break;
     case PLAT_TITLE:
         xcb_change_property(x->c, XCB_PROP_MODE_REPLACE, x->window, x->net_name, x->utf8, 8,
                             (uint32_t)strlen(value->token), value->token);
@@ -531,6 +542,9 @@ static bool dispatch(x11_window *x, const xcb_generic_event_t *event)
         if (e->event != x->window) return true;
         if (e->time) x->last_time = e->time;
         if (!x11_input_key(&x->input, e, type == XCB_KEY_PRESS, now, &out)) return true;
+        /* The time is that of the press, also when a grab held the event back. The
+         * same millisecond may be before the mark, and 0 is no time. The clock wraps. */
+        if (type == XCB_KEY_PRESS && e->time && (int32_t)(e->time - x->mark_time) > 0) out.u.key.mark = x->mark;
         break;
     }
     case XCB_BUTTON_PRESS: case XCB_BUTTON_RELEASE: {
@@ -587,6 +601,12 @@ static bool dispatch(x11_window *x, const xcb_generic_event_t *event)
             bool ok = xcb_flush(x->c) > 0;
             plat_owner_command_done(x->p, PLAT_ACTIVATE);
             return ok;
+        }
+        if (e->window == x->window && e->atom == x->mark_prop && x->mark_sent &&
+            (int32_t)(event->full_sequence - x->mark_request) >= 0) {   /* not the notice of the mark before */
+            x->mark = x->mark_sent;
+            x->mark_time = e->time;
+            x->mark_sent = 0;
         }
         if (e->window == x->screen.root && (e->atom == x->display.resources ||
                 e->atom == x->display.desktop || e->atom == x->display.workarea)) display_changed(x, now);

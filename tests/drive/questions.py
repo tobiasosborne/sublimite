@@ -299,61 +299,6 @@ def crossed(editor):
     return None, []
 
 
-def row(editor):
-    """The status row's pixels."""
-    return editor.picture()[-18:]
-
-
-def new_facts(editor):
-    """The answered save finds a new fact: a notice, nothing replaced, and no question by ANSWER."""
-    def directory(path):
-        path.unlink()
-        path.mkdir(mode=0o700)
-
-    def pipe(path):
-        path.unlink()
-        os.mkfifo(path, 0o600)
-
-    facts = {"changed again": None, "write-protected": lambda p: p.chmod(0o444), "deleted": lambda p: p.unlink(),
-             "a directory": directory, "a pipe": pipe}
-
-    def state(path):
-        try:
-            info = path.lstat()
-        except FileNotFoundError:
-            return None
-        return info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns
-
-    for how, mode in KINDS.items():
-        for name, change in facts.items():
-            if how == "protected" and name == "write-protected":
-                continue            # that is what the question was about
-            t = Text(editor, "facts.c", mode=mode)
-            t.ask(how)
-            asked = row(editor)
-            t.other() if change is None else change(t.path)
-            fact, what = state(t.path), f"{how}, then {name}"
-            t.press(ANSWER)
-            need(editor.alive() and state(t.path) == fact, f"{what}: {ANSWER} replaced it")
-            told = row(editor)
-            need((told != asked).any(), f"{what}: the row still shows the question")
-            t.press(ANSWER)
-            need(editor.alive() and state(t.path) == fact, f"{what}: a second {ANSWER} replaced it")
-            t.press("Escape")
-            need((told != row(editor)).any(), f"{what}: the row showed no notice")
-            t.press("ctrl+q")
-            need(editor.alive(), f"{what}: the text counts as saved")
-            if name in ("a directory", "a pipe"):       # it goes away again
-                t.path.rmdir() if name == "a directory" else t.path.unlink()
-                fact = state(t.path)
-            t.press("ctrl+s")
-            need(state(t.path) == fact, f"{what}: the next Ctrl+S did not ask")
-            t.answer(f" after a new question ({what})")
-            over(editor)
-            t.path.unlink()
-    return None, []
-
-
 def held_enter(editor):
     """An Enter that is down when the window gets the focus answers only after its release. A Ctrl that
     is down does not matter."""
@@ -396,12 +341,17 @@ def held_enter(editor):
     return None, []
 
 
+GAP = 4     # (E) of about 65 races; one was hit in some 20 runs (M, load 10 to 35)
+
+
 def again_changed(editor):
     """The other program writes again after the question: 90 times, around the moment of the answer.
 
     Its version came after the question, so it must be on the disk in the end, however the two
     writes fall: before the save it must be refused, with a notice that no second answer takes for
-    a question; after the save it stands.
+    a question; after the save it stands. A version from before the answer is never replaced. One that
+    comes during the save may fall between the last look at the name and the rename: that is the known
+    gap N1 of docs/decisions/L2-1-file.md, so up to GAP of those are noted and not judged.
     """
     r = random.Random(3)
     t = Text(editor)
@@ -429,7 +379,8 @@ def again_changed(editor):
         if not stands:
             unjudged += 1
         elif now != t.theirs:
-            lost.setdefault("written in place" if in_place else "renamed", []).append(round(lead * 1000, 1))
+            lost.setdefault("before" if lead < 0 else "during", []).append(
+                f"{'written in place' if in_place else 'renamed'} at {lead * 1000:.1f} ms")
         else:
             t.press(ANSWER)
             asked += t.path.read_bytes() != t.theirs
@@ -438,7 +389,9 @@ def again_changed(editor):
     note = [f"90 races, {replaced} after our save had landed, {unjudged} where the two writes overlapped"]
     if asked:
         return f"{asked} times {ANSWER} alone replaced the version that a save had just been refused for", note
-    return f"the other program's later version is gone: {lost} (ms after the answer)" if lost else None, note
+    if "before" in lost or len(lost.get("during", [])) > GAP:
+        return f"the other program's later version is gone, by when it came and the answer's time: {lost}", note
+    return None, [*note, f"the known gap N1 hit {lost.get('during', [])}"]
 
 
 def nameless(editor):
@@ -608,6 +561,6 @@ def start_resize(editor):
     return f"ended by itself: {ended}" if ended else None, ["60 starts"]
 
 
-ALL = [held_save, held_quit, held_enter, double_save, double_quit, early_answer, withdrawn, crossed, new_facts,
+ALL = [held_save, held_quit, held_enter, double_save, double_quit, early_answer, withdrawn, crossed,
        again_changed, nameless, tiny_saving, start_resize]
 ENDED = set(ALL) - {early_answer, crossed, again_changed}

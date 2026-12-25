@@ -184,9 +184,20 @@ Compaction waits for rotation (v2-0fv.30). The preview (v2-g1m) is described at 
   text, save over another program's change and save over a file whose owner may not write (its mode is kept) each ask,
   and only **Ctrl+Enter**, on either Enter key, answers. Another Ctrl+S, Ctrl+Q or close asks anew, at any speed, so a
   double press of them, or one held over a change of the focus, gives nothing up.
-  * The answer counts when the question was **presented** (render's PRESENTED for the accepted frame that shows it, or a
-    later one) and the key went down after the window learnt that. Before that Ctrl+Enter does nothing: it neither
-    answers, edits nor withdraws. A question whose frame the server discards has to be asked again.
+  * The answer counts when the question was **presented** (render's PRESENTED for the accepted frame that shows it, or
+    a later one) and the key went down after that, by the X server's own clock (v2-34a). Once PRESENTED is known, plat
+    adds nothing to a property of the window (`PLAT_MARK`), and the PropertyNotify brings the server's time. A press
+    carries the mark (`plat_key.mark`) if it is read after that notice and its own time is later. Both times are the
+    server's, so neither a late reader nor a grab matters: while another program holds the keyboard the server keeps
+    keys back and sends them later, but with the time of the press. The place of a key among the requests, tried
+    first, tells only when it was sent, and let such a key answer (docs/reviews/step1-answer-marker-landing-opus.md).
+    Times count whole milliseconds and wrap after 2^32 of them, 49.7 days (P). The same millisecond does not count,
+    which costs one more press at worst. A time of 0 is none, so a program that sends made-up key events without a time
+    cannot answer. A question left standing for 24.8 days has to be asked again. Wayland gives a key's time no defined
+    base (wl_keyboard.key), so its backend will need another way to keep plat.h's promise for keys the compositor holds
+    back. Before the mark Ctrl+Enter does nothing: it neither answers, edits nor
+    withdraws, and it is not remembered. A mark whose notice is late or lost leaves the question to be withdrawn or
+    asked again, as does a frame the server discards; one that plat refuses as BUSY is sent again.
   * **The key that answers never asks** (advisor, 2026-12-25). What an answered save finds beyond the agreed facts (the
     file changed again, is now write-protected, or is gone) is a notice in the row. Nothing is replaced, the text stays
     unsaved, and Ctrl+Enter then does nothing, so a double press cannot answer what its first half caused. Ctrl+S asks
@@ -209,8 +220,8 @@ Compaction waits for rotation (v2-0fv.30). The preview (v2-g1m) is described at 
     with the question is presented: X reports a frame as presented for an unmapped window too (M, Xvfb: mode COPY). A window
     behind another one counts as shown. What cannot be answered can be withdrawn, or answered once the window is larger.
   * Where the text cannot be painted, the window's title is the place of the question; it counts as presented once plat
-    has taken it, since X gives no word on a title, and is told again after each new size or map. It does not stand in for
-    a row that is too narrow.
+    has taken it, since X gives no word on a title; the mark follows it on the same connection. It is told again after
+    each new size or map. It does not stand in for a row that is too narrow.
   * The row keeps the question before the position and the name. It needs its own length and 5 cells (the name's first
     cell, the modified mark, three spaces): 71 columns for closing over one unsaved text, 86 with a draft in the way (96
     with all three facts), 64 for a file changed and protected, 44 for the two others. Narrower, the row says "Widen the
