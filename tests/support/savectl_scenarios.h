@@ -856,6 +856,22 @@ static inline void s_close_each_phase(void)
         buf_close(&r, 0);
         rig_stop(&r);
     }
+    TEST("close while PREPARED's barrier is out");
+    buf_open(&r, 0, &a, "w.txt", "disk", false);
+    type(&a, "x ");
+    bk_hold_barriers(r.log, true);
+    CHECK(save(&a) == SAVECTL_OK);
+    pump(&r);
+    savectl_close_begin(a.s);
+    pump(&r);
+    CHECK(phase(&a) == SAVECTL_PREPARING && savectl_resolve(a.s) == SAVECTL_BUSY);
+    bk_hold_barriers(r.log, false);
+    pump(&r);
+    expect(&a, SAVECTL_RECOVERY_PENDING_CLEAN, SAVECTL_SAVE_FAILED, SAVECTL_CLOSED, true);
+    CHECK(holds(a.path, "disk"));
+    buf_close(&r, 0);
+    expect_written(&r, 1, 0, 0, 1);
+    rig_stop(&r);
 }
 
 /* ---- custody at every hand-over --------------------------------------------------------------- */

@@ -36,26 +36,32 @@ static _Atomic int fault_dir_sync, fault_file_sync, fault_stat_path, fault_submi
 typedef enum rename_fault { RENAME_OK, RENAME_REFUSED, RENAME_LOST } rename_fault;
 static _Atomic int fault_rename; /* rename_fault, once */
 static _Atomic unsigned renames, submits;
+static _Thread_local bool on_ui;
 
+#ifdef SAVECTL_NO_SYNC /* the fuzzer judges order, not durability */
+#define SYNC(real) (0 ? (real) : OS_OK)
+#else
+#define SYNC(real) (real)
+#endif
 os_err __real_os_dir_sync(os_dir *d);
 os_err __wrap_os_dir_sync(os_dir *d);
 os_err __wrap_os_dir_sync(os_dir *d)
 {
     if (atomic_load(&fault_dir_sync) > 0) { atomic_fetch_sub(&fault_dir_sync, 1); return OS_E_IO; }
-    return __real_os_dir_sync(d);
+    return SYNC(__real_os_dir_sync(d));
 }
 os_err __real_os_file_sync(os_file *f);
 os_err __wrap_os_file_sync(os_file *f);
 os_err __wrap_os_file_sync(os_file *f)
 {
     if (atomic_load(&fault_file_sync) > 0) { atomic_fetch_sub(&fault_file_sync, 1); return OS_E_IO; }
-    return __real_os_file_sync(f);
+    return SYNC(__real_os_file_sync(f));
 }
 os_err __real_os_stat_path(const char *path, unsigned flags, os_stat *st);
 os_err __wrap_os_stat_path(const char *path, unsigned flags, os_stat *st);
 os_err __wrap_os_stat_path(const char *path, unsigned flags, os_stat *st)
 {
-    if (atomic_load(&fault_stat_path) > 0) { atomic_fetch_sub(&fault_stat_path, 1); return OS_E_IO; }
+    if (!on_ui && atomic_load(&fault_stat_path) > 0) { /* the test's own looks work */ atomic_fetch_sub(&fault_stat_path, 1); return OS_E_IO; }
     return __real_os_stat_path(path, flags, st);
 }
 os_err __real_os_rename_at(const os_dir *a, const char *b, const os_dir *c, const char *d,
@@ -323,6 +329,7 @@ static inline written wrote(const rig_t *r)
 static inline void rig_start_room(rig_t *r, uint64_t room)
 {
     static unsigned serial;
+    on_ui = true;
     memset(r, 0, sizeof *r);
     char cwd[2048];
     CHECK(getcwd(cwd, sizeof cwd) != NULL);
@@ -605,7 +612,13 @@ static inline void rig_stop(rig_t *r)
     CHECK(fault_dir_sync == 0 && fault_file_sync == 0 && fault_stat_path == 0 && fault_submit == 0 &&
           fault_rename == RENAME_OK && foreign_step == 0);
 #ifdef SAVECTL_REAL_WRITER
-    rig_close(&r->real);
+    uint64_t deadline = os_now_ns() + UINT64_C(20000000000); /* a leaked request never ends */
+    while (journal_close(r->log) != JOURNAL_OK) {
+        CHECK(os_now_ns() < deadline);
+        rig_turn(&r->real);
+        os_sleep_ns(20000);
+    }
+    CHECK(close(r->real.fd) == 0);
 #else
     sj_destroy(r->log);
 #endif

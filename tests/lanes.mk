@@ -20,6 +20,7 @@ fuzz/os_fuzz.c := fuzz
 fuzz/os_watch_fuzz.c := fuzz
 fuzz/piece_fuzz.c := fuzz
 fuzz/render_fuzz.c := fuzz
+fuzz/savectl_fuzz.c := fuzz
 fuzz/scan_fuzz.c := fuzz
 fuzz/tabs_fuzz.c := fuzz
 fuzz/trace_fuzz.c := fuzz

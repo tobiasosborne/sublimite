@@ -102,6 +102,29 @@ struct savectl {
     uint8_t wire[WIRE_MAX];
 };
 
+/* ---- operations ------------------------------------------------------------ */
+
+typedef enum op_class { CLASS_JOB, CLASS_RECORD, CLASS_BARRIER, CLASS_OTHER } op_class;
+
+static op_class class_of(operation op)
+{
+    switch (op) {
+    case OP_PREPARE: case OP_PUBLISH: case OP_BARRIER: case OP_VERIFY: case OP_CONFIRM:
+    case OP_ADOPT: case OP_NAMESPACE: case OP_DISCARD: case OP_CHECK: case OP_KEEP_OBSERVE:
+    case OP_KEEP_CONFIRM: case OP_RECOVER: case OP_RETIRE:
+        return CLASS_JOB;
+    case OP_PREPARED: case OP_DECLARE: case OP_FINISH: case OP_CANCEL: case OP_PROTECT:
+    case OP_KEEP_CHECKPOINT:
+        return CLASS_RECORD;
+    case OP_PREPARED_SYNC: case OP_FINISH_SYNC: case OP_CANCEL_SYNC: case OP_PROTECT_SYNC:
+    case OP_KEEP_SYNC:
+        return CLASS_BARRIER;
+    case OP_NONE: case OP_FENCE: case OP_ACQUIRE: case OP_TAKE: case OP_DROP:
+        return CLASS_OTHER;
+    }
+    return CLASS_OTHER;
+}
+
 /* ---- small helpers -------------------------------------------------------- */
 
 static void go(savectl *s, operation op) { s->op = op; s->transport = READY; }
@@ -530,7 +553,6 @@ static void conflict(savectl *s, int rc, os_err native)
     s->phase = SAVECTL_CONFLICT_CANCEL;
     s->outcome = SAVECTL_SAVE_FAILED;
     s->saved_id = 0;
-    drop(s, R_BARRIER);
     go(s, OP_PROTECT);
 }
 
@@ -548,7 +570,6 @@ static void consumed(savectl *s)
 /* The conflict checkpoint is as safe as its phase needs. */
 static void secured(savectl *s)
 {
-    drop(s, R_BARRIER);
     if (s->phase != SAVECTL_IDLE_CHANGED) {
         stop(s, OP_NAMESPACE); /* CANCELLED will name the checkpoint */
     } else if (s->cutoff != NULL) {
@@ -571,7 +592,6 @@ static void idle_conflict(savectl *s, savectl_err e, int rc)
 static void keep_failed(savectl *s)
 {
     drop(s, R_CHECKPOINT);
-    drop(s, R_BARRIER);
     go(s, OP_PROTECT); /* the prompt stays, and so does what it protects from */
 }
 
@@ -610,7 +630,6 @@ static void next_finish(savectl *s)
 static void finish_failed(savectl *s)
 {
     s->outcome = SAVECTL_SAVE_FAILED;
-    drop(s, R_BARRIER);
     stop(s, OP_CONFIRM);
 }
 
@@ -856,6 +875,7 @@ static void land_barrier_failure(savectl *s)
 
 static void land_request(savectl *s, effect e)
 {
+    if (e == VISIBLE && class_of(s->op) == CLASS_BARRIER) drop(s, R_BARRIER);
     switch (s->op) {
     case OP_PREPARED:
         if (e == VISIBLE) {
@@ -899,7 +919,6 @@ static void land_request(savectl *s, effect e)
             blame(s, SAVECTL_CLOSED);
             pending(s, SAVECTL_RECOVERY_PENDING_CLEAN);
         } else {
-            drop(s, R_BARRIER);
             s->phase = SAVECTL_WRITING;
             go(s, OP_FENCE);
         }
@@ -908,7 +927,6 @@ static void land_request(savectl *s, effect e)
         if (e == FAILED) {
             land_barrier_failure(s);
         } else {
-            drop(s, R_BARRIER);
             go(s, OP_ADOPT);
         }
         return;
@@ -926,7 +944,6 @@ static void land_request(savectl *s, effect e)
         if (e == FAILED) {
             land_barrier_failure(s);
         } else {
-            drop(s, R_BARRIER);
             go(s, OP_KEEP_CONFIRM);
         }
         return;
@@ -1188,26 +1205,6 @@ static void free_acquired(savectl *s)
 
 /* ---- the engine --------------------------------------------------------------------------------- */
 
-typedef enum op_class { CLASS_JOB, CLASS_RECORD, CLASS_BARRIER, CLASS_OTHER } op_class;
-
-static op_class class_of(operation op)
-{
-    switch (op) {
-    case OP_PREPARE: case OP_PUBLISH: case OP_BARRIER: case OP_VERIFY: case OP_CONFIRM:
-    case OP_ADOPT: case OP_NAMESPACE: case OP_DISCARD: case OP_CHECK: case OP_KEEP_OBSERVE:
-    case OP_KEEP_CONFIRM: case OP_RECOVER: case OP_RETIRE:
-        return CLASS_JOB;
-    case OP_PREPARED: case OP_DECLARE: case OP_FINISH: case OP_CANCEL: case OP_PROTECT:
-    case OP_KEEP_CHECKPOINT:
-        return CLASS_RECORD;
-    case OP_PREPARED_SYNC: case OP_FINISH_SYNC: case OP_CANCEL_SYNC: case OP_PROTECT_SYNC:
-    case OP_KEEP_SYNC:
-        return CLASS_BARRIER;
-    case OP_NONE: case OP_FENCE: case OP_ACQUIRE: case OP_TAKE: case OP_DROP:
-        return CLASS_OTHER;
-    }
-    return CLASS_OTHER;
-}
 static request_role role_of(operation op)
 {
     switch (op) {
