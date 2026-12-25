@@ -411,7 +411,12 @@ typedef enum journal_save_cancel_outcome {
  * Total 40 + 12 x count B (P: 32 + 8 + 12 per entry). Entry order is
  * session order: the OPEN entries in order are the tab order, and a
  * CLOSED_KEPT entry keeps the position it held when closed, so reopen
- * restores its place. The record maximum bounds count to
+ * restores its place. The newest record counts, and it is the whole list:
+ * a buffer it leaves out, with no later record of its own and no open save,
+ * is not handed out by recovery, at this start or any later one. Its records
+ * stay in the image, but no call returns them. So keep every buffer whose
+ * text may still be wanted in the list, an unresolved one as CLOSED_KEPT.
+ * The record maximum bounds count to
  * (1048576 - 40) / 12 = 87,378 (P, floored division) by length
  * arithmetic alone -- far above the 1,016 entries of section 3's
  * capacity derivation, which is a product limit, not a wire one.
@@ -1050,8 +1055,12 @@ typedef struct journal_position {
  * stay in the image: opening its file again is another owner and another
  * key, and the draft is delivered at every later start as long as TABS
  * names its owner. The user learns why from the GENERATION control of its
- * BASE or FINISHED: the identity of the file now differs in ctime alone,
- * so its mode changed or it was rewritten, and nothing here can tell which.
+ * BASE or FINISHED, compared with the file now. If ctime alone differs:
+ *   the whole CRC is known    recovery read the whole file and its content is
+ *                             another one, or the file could not be read or
+ *                             changed during the read;
+ *   it is not known           the mode changed or the file was rewritten in
+ *                             place, and nothing here can tell which.
  *
  * recovery_checking says what to show while the request is at WAIT:
  *   true   out is the file being read, in bytes done of size. The path is

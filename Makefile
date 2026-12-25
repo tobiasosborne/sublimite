@@ -234,13 +234,15 @@ LDFLAGS_journal_codec_test := -Wl,--wrap=base_cpu_has_sse42
 # inode, a faulted source and a full pool are injected at the module seams.
 LDFLAGS_journal_ledger_test := -Wl,--wrap=os_file_pwrite_once,--wrap=os_file_sync_data,--wrap=work_submit,--wrap=base_pool_init
 LDFLAGS_journal_test := -Wl,--wrap=os_file_pwrite_once,--wrap=os_file_sync_data,--wrap=os_file_stat,--wrap=os_fault_poll,--wrap=work_submit,--wrap=base_pool_init
-# journal kills (v2-0fv.29): every disk step is a place to die.
-LDFLAGS_journal_kill_test := -Wl,--wrap=os_file_pwrite_once,--wrap=os_file_pwrite,--wrap=os_file_set_size,--wrap=os_rename_at,--wrap=os_file_sync,--wrap=os_dir_sync,--wrap=os_file_sync_data
+# journal kills (v2-0fv.29) and the save order (v2-0fv.25): every disk step is
+# a place to die.
+LDFLAGS_journal_kill_test := -Wl,--wrap=os_file_write,--wrap=os_file_pwrite_once,--wrap=os_file_pwrite,--wrap=os_file_set_size,--wrap=os_rename_at,--wrap=os_file_sync,--wrap=os_dir_sync,--wrap=os_file_sync_data
+LDFLAGS_journal_save_test := $(LDFLAGS_journal_kill_test)
 # journal recovery (v2-0fv.29): refused disk steps and reservations, a full
 # pool, and a source replaced between its proof and its use.
 LDFLAGS_journal_recover_model_test := -Wl,--wrap=os_file_sync,--wrap=os_dir_sync
 $(B)/fuzz/journal_recover_fuzz: private LDLIBS += -Wl,--wrap=os_file_sync,--wrap=os_dir_sync
-LDFLAGS_journal_recover_test := -Wl,--wrap=os_file_pread,--wrap=os_file_pwrite,--wrap=os_file_sync,--wrap=os_dir_sync,--wrap=os_file_set_size,--wrap=os_rename_at,--wrap=base_arena_init,--wrap=work_submit,--wrap=file_open_begin,--wrap=journal_recovery_fetch
+LDFLAGS_journal_recover_test := -Wl,--wrap=os_file_pread,--wrap=os_file_pwrite,--wrap=os_file_sync,--wrap=os_dir_sync,--wrap=os_file_set_size,--wrap=os_rename_at,--wrap=base_arena_init,--wrap=work_submit,--wrap=file_open_begin,--wrap=file_close_finish,--wrap=journal_recovery_fetch
 $(B)/fuzz/journal_writer_fuzz: private LDLIBS += -Wl,--wrap=os_file_pwrite_once,--wrap=os_file_sync_data,--wrap=work_submit
 # Render probes inspect the real owner slot and retained scene.
 render_hooks = $(B)/$(1)/src/render/render_test_hooks.o $(B)/$(1)/src/render/render_null_test_hooks.o
@@ -289,6 +291,7 @@ LDFLAGS_edit_real_test = $(filter %/tests/edit_test.o,$^) $(foreach s,$(EDIT_REA
 $(foreach c,rel san tsan,$(eval $(B)/$(c)/tests/edit_real_test: $(B)/$(c)/tests/edit_test.o $(B)/$(c)/src/piece/piece_test_hooks.o $(B)/$(c)/src/edit/edit_test_hooks.o))
 LDFLAGS_edit_integration_test := -Wl,--wrap=os_file_pwrite_once,--wrap=file_backing_validate
 $(foreach c,rel san tsan,$(eval $(B)/$(c)/tests/edit_integration_test: $(B)/$(c)/src/piece/piece_test_hooks.o))
+LDFLAGS_edit_savectl_test := -Wl,--wrap=os_file_pwrite_once,--wrap=os_file_sync,--wrap=os_file_sync_data,--wrap=os_dir_sync,--wrap=os_rename_at,--wrap=work_submit
 LDFLAGS_edit_kill_test := -Wl,--wrap=os_file_pwrite_once,--wrap=os_file_sync,--wrap=os_dir_sync
 # Law 2 runs on the writer itself.
 LDFLAGS_law2_edit_test := $(foreach s,os_vm_reserve os_file_pwrite_once journal_command_begin journal_command_abort,-Wl,--wrap=$(s))

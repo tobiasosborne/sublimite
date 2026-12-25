@@ -7,6 +7,9 @@ error is not evidence for the boundary it names.
 """
 
 import argparse
+import contextlib
+import io
+import multiprocessing
 import os
 from pathlib import Path
 import re
@@ -19,6 +22,7 @@ ROOT = Path(__file__).resolve().parents[2]
 MANIFEST = Path('tests/lanes.mk')
 REGISTRY = Path('tools/README.md')
 ERROR = re.compile(r'^\S+: error: ')
+JOBS = min(4, os.cpu_count() or 1)
 
 
 def write(root, path, text):
@@ -56,12 +60,12 @@ def prepare(root):
                         ignore=shutil.ignore_patterns('__pycache__'))
 
 
-def run(root, *args):
+def run(root, *args, jobs=1):
     env = os.environ.copy()
     for name in ('MAKEFLAGS', 'MFLAGS', 'MAKEOVERRIDES'):
         env.pop(name, None)
     env['TMPDIR'] = str(root)
-    return subprocess.run(['make', '--no-print-directory', '-s', '-j1', 'B=build/case', *args],
+    return subprocess.run(['make', '--no-print-directory', '-s', f'-j{jobs}', 'B=build/case', *args],
                           cwd=root, env=env, stdout=subprocess.PIPE,
                           stderr=subprocess.STDOUT, text=True, check=False)
 
@@ -251,7 +255,7 @@ def check_case(repo, name, mutate, targets, expected):
         print(f'{name}: FAIL fixture did not apply: {error}')
         return False
     want = expected(repo) if callable(expected) else expected
-    result = run(repo, *targets)
+    result = run(repo, *targets, jobs=JOBS if 'check-law2' in targets else 1)
     if (want(result) if callable(want) else
             (result.returncode != 0) == bool(want) and errors(result) == want):
         print(f'{name}: {"rejected" if want else "accepted"} as expected')
@@ -277,7 +281,7 @@ def check_lint_objects(repo):
         print(f'lint objects: FAIL got exit {result.returncode}')
         print(result.stdout, end='')
         return False
-    result = run(repo, 'check-includes')
+    result = run(repo, 'check-includes', jobs=JOBS)
     if result.returncode != 0 or errors(result):
         print(f'lint objects: FAIL check-includes got exit {result.returncode}')
         print(result.stdout, end='')
@@ -285,7 +289,7 @@ def check_lint_objects(repo):
     # A real nested test reaching a real nested source through a header shim.
     write(repo, 'tests/contract/shim.h', '#include "../../src/base/nested/real.c"\n')
     write(repo, 'tests/contract/real.c', '#include "shim.h"\n')
-    result = run(repo, 'check-includes')
+    result = run(repo, 'check-includes', jobs=JOBS)
     expected = ['tests/contract/real.c: error: reaches a .c file "tests/contract/../../src/base/nested/real.c" '
                 '(link the layer archive and include the public header instead)']
     if result.returncode == 0 or errors(result) != expected:
@@ -322,7 +326,7 @@ def check_archive_drops_removed_member(repo):
     probe = 'src/scan/archive_probe.c'
     write(repo, probe, 'int scan_archive_probe(void);\nint scan_archive_probe(void) { return 1; }\n')
     lib = 'build/case/rel/libtext.a'
-    built = run(repo, lib)
+    built = run(repo, lib, jobs=JOBS)
     first = subprocess.run(['ar', 't', str(repo / lib)], stdout=subprocess.PIPE,
                            stderr=subprocess.STDOUT, text=True, check=False)
     (repo / probe).unlink()
@@ -360,7 +364,7 @@ def check_ubsan_fatal(repo):
     ok = True
     for target, argv in (('build/case/san/tests/ubsan_probe_test', []),
                          ('build/case/fuzz/ubsan_probe_fuzz', ['-runs=1'])):
-        built = run(repo, target)
+        built = run(repo, target, jobs=JOBS)    # with every layer's library
         if built.returncode != 0:
             print(f'ubsan fatal: FAIL could not build {target}')
             print(built.stdout, end='')
@@ -380,30 +384,52 @@ def check_ubsan_fatal(repo):
     return ok
 
 
+def check_clean(repo):
+    clean = run(repo, 'check-layout')
+    if clean.returncode == 0 and not errors(clean):
+        return True
+    print(f'clean checkout: FAIL check-layout got exit {clean.returncode}')
+    print(clean.stdout, end='')
+    return False
+
+
+def fixtures():
+    """Every fixture: a name for its checkout and a check of that checkout."""
+    yield 'clean', check_clean
+    for number, case in enumerate(cases(), 1):
+        yield f'case-{number}', lambda repo, case=case: check_case(repo, *case)
+    yield 'lint-objects', check_lint_objects
+    yield 'lane-binaries', check_lane_runs_every_binary
+    yield 'ubsan-fatal', check_ubsan_fatal
+    yield 'archive-members', check_archive_drops_removed_member
+
+
+def run_fixture(args):
+    """One fixture in a checkout of its own: its verdict and what it printed."""
+    directory, index = args
+    name, check = list(fixtures())[index]
+    repo = Path(directory) / name
+    repo.mkdir()
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        prepare(repo)
+        verdict = check(repo)
+    return verdict, out.getvalue()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--build-dir', type=Path, required=True)
     args = parser.parse_args()
     build = (ROOT / args.build_dir).resolve()
     build.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix='lane-fixtures-', dir=build) as directory:
-        def fresh(name):
-            repo = Path(directory) / name
-            repo.mkdir()
-            prepare(repo)
-            return repo
-
-        clean = run(fresh('clean'), 'check-layout')
-        verdicts = [clean.returncode == 0 and not errors(clean)]
-        if not verdicts[0]:
-            print(f'clean checkout: FAIL check-layout got exit {clean.returncode}')
-            print(clean.stdout, end='')
-        for number, (name, mutate, targets, expected) in enumerate(cases(), 1):
-            verdicts.append(check_case(fresh(f'case-{number}'), name, mutate, targets, expected))
-        verdicts.append(check_lint_objects(fresh('lint-objects')))
-        verdicts.append(check_lane_runs_every_binary(fresh('lane-binaries')))
-        verdicts.append(check_ubsan_fatal(fresh('ubsan-fatal')))
-        verdicts.append(check_archive_drops_removed_member(fresh('archive-members')))
+    verdicts = []
+    with tempfile.TemporaryDirectory(prefix='lane-fixtures-', dir=build) as directory, \
+         multiprocessing.Pool(JOBS) as pool:
+        jobs = [(directory, index) for index in range(len(list(fixtures())))]
+        for verdict, text in pool.imap(run_fixture, jobs, chunksize=1):
+            print(text, end='', flush=True)
+            verdicts.append(verdict)
     print(f'lane fixtures: {sum(verdicts)}/{len(verdicts)} passed')
     return int(not all(verdicts))
 
