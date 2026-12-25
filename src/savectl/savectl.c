@@ -804,6 +804,17 @@ static void land_keep(savectl *s)
     }
 }
 
+/* The source denies the protection: not again until somebody asks. A hint that
+ * came asks for the file first, which may be gone (A38 b). */
+static void denied(savectl *s)
+{
+    if (s->phase == SAVECTL_IDLE_CHANGED && s->cutoff == NULL && s->closing == SAVECTL_OPEN &&
+        s->saved_id != 0 && s->hinted != s->checked)
+        go(s, OP_CHECK);
+    else
+        stop(s, OP_PROTECT);
+}
+
 static void land_job(savectl *s)
 {
     const job_report *r = &s->job;
@@ -862,7 +873,7 @@ static void land_job(savectl *s)
         if (s->phase == SAVECTL_IDLE_CHANGED) { /* asked only whether the file is gone */
             rest(s);
             if (r->binding == GONE) idle_conflict(s, SAVECTL_CHANGED, FILE_ERR_CHANGED, GONE);
-            else if (r->source == DIFFERS) stop(s, OP_PROTECT); /* still denied */
+            else if (r->source == DIFFERS) denied(s); /* still */
             return;
         }
         if (r->rc != FILE_OK) { /* the binding stands, but no save until it is seen */
@@ -908,17 +919,6 @@ static void land_job(savectl *s)
 }
 
 /* ---- landing a request -------------------------------------------------------------- */
-
-/* The source denies the protection: not again until somebody asks. A hint that
- * came asks for the file first, which may be gone (A38 b). */
-static void denied(savectl *s)
-{
-    if (s->phase == SAVECTL_IDLE_CHANGED && s->cutoff == NULL && s->closing == SAVECTL_OPEN &&
-        s->saved_id != 0 && s->hinted != s->checked)
-        go(s, OP_CHECK);
-    else
-        stop(s, OP_PROTECT);
-}
 
 static void land_checkpoint(savectl *s, effect e, operation again, operation sync)
 {

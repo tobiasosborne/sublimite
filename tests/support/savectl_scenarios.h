@@ -1549,6 +1549,76 @@ static inline void s_looks(void)
     buf_close(&r, 0);
     rig_stop(&r);
 }
+/* A mapped source denies the protection of a changed buffer. Each hint is worth
+ * one more try and one look whether the file is gone. */
+static inline void to_denied(rig_t *r, buf *b)
+{
+    buf_open(r, 0, b, "app.log", "old log", true);
+    write_file(b->path, " +", 2, O_APPEND);
+    savectl_file_event(b->s);
+    pump(r);
+    expect(b, SAVECTL_IDLE_CHANGED, SAVECTL_NO_SAVE, SAVECTL_CHANGED, false);
+}
+/* The next look has begun and has not asked for the name yet. */
+static inline void to_look(rig_t *r)
+{
+    gate_at(GATE_LOOK);
+    uint64_t until = os_now_ns() + UINT64_C(20000000000);
+    while (!atomic_load(&gate_entered)) {
+        CHECK(os_now_ns() < until);
+        pump(r);
+    }
+}
+/* The file goes, and the hint for it comes, after the look has seen the file
+ * and before anybody has read what it saw. The hint is not lost (A38 b).
+ * Both journals reach this moment. Waiting for "the job that the hint started"
+ * does not: on the writer that is the refused checkpoint, and the look is next. */
+static inline void s_deleted_behind_a_look(void)
+{
+    TEST("deleted behind a look");
+    to_denied(&r, &a);
+    savectl_file_event(a.s);
+    to_look(&r);
+    gate_release();
+    while (rig_jobs(&r)) os_sleep_ns(20000); /* it has seen the file */
+    CHECK(unlink(a.path) == 0);
+    savectl_file_event(a.s);
+    pump(&r);
+    expect(&a, SAVECTL_IDLE_CHANGED, SAVECTL_NO_SAVE, SAVECTL_CHANGED, true);
+    CHECK(model(&a).saved_id == 0);
+    write_file(a.path, "new log", 7, O_EXCL);
+    savectl_file_event(a.s);
+    pump(&r);
+    expect(&a, SAVECTL_IDLE_CHANGED, SAVECTL_NO_SAVE, SAVECTL_CHANGED, true);
+    CHECK(model(&a).saved_id == 0);
+    buf_close(&r, 0);
+    rig_stop(&r);
+}
+/* While the source stays denied, a hint during a look is worth exactly one
+ * more look, any number of them no more than that, and no hint is worth none. */
+static inline void s_looks_counted(void)
+{
+    static char what[64];
+    for (unsigned hints = 0; hints < 3; hints++) {
+        (void)snprintf(what, sizeof what, "looks, hints during one %u", hints);
+        TEST(what);
+        to_denied(&r, &a);
+        unsigned before = atomic_load(&looks);
+        savectl_file_event(a.s);
+        to_look(&r);
+        CHECK(atomic_load(&looks) == before + 1);
+        for (unsigned i = 0; i < hints; i++) savectl_file_event(a.s);
+        gate_release();
+        pump(&r);
+        CHECK(atomic_load(&looks) == before + 1 + (hints > 0));
+        CHECK(!savectl_runnable(a.s));
+        for (int i = 0; i < 5; i++) one_turn(&r);
+        CHECK(atomic_load(&looks) == before + 1 + (hints > 0)); /* it does not ask itself */
+        expect(&a, SAVECTL_IDLE_CHANGED, SAVECTL_NO_SAVE, SAVECTL_CHANGED, false);
+        buf_close(&r, 0);
+        rig_stop(&r);
+    }
+}
 /* Hints arrive at any moment of a look that fails, and the text can still go
  * elsewhere without another one. */
 static inline void s_hints_while_unseen(void)
@@ -1987,6 +2057,8 @@ static inline void run_scenarios(void)
     s_checks();
     s_looks();
     s_hints_while_unseen();
+    s_deleted_behind_a_look();
+    s_looks_counted();
     s_save_as_unseen();
     s_messages();
     s_save_as();

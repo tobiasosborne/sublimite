@@ -648,6 +648,9 @@ savectl:
   told that the name exists, the other program's file is untouched.
 - **(b) The buffer's file is deleted:** the saved ID becomes unknown, so the buffer counts as unsaved. If the file
   reappears the ordinary check decides; the old saved ID is never restored because the name is back.
+- **Accepted limit of (b):** a file deleted and made anew between two looks cannot be told from an ordinary replacement, so an
+  unmodified buffer reloads silently, as A28 intends; the same holds if the look itself fails. A finding here counts only if
+  a deletion was seen, or a hint for it arrived, and was then lost.
 - **(c) Close with an open token and a stale mapped source:** a protection refused with SOURCE counts as secured and
   CANCELLED is written, only if the user chose to discard and this save's rename is known not to have happened. An unknown
   rename outcome is resolved first. CANCELLED does not claim the refused checkpoint, and recovery does not treat the
