@@ -200,6 +200,15 @@ static void run_save(editor *e, const place *p, uint64_t seed)
     }
 }
 
+static void install(const place *p)
+{
+    os_dir dir;
+    REQUIRE(os_dir_open(&dir, p->dir) == OS_OK);
+    REQUIRE(os_rename_at(&dir, "text.tmp", &dir, "text", OS_RENAME_REPLACE) == OS_OK);
+    REQUIRE(os_dir_sync(&dir) == OS_OK);
+    os_dir_close(&dir);
+}
+
 static void mend(editor *e)
 {
     for (journal_err got; (got = journal_reconcile(e->s.r.j)) != JOURNAL_OK;) {
@@ -256,15 +265,50 @@ static void run_lost(editor *e, const place *p, uint64_t seed)
     line_insert(&e->text[1], 0, 'M');
     line_insert(&e->text[1], 1, 'N');
     accept_final(e, 1, c);
-    os_dir dir;
-    REQUIRE(os_dir_open(&dir, p->dir) == OS_OK);
-    REQUIRE(os_rename_at(&dir, "text.tmp", &dir, "text", OS_RENAME_REPLACE) == OS_OK);
-    REQUIRE(os_dir_sync(&dir) == OS_OK);
-    os_dir_close(&dir);
+    install(p);
     saving_declared(r, &v);
     saving_finished(r, &v);
     journal_cutoff_release(v.cutoff);
     press(e, 0, 0, 'w');
+    sync_all(e);
+}
+
+/* One rotation; the user types while the worker writes, or not. */
+static void rotate(editor *e, bool typing, journal_err expected)
+{
+    journal_request *q = NULL;
+    REQUIRE(journal_rotate(e->s.r.j, &q) == JOURNAL_OK);
+    if (typing) press(e, 1, 0, 't');
+    REQUIRE(session_finish(&e->s, q).status == expected);
+}
+
+/* A saved file with edits, a checkpoint and plain commands go through two
+ * rotations and one that a key overtakes, with a save between them. */
+static void run_rotate(editor *e, const place *p, uint64_t seed)
+{
+    (void)seed;
+    char f[256];
+    REQUIRE(snprintf(f, sizeof f, "%s/text", p->dir) < (int)sizeof f);
+    press(e, 0, 0, 'a');
+    press(e, 1, 0, 'b');
+    press(e, 2, 0, 'c');
+    REQUIRE(session_finish(&e->s, checkpoint(e, 1, 6)).status == JOURNAL_OK);
+    uint64_t displaced = 0;
+    for (int again = 0; again < 2; again++) {
+        saving v;
+        saving_begin(&e->s.r, &v, out->owner[0], displaced, f, e->text[0].at, e->text[0].n, 50 + (uint64_t)again);
+        saving_prepared(&e->s.r, &v);
+        install(p);
+        saving_declared(&e->s.r, &v);
+        saving_finished(&e->s.r, &v);
+        journal_cutoff_release(v.cutoff);
+        displaced = v.info.new_key;
+        press(e, 0, 0, 'w');
+        if (!again) rotate(e, true, JOURNAL_SUPERSEDED);
+        rotate(e, false, JOURNAL_OK);
+        press(e, 0, 1, 'x');
+        press(e, 2, 0, 'y');
+    }
     sync_all(e);
 }
 
@@ -403,6 +447,12 @@ int main(void)
     if (RUN("lost_machine")) {
         names_late = true;
         every_step("lost_machine", run_lost, 0, SOUND);
+        names_late = false;
+    }
+    if (RUN("rotate")) every_step("rotate", run_rotate, 0, SOUND);
+    if (RUN("rotate_machine")) {
+        names_late = true;
+        every_step("rotate_machine", run_rotate, 0, SOUND);
         names_late = false;
     }
     if (RUN("restart_torn")) every_step("restart_torn", run_restart, 0, TORN);

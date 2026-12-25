@@ -697,7 +697,7 @@ static void model_go_on(model *m, session *s, work_pool *pool, piece_reserve *re
 
 /* The image as a crash leaves it, then two starts. how: 0 whole, 1 torn, 2
  * followed by bytes that are no record, 3 one flipped bit anywhere. */
-static void model_run(model *m, work_pool *pool, piece_reserve *reserve, unsigned how)
+static inline void model_run(model *m, work_pool *pool, piece_reserve *reserve, unsigned how)
 {
     size_t n = m->size;
     session s;

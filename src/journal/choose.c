@@ -99,6 +99,7 @@ static bool unmoved(const proof *p, os_file *f, const os_stat *st)
 
 static void note(journal_recovery *r, const proof *p, uint64_t done, work_ctx *w)
 {
+    if (!r->j) return; /* a rotation's: nobody waits for it */
     checking_note n = {.r = r, .now = {.path = p->path, .path_len = p->path_len, .done = done,
                                        .size = p->identity.size}};
     work_msg m = {.kind = RECOVERY_CHECKING, .generation = w->generation};
@@ -174,7 +175,7 @@ void journal_recovery_fetch(journal_recovery *r, proof *p, uint64_t offset, size
 
 /* ---- the choice ---- */
 
-static proof *proof_at(const journal_recovery *r, uint64_t frame)
+proof *journal_recovery_proof(const journal_recovery *r, uint64_t frame)
 {
     return frame ? journal_find(r->proofs, r->proof_count, sizeof(proof), frame) : NULL;
 }
@@ -207,7 +208,7 @@ static bool suffix_applies(journal_recovery *r, const lost_buffer *b, uint64_t c
                 length -= del.len;
                 continue;
             } else if (journal_restore_decode(&f, &res) == JOURNAL_CODEC_OK) {
-                proof *p = proof_at(r, m->declaration);
+                proof *p = journal_recovery_proof(r, m->declaration);
                 if (!p || !prove(r, p, w)) return false;
                 if (res.generation_key == b->origin_key) *ranged = p;
                 at = res.destination;
@@ -234,12 +235,12 @@ static bool origin_serves(journal_recovery *r, lost_buffer *b, const journal_ori
         journal_base base;
         if (o->source->use != JOURNAL_ELIGIBLE || journal_base_decode(&f, &base) != JOURNAL_CODEC_OK) return false;
         if (!base.generation_key) break;
-        under = proof_at(r, o->source->frames->declaration);
+        under = journal_recovery_proof(r, o->source->frames->declaration);
         if (!under) return false;
         break;
     }
     case JOURNAL_INSTALLED_WITNESS:
-        under = proof_at(r, o->source->declaration ? o->source->declaration : o->source->final);
+        under = journal_recovery_proof(r, o->source->declaration ? o->source->declaration : o->source->final);
         if (!under) return false;
         break;
     case JOURNAL_INDEPENDENT_TEXT: {
@@ -321,7 +322,7 @@ static void index_declaration(journal_recovery *r, const journal_operation *op, 
 {
     journal_generation g;
     if (op->use == JOURNAL_UNRESOLVED || journal_generation_decode(f, &g) != JOURNAL_CODEC_OK) return;
-    proof *known = proof_at(r, op->declaration);
+    proof *known = journal_recovery_proof(r, op->declaration);
     if (known) known->flags = g.flags; /* the reader let no active one lose any */
     else if (op->use == JOURNAL_STAGED) proof_new(r, op->final, &g)->source = SOURCE_STAGED;
     else (void)proof_new(r, op->final, &g);
@@ -362,7 +363,7 @@ static void index_save(journal_recovery *r, lost_buffer *b, const journal_operat
     switch (s.phase) {
     case JOURNAL_SAVE_PREPARED: index_prepared(r, b, op, &s.prepared); return;
     case JOURNAL_SAVE_FINISHED: {
-        proof *installed = proof_at(r, op->declaration);
+        proof *installed = journal_recovery_proof(r, op->declaration);
         if (op->use != JOURNAL_ELIGIBLE || !installed) return;
         installed->source = SOURCE_ACTIVE;
         installed->attested = true;
@@ -405,7 +406,7 @@ static void index_base(journal_recovery *r, lost_buffer *b, const journal_operat
     b->origin_key = base.generation_key;
     id_recorded(r, b, op->final_sequence, base.content_id);
     b->saved_id = base.content_id;
-    b->saved = proof_at(r, op->frames->declaration);
+    b->saved = journal_recovery_proof(r, op->frames->declaration);
     b->control[CONTROL_BASE] = op->final;
     b->control[CONTROL_BASE_SOURCE] = op->frames->declaration;
 }
@@ -544,6 +545,7 @@ journal_err journal_recovery_index(journal_recovery *r)
     while (tabs && !tabs_read(r, tab_frames[tabs - 1], entries, widest, &count)) tabs--;
     size_t effective = tabs ? tab_frames[tabs - 1] : 0;
     if (!effective) count = 0;
+    r->tabs = effective;
 
     for (const journal_owner_plan *o = r->plan.owners; o; o = o->next)
         r->buffers[r->buffer_count++] = (lost_buffer){.id = o->owner, .plan = o};
@@ -564,7 +566,8 @@ journal_err journal_recovery_index(journal_recovery *r)
     if (effective) r->controls[r->control_count++] = effective;
     for (size_t i = 0; i < r->buffer_count; i++) {
         lost_buffer *b = &r->buffers[i];
-        known_owners[i] = (journal_known_owner){.id = b->id, .origin_key = b->origin_key, .boundary = b->boundary};
+        known_owners[i] = (journal_known_owner){.id = b->id, .origin_key = b->origin_key, .boundary = b->boundary,
+                                                .text = b->boundary.sequence || (b->plan && b->plan->origins)};
         if (b->saved && !saved_is_bound(r, b)) b->saved = NULL;
         /* Left out by the last TABS and silent since: the user closed it. */
         if (effective && !b->prepared && b->last_record < tabs_sequence &&

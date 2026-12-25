@@ -48,8 +48,12 @@ struct journal_request {
     journal_cutoff *payer;  /* whose credit seal is; NULL: free capacity */
     journal_request *next;
     journal_recovery *recovery; /* the recovery request's items */
+    candidate *blocked;         /* a rotation request's, if a buffer stopped it */
 };
 
+/* What the image that serves says of a buffer. FORGOTTEN: TABS had left it out,
+ * and rotation left its text behind; a command would start from the empty text. */
+typedef enum owner_text { TEXT_NONE, TEXT_HELD, TEXT_FORGOTTEN } owner_text;
 /* Ordered by id: ids are allocated upward and never retired. */
 typedef struct owner {
     uint64_t id;
@@ -57,6 +61,7 @@ typedef struct owner {
     uint64_t by_reference;          /* last boundary that needs a source */
     uint64_t binding, saved;        /* last independent decisions; a BASE decides saved anew */
     uint64_t origin_key;
+    owner_text text;
     struct journal_command *command;
     struct checkpoint *checkpoint;  /* the producer with write authority */
 } owner;
@@ -171,6 +176,8 @@ typedef enum switch_state {
     SWITCH_PARENT_RUNNING,  /* a worker syncs it */
     SWITCH_PARENT_FAILED    /* the same, and the last attempt failed; to be reported */
 } switch_state;
+/* How the last rotation ended, for whoever meets the limit. */
+typedef enum rotation_end { ROTATION_FREE, ROTATION_BLOCKED } rotation_end;
 /* The job that syncs the directory. */
 typedef struct parent_barrier {
     journal *j;
@@ -192,9 +199,15 @@ struct journal {
     switch_state switching;
     candidate *candidate;           /* BUILDING to NAME_UNKNOWN */
     parent_barrier parent;
+    journal_request *rotation;      /* until its image is durable or given up */
+    rotation_end last_rotation;
+    /* Every position from before image_epoch is this one now: its record, or
+     * what the record did, is in the prefix the rotation wrote. */
+    journal_position compacted;
+    journal_position before;        /* epoch of the rotation before that; durable end of the image it left */
     journal_recovery *recovery;     /* until its request has a result */
     journal_request *recovery_request;
-    uint64_t byte_limit;
+    uint64_t byte_limit, granted;   /* granted: byte_limit at the start */
     uint64_t refused;               /* bytes of the last claim the limit did not admit; 0: none */
     uint64_t generation_high_water, buffer_high_water;
     journal_position end;           /* where the next record goes */
@@ -279,11 +292,20 @@ static journal_request *request_new(journal *j, claim *from)
     return q;
 }
 
+static void candidate_free(candidate *c)
+{
+    journal_candidate_discard(c);
+    if (c->fresh) journal_recovery_free(c->fresh);
+    base_arena memory = c->memory; /* holds c itself */
+    base_arena_free(&memory);
+}
+
 static void request_drop(journal_request *q)
 {
     if (--q->refs) return;
     journal *j = q->j;
     if (q->recovery) journal_recovery_free(q->recovery);
+    if (q->blocked) candidate_free(q->blocked);
     base_pool_put(&j->requests, q);
 }
 
@@ -296,21 +318,33 @@ static void request_finish(journal_request *q, journal_err status, journal_publi
     request_drop(q);
 }
 
-/* A position in the image that serves now. A fresh image holds the records of
- * the one before at the same places. */
+/* A position in the image that serves now. A copy holds the records of the
+ * image before at the same places. A rotated one holds what they did. */
 static journal_position carried(const journal *j, journal_position at)
 {
-    if (at.image_epoch) at.image_epoch = j->end.image_epoch;
+    if (!at.image_epoch) return at;
+    if (at.image_epoch < j->compacted.image_epoch) at = j->compacted;
+    at.image_epoch = j->end.image_epoch;
     return at;
+}
+
+/* A rotated image becomes durable with its directory. What was durable in the
+ * image before is so all the while: whichever of the two a lost machine shows
+ * holds it. */
+static bool durable_at(const journal *j, journal_position at)
+{
+    if (carried(j, at).file_end <= j->durable.file_end) return true;
+    return at.image_epoch < j->before.image_epoch ||
+           (at.image_epoch < j->compacted.image_epoch && at.file_end <= j->before.file_end);
 }
 
 journal_result journal_request_result(const journal_request *q)
 {
     ASSERT(q != NULL);
     journal_result r = q->result;
-    r.position = carried(q->j, r.position);
-    if (r.publication == JOURNAL_VISIBLE && r.position.file_end <= q->j->durable.file_end)
+    if (r.publication == JOURNAL_VISIBLE && r.status == JOURNAL_OK && durable_at(q->j, r.position))
         r.publication = JOURNAL_DURABLE;
+    r.position = carried(q->j, r.position);
     return r;
 }
 
@@ -389,6 +423,17 @@ bool journal_range_allowed(const journal *j, uint64_t generation)
     ASSERT(j != NULL);
     const source *s = source_find(j, generation);
     return s && s->state == SOURCE_ACTIVE && !(s->decl.flags & JOURNAL_GENERATION_VALUE_ONLY);
+}
+
+static void sources_take(journal *j, const journal_known *known)
+{
+    for (size_t i = 0; i < known->source_count; i++) {
+        source *s = base_arena_alloc(&j->source_table, sizeof *s, _Alignof(source));
+        ASSERT(s != NULL);
+        *s = known->sources[i];
+        if (s->decl.location_len) source_describe(j, s, &known->sources[i].decl);
+        j->sources++;
+    }
 }
 
 /* The reader judges a reference again at its command's final record, so an
@@ -482,6 +527,7 @@ static void publish(journal *j)
         e->who->boundary = e->at;
         e->who->by_reference = e->at.sequence;
         e->who->saved = e->at.sequence; /* the text of every older checkpoint is gone */
+        e->who->text = TEXT_HELD;
         break;
     }
     case JOURNAL_REC_INSERT:
@@ -489,8 +535,10 @@ static void publish(journal *j)
     case JOURNAL_REC_RESTORE_BASE_RANGE:
     case JOURNAL_REC_COMMAND_COMMIT:
         e->who->boundary = e->at;
+        e->who->text = TEXT_HELD;
         if (e->by_reference) e->who->by_reference = e->at.sequence;
         break;
+    case JOURNAL_REC_CHECKPOINT_COMMIT: e->who->text = TEXT_HELD; break;
     case JOURNAL_REC_PAD:
     case JOURNAL_REC_VIEW:
     case JOURNAL_REC_TABS:
@@ -501,8 +549,7 @@ static void publish(journal *j)
     case JOURNAL_REC_CHECKPOINT_BEGIN:
     case JOURNAL_REC_CHECKPOINT_BY_VALUE:
     case JOURNAL_REC_CHECKPOINT_INSERT:
-    case JOURNAL_REC_CHECKPOINT_TARGET:
-    case JOURNAL_REC_CHECKPOINT_COMMIT: break;
+    case JOURNAL_REC_CHECKPOINT_TARGET: break;
     }
     if (e->request) request_finish(e->request, JOURNAL_OK, JOURNAL_VISIBLE, e->at);
 }
@@ -534,6 +581,23 @@ static void issue(journal *j, claim *from, journal_record_type type, const uint8
     else j->append = APPEND_HELD;
 }
 
+/* While a rotation is being built the old image serves as ever. From the
+ * rename on, and for a copy from its start, everything waits. */
+static bool switch_overtakes(const journal *j)
+{
+    switch (j->switching) {
+    case SWITCH_IDLE: return false;
+    case SWITCH_BUILDING:
+    case SWITCH_BUILT:
+    case SWITCH_FAILED: return j->candidate->kind == CANDIDATE_COPY;
+    case SWITCH_NAME_UNKNOWN:
+    case SWITCH_PARENT:
+    case SWITCH_PARENT_RUNNING:
+    case SWITCH_PARENT_FAILED: break;
+    }
+    return true;
+}
+
 /* May a new record be admitted now? After a switch only once the directory is
  * synced: until then a lost machine may show either image, so neither may hold
  * a record that the other lacks. */
@@ -543,16 +607,7 @@ static journal_err admission(const journal *j)
     case WRITEBACK_LOST: return JOURNAL_IO;
     case WRITEBACK_INTACT: break;
     }
-    switch (j->switching) {
-    case SWITCH_IDLE: break;
-    case SWITCH_BUILDING:
-    case SWITCH_BUILT:
-    case SWITCH_FAILED:
-    case SWITCH_NAME_UNKNOWN:
-    case SWITCH_PARENT:
-    case SWITCH_PARENT_RUNNING:
-    case SWITCH_PARENT_FAILED: return JOURNAL_WAIT;
-    }
+    if (switch_overtakes(j)) return JOURNAL_WAIT;
     switch (j->append) {
     case APPEND_HELD: return JOURNAL_WAIT;
     case APPEND_CLEAR: break;
@@ -579,6 +634,7 @@ journal_condition journal_state(const journal *j)
     if (j->switching == SWITCH_NAME_UNKNOWN) return JOURNAL_NAME_UNCERTAIN;
     if (j->append == APPEND_HELD) return JOURNAL_GAP;
     if (j->image_state == IMAGE_PENDING) return JOURNAL_RECOVERING;
+    if (!switch_overtakes(j)) return JOURNAL_HEALTHY;
     switch (j->switching) {
     case SWITCH_IDLE: break;
     case SWITCH_BUILDING:
@@ -622,7 +678,8 @@ static bool submit(journal *j, void (*fn)(work_ctx *), void *arg)
 static void build_candidate(work_ctx *w)
 {
     candidate *c = w->arg;
-    if (c->phase == JOB_RUN) journal_candidate_copy(c);
+    if (c->phase == JOB_RUN && c->kind == CANDIDATE_COPY) journal_candidate_copy(c);
+    else if (c->phase == JOB_RUN) journal_candidate_compact(c, w);
     deliver(w, &c->phase, (mail){.j = c->j, .kind = MAIL_CANDIDATE});
 }
 
@@ -635,27 +692,27 @@ static void sync_parent(work_ctx *w)
 
 static void candidate_drop(journal *j)
 {
-    candidate *c = j->candidate;
+    if (j->candidate) candidate_free(j->candidate);
     j->candidate = NULL;
-    if (!c) return;
-    journal_candidate_discard(c);
-    base_arena memory = c->memory; /* holds c itself */
-    base_arena_free(&memory);
 }
 
-/* Lends the image as it stands, with the frame it may miss, to a worker. */
-static journal_err switch_begin(journal *j)
+/* Lends the image as it stands, with the frame it may miss, to a worker. WAIT
+ * with switching still IDLE: the pool was full. */
+static journal_err switch_begin(journal *j, candidate_kind kind)
 {
     base_arena memory = {0};
     if (base_arena_init(&memory, sizeof(candidate) + CANDIDATE_WINDOW)) return JOURNAL_NOMEM;
     candidate *c = base_arena_alloc(&memory, sizeof *c + CANDIDATE_WINDOW, _Alignof(candidate));
     c->memory = memory;
     c->j = j;
+    c->kind = kind;
     c->phase = JOB_RUN;
     c->from = j->image;
     c->dir = &j->dir;
     c->leaf = j->leaf;
     c->end = j->end;
+    c->generation_high_water = j->generation_high_water;
+    c->buffer_high_water = j->buffer_high_water;
     if (j->append == APPEND_HELD) {
         c->held = j->frame;
         c->held_length = j->effect.length;
@@ -670,7 +727,38 @@ static journal_err switch_begin(journal *j)
     return JOURNAL_WAIT;
 }
 
-static void publish(journal *j);
+static void sources_take(journal *j, const journal_known *known);
+
+/* The worker read its image as a start would, so the tables are those a start
+ * would make. Nothing refers to them now: no save, command or checkpoint. */
+static void rotation_route(journal *j, const candidate *c)
+{
+    const journal_known *known = &c->fresh->known;
+    j->before = (journal_position){.image_epoch = j->compacted.image_epoch, .file_end = j->durable.file_end};
+    j->end = (journal_position){j->end.image_epoch + 1, c->last_sequence, c->file_end};
+    j->compacted = j->end;
+    j->durable = (journal_position){.image_epoch = j->end.image_epoch};
+    for (size_t i = 0; i < j->owners; i++) {
+        owner *who = (owner *)(void *)j->owner_table.base + i;
+        const journal_known_owner *k = journal_find(known->owners, known->owner_count, sizeof *k, who->id);
+        owner_text text = k && k->text ? TEXT_HELD : who->text == TEXT_NONE ? TEXT_NONE : TEXT_FORGOTTEN;
+        *who = (owner){.id = who->id, .origin_key = who->origin_key, .text = text};
+        if (k) who->boundary = k->boundary;
+        who->boundary.image_epoch = j->end.image_epoch;
+    }
+    j->sources = 0;
+    base_arena_reset_to_mark(&j->source_table, 0);
+    base_arena_reset_to_mark(&j->locations, 0);
+    sources_take(j, known);
+    uint64_t left = (uint64_t)INT64_MAX - j->end.file_end;
+    j->byte_limit = j->end.file_end + (j->granted < left ? j->granted : left);
+    j->refused = 0;
+    j->last_rotation = ROTATION_FREE;
+    j->rotation->result.publication = JOURNAL_VISIBLE;
+    j->rotation->result.position = j->end;
+    candidate_drop(j);
+    j->switching = SWITCH_PARENT;
+}
 
 /* The candidate has the name: everything from here on goes to it. */
 static void switch_route(journal *j)
@@ -680,6 +768,10 @@ static void switch_route(journal *j)
     j->image = c->file;
     c->file = (os_file)OS_FILE_INIT;
     j->inode = c->inode;
+    if (c->kind == CANDIDATE_COMPACT) {
+        rotation_route(j, c);
+        return;
+    }
     j->end.image_epoch++;
     j->end.file_end = c->file_end;
     j->durable.image_epoch = j->end.image_epoch;
@@ -700,6 +792,34 @@ static void switch_route(journal *j)
     j->switching = SWITCH_PARENT;
 }
 
+/* The rotation is over without a new image; the old one never stopped. */
+static void rotation_give_up(journal *j, journal_err why)
+{
+    journal_request *q = j->rotation;
+    j->rotation = NULL;
+    j->switching = SWITCH_IDLE;
+    j->last_rotation = why == JOURNAL_SOURCE ? ROTATION_BLOCKED : ROTATION_FREE;
+    q->result.native_error = (int)j->candidate->err;
+    if (why == JOURNAL_SOURCE) {
+        q->blocked = j->candidate;
+        j->candidate = NULL;
+    }
+    candidate_drop(j);
+    request_finish(q, why, JOURNAL_ABSENT_EFFECT, (journal_position){0});
+}
+
+/* Is the image still the one the candidate was made of, with nothing open and
+ * nothing owed to a barrier of it? */
+static bool rotation_matches(const journal *j)
+{
+    const candidate *c = j->candidate;
+    return j->append == APPEND_CLEAR && j->writeback == WRITEBACK_INTACT &&
+           j->end.image_epoch == c->end.image_epoch && j->end.sequence == c->end.sequence &&
+           j->end.file_end == c->end.file_end && j->generation_high_water == c->generation_high_water &&
+           j->buffer_high_water == c->buffer_high_water && !j->live_commands && !j->live_cutoffs &&
+           !j->checkpoints.live && !j->syncs && j->barrier_state == BARRIER_IDLE;
+}
+
 /* After a rename that reported an error: which image has the name? */
 static void switch_look(journal *j)
 {
@@ -707,13 +827,15 @@ static void switch_look(journal *j)
     os_err e = os_stat_at(&j->dir, j->leaf, OS_STAT_NOFOLLOW, &st);
     if (e == OS_OK && os_identity_equal(&st.id, &j->candidate->inode)) switch_route(j);
     else j->switching = e == OS_OK || e == OS_E_NOENT ? SWITCH_FAILED : SWITCH_NAME_UNKNOWN;
+    if (j->switching == SWITCH_FAILED) j->candidate->verdict = JOURNAL_IO;
 }
 
 static void switch_rename(journal *j)
 {
     char name[OS_NAME_MAX];
     journal_candidate_name(j->leaf, name);
-    if (os_rename_at(&j->dir, name, &j->dir, j->leaf, OS_RENAME_REPLACE) == OS_OK) switch_route(j);
+    j->candidate->err = os_rename_at(&j->dir, name, &j->dir, j->leaf, OS_RENAME_REPLACE);
+    if (j->candidate->err == OS_OK) switch_route(j);
     else switch_look(j);
 }
 
@@ -722,11 +844,16 @@ static void switch_step(journal *j)
     switch (j->switching) {
     case SWITCH_IDLE:
     case SWITCH_BUILDING:
-    case SWITCH_FAILED:
     case SWITCH_NAME_UNKNOWN:
     case SWITCH_PARENT_RUNNING:
     case SWITCH_PARENT_FAILED: return;
-    case SWITCH_BUILT: switch_rename(j); return;
+    case SWITCH_FAILED: /* a copy's caller hears of it from reconcile */
+        if (j->candidate->kind == CANDIDATE_COMPACT) rotation_give_up(j, j->candidate->verdict);
+        return;
+    case SWITCH_BUILT:
+        if (j->candidate->kind == CANDIDATE_COMPACT && !rotation_matches(j)) rotation_give_up(j, JOURNAL_SUPERSEDED);
+        else switch_rename(j);
+        return;
     case SWITCH_PARENT:
         j->parent = (parent_barrier){.j = j, .phase = JOB_RUN};
         j->switching = SWITCH_PARENT_RUNNING; /* before the submit: the worker may answer at once */
@@ -739,7 +866,7 @@ static void switch_step(journal *j)
 static journal_err switch_drive(journal *j)
 {
     switch (j->switching) {
-    case SWITCH_IDLE: return switch_begin(j);
+    case SWITCH_IDLE: return switch_begin(j, CANDIDATE_COPY);
     case SWITCH_FAILED:
         candidate_drop(j);
         j->switching = SWITCH_IDLE;
@@ -763,7 +890,7 @@ static journal_err switch_drive(journal *j)
  * limit is only a number, so it gives way by the claim it refused. */
 static journal_err make_room(journal *j)
 {
-    if (!j->refused || !(j->live_cutoffs || j->live_commands)) return JOURNAL_OK;
+    if (!j->refused || !(j->live_cutoffs || j->live_commands || j->last_rotation == ROTATION_BLOCKED)) return JOURNAL_OK;
     uint64_t taken = j->end.file_end + j->reserved.bytes;
     if (j->refused > (uint64_t)INT64_MAX - taken) return JOURNAL_LIMIT;
     if (j->byte_limit < taken + j->refused) j->byte_limit = taken + j->refused;
@@ -774,8 +901,9 @@ static journal_err make_room(journal *j)
 journal_err journal_reconcile(journal *j)
 {
     ASSERT(j != NULL);
-    if ((j->writeback == WRITEBACK_LOST && os_dir_is_open(&j->dir)) || j->switching != SWITCH_IDLE)
-        return switch_drive(j);
+    bool lost = j->writeback == WRITEBACK_LOST && os_dir_is_open(&j->dir);
+    if (lost && j->switching != SWITCH_IDLE && !switch_overtakes(j)) return JOURNAL_WAIT; /* service ends the rotation */
+    if (lost || switch_overtakes(j)) return switch_drive(j);
     if (j->append == APPEND_HELD) {
         if (!write_frame(j)) return JOURNAL_WAIT;
         j->append = APPEND_CLEAR;
@@ -882,6 +1010,7 @@ journal_err journal_append(journal *j, const journal_record *r, journal_request 
     if (e != JOURNAL_OK) return e;
     owner *who = r->owner ? owner_find(j, r->owner) : NULL;
     ASSERT((who == NULL) == (r->owner == 0)); /* new_owner issued it */
+    if (who && who->text == TEXT_FORGOTTEN && r->type != JOURNAL_REC_BASE) return JOURNAL_SOURCE;
     journal_frame f = {.type = r->type, .buffer_id = r->owner, .payload = r->payload,
                        .payload_len = r->payload_len};
     claim own = {0};
@@ -897,6 +1026,7 @@ journal_err journal_append(journal *j, const journal_record *r, journal_request 
         err = journal_generation_decode(&f, &g);
         ASSERT(err == JOURNAL_CODEC_OK);
         source *s = source_find(j, g.key);
+        if (!s && j->compacted.image_epoch) return JOURNAL_SOURCE; /* a rotation forgot it */
         ASSERT(s != NULL && (s->state == SOURCE_CLAIMED || s->state == SOURCE_ACTIVE));
         if (s->state == SOURCE_CLAIMED) {
             cut = cutoff_find(j, g.key);
@@ -920,6 +1050,8 @@ journal_err journal_append(journal *j, const journal_record *r, journal_request 
     case JOURNAL_REC_BASE:
         err = journal_base_decode(&f, &base);
         ASSERT(err == JOURNAL_CODEC_OK);
+        if (base.generation_key && j->compacted.image_epoch && !source_find(j, base.generation_key))
+            return JOURNAL_SOURCE;
         ASSERT(base.generation_key == JOURNAL_GENERATION_ABSENT ||
                (source_find(j, base.generation_key) &&
                 source_find(j, base.generation_key)->state == SOURCE_ACTIVE));
@@ -978,6 +1110,7 @@ journal_err journal_command_begin(journal *j, uint64_t id, journal_member_claim 
                  : m.count == 0 && standalone_text(final_type) && final_len <= WINDOW_BYTES);
     journal_err e = admission(j);
     if (e != JOURNAL_OK) return e;
+    if (who->text == TEXT_FORGOTTEN) return JOURNAL_SOURCE;
     claim want = {JOURNAL_HEADER_BYTES + final_len, 1, 1};
     if (group) {
         if (m.framed_bytes > UINT64_MAX - 2 * JOURNAL_MARKER_BYTES || m.count > UINT64_MAX - 2)
@@ -1101,6 +1234,8 @@ journal_err journal_capture(journal *j, uint64_t id, uint64_t displaced_key, siz
     ASSERT(who != NULL);
     journal_err e = admission(j);
     if (e != JOURNAL_OK) return e;
+    if (who->text == TEXT_FORGOTTEN) return JOURNAL_SOURCE;
+    if (!displaced && j->compacted.image_epoch) displaced_key = 0; /* forgotten: nothing can refer to it */
     /* Only now: a torn declaration is a gap, not yet an active source. */
     ASSERT(!displaced_key || (displaced && displaced->state == SOURCE_ACTIVE));
     bool embargo = displaced && !(displaced->decl.flags & JOURNAL_GENERATION_VALUE_ONLY);
@@ -1315,6 +1450,7 @@ journal_err journal_checkpoint_request(journal *j, uint64_t id, piece_snapshot *
     owner *who = owner_find(j, id);
     const piece_view *v = piece_snapshot_view(text);
     ASSERT(who != NULL && (validate != NULL || !piece_view_backing(v)));
+    if (goal.minimum.image_epoch < j->compacted.image_epoch) goal.minimum = (journal_position){0}; /* any covers it */
     goal.minimum = carried(j, goal.minimum);
     ASSERT(goal.minimum.sequence == 0 || (goal.minimum.image_epoch == j->end.image_epoch &&
                                           goal.minimum.sequence <= who->boundary.sequence));
@@ -1419,7 +1555,7 @@ journal_err journal_sync(journal *j, journal_cutoff *payer, journal_position thr
     if (through.image_epoch == 0) return JOURNAL_WAIT;
     through = carried(j, through);
     ASSERT(through.image_epoch == j->end.image_epoch && through.file_end <= j->end.file_end);
-    bool durable = through.file_end <= j->durable.file_end;
+    bool durable = through.file_end <= j->durable.file_end; /* not durable_at: this image must hold it */
     bool terminal = payer && payer->terminal_end && through.file_end >= payer->terminal_end;
     uint32_t kept = terminal ? 0 : 1;
     claim seal = {0}, slot;
@@ -1509,6 +1645,8 @@ static void parent_received(journal *j)
     }
     j->switching = SWITCH_IDLE;
     j->durable = j->end;
+    if (j->rotation) request_finish(j->rotation, JOURNAL_OK, JOURNAL_DURABLE, j->end);
+    j->rotation = NULL;
     serve_syncs(j, OS_OK);
 }
 
@@ -1529,6 +1667,37 @@ static void barrier_received(journal *j)
     serve_syncs(j, b->err);
 }
 
+/* ---- rotation ---- */
+
+journal_err journal_rotate(journal *j, journal_request **out)
+{
+    ASSERT(j != NULL && out != NULL);
+    journal_err e = admission(j);
+    if (e != JOURNAL_OK) return e;
+    if (j->switching != SWITCH_IDLE || j->live_cutoffs || j->live_commands || j->checkpoints.live || j->syncs ||
+        j->barrier_state != BARRIER_IDLE) return JOURNAL_WAIT;
+    if (!os_dir_is_open(&j->dir)) return JOURNAL_IO;
+    claim one;
+    if (!claim_take(j, &one, (claim){.requests = 1})) return JOURNAL_LIMIT;
+    e = switch_begin(j, CANDIDATE_COMPACT);
+    if (j->switching == SWITCH_IDLE) {
+        claim_return(j, &one);
+        return e;
+    }
+    j->rotation = request_new(j, &one);
+    *out = j->rotation;
+    return JOURNAL_OK;
+}
+
+bool journal_rotation_blocked(const journal_request *rotation, journal_blocked *out)
+{
+    ASSERT(rotation != NULL && out != NULL);
+    const candidate *c = rotation->blocked;
+    if (!c) return false;
+    *out = (journal_blocked){.owner = c->blocked, .path = c->blocked_path, .path_len = c->blocked_len};
+    return true;
+}
+
 /* ---- the turn ---- */
 
 bool journal_receive(journal *j, const work_msg *m)
@@ -1543,7 +1712,7 @@ bool journal_receive(journal *j, const work_msg *m)
     case MAIL_BARRIER: barrier_received(j); return true;
     case MAIL_CANDIDATE:
         ASSERT(j->switching == SWITCH_BUILDING);
-        j->switching = j->candidate->err == OS_OK ? SWITCH_BUILT : SWITCH_FAILED;
+        j->switching = j->candidate->verdict == JOURNAL_OK ? SWITCH_BUILT : SWITCH_FAILED;
         return true;
     case MAIL_PARENT: parent_received(j); return true;
     case MAIL_CHECKPOINT: break;
@@ -1583,7 +1752,8 @@ bool journal_runnable(const journal *j)
 {
     ASSERT(j != NULL);
     if (j->recovery) return journal_recovery_runnable(j->recovery);
-    if (j->switching == SWITCH_BUILT || j->switching == SWITCH_PARENT) return true;
+    if (j->switching == SWITCH_BUILT || j->switching == SWITCH_PARENT ||
+        (j->switching == SWITCH_FAILED && j->candidate->kind == CANDIDATE_COMPACT)) return true;
     if (admission(j) != JOURNAL_OK) return false;
     if (j->barrier_state == BARRIER_SEALED || (j->barrier_state == BARRIER_IDLE && j->syncs)) return true;
     for (const checkpoint *p = j->ready_first; p; p = p->next) {
@@ -1670,7 +1840,7 @@ journal_err journal_writer_restore(journal *j, const journal_writer_start *start
     ASSERT(start->file_end >= JOURNAL_PREAMBLE_BYTES && start->byte_limit <= (uint64_t)INT64_MAX);
     if (start->file_end > start->byte_limit || known->owner_count > OWNERS_MAX ||
         known->source_count > OWNERS_MAX) return JOURNAL_LIMIT;
-    j->byte_limit = start->byte_limit;
+    j->byte_limit = j->granted = start->byte_limit;
     j->generation_high_water = start->generation_high_water;
     j->buffer_high_water = start->buffer_high_water;
     j->end = (journal_position){.image_epoch = 1, .sequence = start->sequence, .file_end = start->file_end};
@@ -1681,17 +1851,12 @@ journal_err journal_writer_restore(journal *j, const journal_writer_start *start
         ASSERT(who != NULL);
         /* Decisions and references matter only to checkpoints of this process,
          * and each of those begins after the recovered prefix. */
-        *who = (owner){.id = k->id, .boundary = k->boundary, .origin_key = k->origin_key};
+        *who = (owner){.id = k->id, .boundary = k->boundary, .origin_key = k->origin_key,
+                       .text = k->text ? TEXT_HELD : TEXT_NONE};
         who->boundary.image_epoch = 1;
         j->owners++;
     }
-    for (size_t i = 0; i < known->source_count; i++) {
-        source *s = base_arena_alloc(&j->source_table, sizeof *s, _Alignof(source));
-        ASSERT(s != NULL);
-        *s = known->sources[i];
-        if (s->decl.location_len) source_describe(j, s, &known->sources[i].decl);
-        j->sources++;
-    }
+    sources_take(j, known);
     for (size_t i = 0; i < known->save_count; i++) {
         journal_known_save *k = &known->saves[i];
         claim got;
@@ -1768,9 +1933,14 @@ journal_recovery *journal_request_recovery(const journal_request *q) { return q-
 journal_err journal_close(journal *j)
 {
     ASSERT(j != NULL);
-    if (j->requests.live || j->commands.live || j->checkpoints.live || j->cutoffs.live ||
+    /* A rotation that waits for the name or the directory may wait for ever.
+     * Whichever image the name shows holds every record. */
+    bool stuck = j->switching == SWITCH_NAME_UNKNOWN || j->switching == SWITCH_PARENT_FAILED;
+    uint32_t ours = stuck && j->rotation && j->rotation->refs == 1;
+    if (j->requests.live > ours || j->commands.live || j->checkpoints.live || j->cutoffs.live ||
         j->barrier_state == BARRIER_RUNNING || j->switching == SWITCH_BUILDING ||
         j->switching == SWITCH_PARENT_RUNNING) return JOURNAL_WAIT;
+    if (ours) request_drop(j->rotation);
     candidate_drop(j);
     os_file_close(&j->image);
     os_dir_close(&j->dir);

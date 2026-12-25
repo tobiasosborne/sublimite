@@ -12,7 +12,7 @@ void journal_candidate_name(const char *leaf, char out[OS_NAME_MAX])
     memcpy(out + n, suffix, sizeof suffix);
 }
 
-static os_err put(candidate *c, const uint8_t *bytes, size_t n)
+os_err journal_candidate_put(candidate *c, const uint8_t *bytes, size_t n)
 {
     for (size_t at = 0, did = 0; at < n; at += did) {
         os_err e = os_file_pwrite(&c->file, bytes + at, n - at, c->file_end + at, &did);
@@ -53,7 +53,7 @@ static os_err copy_records(candidate *c)
         size_t whole = certified(c, have, &sequence);
         if (!whole && !got) return OS_E_IO; /* it ends early, or a record is not what was written */
         if (!whole && have == CANDIDATE_WINDOW) return OS_E_IO;
-        e = put(c, c->window, whole);
+        e = journal_candidate_put(c, c->window, whole);
         if (e != OS_OK) return e;
         have -= whole;
         memmove(c->window, c->window + whole, have);
@@ -63,7 +63,7 @@ static os_err copy_records(candidate *c)
         if (journal_record_decode(c->held, c->held_length, c->file_end - JOURNAL_PREAMBLE_BYTES, sequence + 1,
                                   &f) != JOURNAL_CODEC_OK) return OS_E_IO;
         if (f.type != JOURNAL_REC_PAD) sequence = f.sequence;
-        os_err e = put(c, c->held, c->held_length);
+        os_err e = journal_candidate_put(c, c->held, c->held_length);
         if (e != OS_OK) return e;
     }
     return sequence == c->end.sequence ? OS_OK : OS_E_IO;
@@ -79,7 +79,26 @@ static os_err seal(candidate *c)
     journal_codec_err err = journal_record_encode(c->window, CANDIDATE_WINDOW, &n, JOURNAL_REC_PAD, 0, 0, zeros,
                                                   pad - JOURNAL_HEADER_BYTES, stream);
     ASSERT(err == JOURNAL_CODEC_OK);
-    return put(c, c->window, n);
+    return journal_candidate_put(c, c->window, n);
+}
+
+os_err journal_candidate_create(candidate *c)
+{
+    char name[OS_NAME_MAX];
+    journal_candidate_name(c->leaf, name);
+    c->file = (os_file)OS_FILE_INIT;
+    c->file_end = 0;
+    return os_file_open_at(&c->file, c->dir, name, OS_OPEN_RDWR | OS_OPEN_CREATE | OS_OPEN_TRUNC | OS_OPEN_NOFOLLOW);
+}
+
+os_err journal_candidate_finish(candidate *c)
+{
+    os_stat st = {0};
+    os_err e = seal(c);
+    if (e == OS_OK) e = os_file_sync(&c->file);
+    if (e == OS_OK) e = os_file_stat(&c->file, &st);
+    c->inode = st.id;
+    return e;
 }
 
 void journal_candidate_discard(candidate *c)
@@ -93,16 +112,9 @@ void journal_candidate_discard(candidate *c)
 
 void journal_candidate_copy(candidate *c)
 {
-    char name[OS_NAME_MAX];
-    os_stat st = {0};
-    journal_candidate_name(c->leaf, name);
-    c->file = (os_file)OS_FILE_INIT;
-    c->file_end = 0;
-    c->err = os_file_open_at(&c->file, c->dir, name, OS_OPEN_RDWR | OS_OPEN_CREATE | OS_OPEN_TRUNC | OS_OPEN_NOFOLLOW);
+    c->err = journal_candidate_create(c);
     if (c->err == OS_OK) c->err = copy_records(c);
-    if (c->err == OS_OK) c->err = seal(c);
-    if (c->err == OS_OK) c->err = os_file_sync(&c->file);
-    if (c->err == OS_OK) c->err = os_file_stat(&c->file, &st);
-    c->inode = st.id;
+    if (c->err == OS_OK) c->err = journal_candidate_finish(c);
+    c->verdict = c->err == OS_OK ? JOURNAL_OK : JOURNAL_IO;
     if (c->err != OS_OK) journal_candidate_discard(c);
 }

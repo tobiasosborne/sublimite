@@ -962,9 +962,7 @@ size_t journal_plan_workspace_size(size_t records, size_t buffers,
                                    size_t keys, size_t tokens);
 
 /* ---- Runtime (signed: docs/decisions/wave1-journal-wire-amendment.md, with
- * L5 errata 2, 5 and 8 of wave1-app-spec.md and A37 of wave0-plan-amendments.md) --
- * journal_rotate (L2-2b-3) has no definition yet, so a caller that arrives
- * before it fails at link.
+ * L5 errata 2, 5, 8 and 9 of wave1-app-spec.md and A37 of wave0-plan-amendments.md)
  */
 typedef struct journal journal;
 typedef struct journal_command journal_command;
@@ -982,7 +980,8 @@ typedef struct journal_request journal_request;
  * through completion and retirement. Diagnostics preserve the native OS failure.
  *
  * OK means this call succeeded. WAIT means service or a dependency must
- * progress. SUPERSEDED identifies a retired checkpoint request. LIMIT
+ * progress. SUPERSEDED identifies a retired checkpoint request or a
+ * rotation that newer records overtook. LIMIT
  * covers checked capacity/sequence exhaustion, NOMEM a refused storage
  * claim, SOURCE failed validation, DAMAGED preserved recovery evidence,
  * and IO a storage failure. Accepted asynchronous operations return OK
@@ -1424,7 +1423,52 @@ bool journal_runnable(const journal *j);
  * leaves the compaction with the session to retry. Reconciliation of writeback loss
  * while ACKs are suspended is exceptional recovery. A routine save,
  * cancellation, Keep or conflict never requests an image switch.
+ *
+ * The request ends OK and DURABLE, or the old image stays, whole and in use:
+ *   SUPERSEDED  records or barriers were admitted meanwhile, or a file changed.
+ *   SOURCE      one buffer cannot be carried over, because its text depends on
+ *               a file that does not prove itself as recorded. If the text can
+ *               be read without the file, ask for a checkpoint of it by value
+ *               and rotate again.
+ *   IO, NOMEM   the new image could not be made.
+ * Rotate again only when something changed: the file is proven again, a
+ * checkpoint of the buffer landed, TABS leaves the buffer out, or, after
+ * SUPERSEDED, typing went quiet.
+ *
+ * A rotation is due when the image has grown by JOURNAL_ROTATION_BUDGET since
+ * the last one that ended OK, counted from its size right after it. A start
+ * does not know that size and counts from 0. Results report the size as
+ * position.file_end. After SOURCE or SUPERSEDED growth alone is no reason.
+ *
+ * What a rotation leaves behind: saves (their file is declared again under
+ * its key and is the buffer's BASE), buffers that the newest TABS leaves out,
+ * and declarations that no carried record needs. So afterwards SOURCE from journal_append means that the key is
+ * forgotten: ask journal_source_key again. A command, a capture or a control
+ * for a buffer left behind gets SOURCE until a BASE or a checkpoint gives it a
+ * text. A saved file longer than its prefix keeps no CRC of its whole content:
+ * if its ctime moves later, recovery cannot tell why (journal_recover).
+ *
+ * The exception to section 6: this declaration may differ from the older
+ * image's in mtime and ctime, if the file is proven. Proven means that its
+ * identity matches strictly, or that its whole content was read through one
+ * descriptor, matched a whole-content witness of the old image, and was
+ * observed the same before and after. A stat alone never brings new times in.
+ *
+ * rotation_blocked: true after SOURCE, and out names the buffer and the file.
+ * path_len 0 means that no single file is to blame. path is not terminated and
+ * borrows the request through its release. False for every other request, also
+ * while it runs; out is untouched.
  */
+/* (G) v1's log budget at the parity pin (journal.h there: "default 64 MiB log
+ * budget; checkpoint adds its size"). A trigger for the session and no limit:
+ * no record is refused because of it. */
+#define JOURNAL_ROTATION_BUDGET ((uint64_t)64 << 20)
 journal_err journal_rotate(journal *j, journal_request **out);
+typedef struct journal_blocked {
+    uint64_t owner;
+    const uint8_t *path;
+    size_t path_len;
+} journal_blocked;
+bool journal_rotation_blocked(const journal_request *rotation, journal_blocked *out);
 
 #endif
