@@ -134,6 +134,10 @@ Acceptance (each a test, red first):
 - Measurement 1 (A22, Q6's Wave 1 exit number): input-to-submit median and tail with the append, during ordinary typing
   and under heavy writeback from another process, stamped [bat]/[AC] + load. The load generator is a child the bench
   owns and reaps. If the tail fails G1, report it.
+  Stage 1 has the figures for saturation and the causes (docs/decisions/v2-0fv.28-append.md). Do not repeat its uncapped
+  runs. CAP THE TOTAL: one full run of the bench writes at most 20 GiB, loaded arms included.
+- The append goes through ONE internal function, so that its target can change later without touching the producers. A
+  trace span brackets it, so that a real session shows how long appends take.
 - The cost of JOURNAL_LITERAL_LIMIT's one-page choice (advisor, at signature of the runtime section), as tracked
   numbers, stamped: records and UI write calls per MiB of checkpoint, and the bytes per second the UI appends while
   idle.
