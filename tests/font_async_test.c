@@ -7,7 +7,10 @@
 
 #define BYTES(s) { (const uint8_t *)(s), sizeof(s) - 1 }
 #define KEY(s, span, form) ((font_key){BYTES(s), span, form})
-enum { SHEET_SLOTS = RENDER_ASCII_COUNT + RENDER_TILE_MAX_SPAN };
+enum {
+    SHEET_SLOTS = RENDER_ASCII_COUNT + RENDER_TILE_MAX_SPAN,
+    LIVE_CELLS = 4 /* Three admitted keys and one pressure key in the mixed screen. */
+};
 /* Finite failure deadline for the injected jobs, which use no system
  * discovery or external I/O. */
 #define DEADLINE (os_now_ns() + UINT64_C(3000000000))
@@ -24,7 +27,7 @@ typedef struct fixture {
     _Atomic int gate;
     _Atomic bool entered, release;
     _Atomic size_t prepares, composes, resolves;
-    render_cell live[3];
+    render_cell live[LIVE_CELLS];
     size_t rows, notifications;
     uint32_t last_slot;
     work_msg last_msg;
@@ -180,11 +183,11 @@ static void init(fixture *f, size_t slots, bool synthetic)
     *f = (fixture){.wait = OS_WAITSET_INIT, .synthetic = synthetic};
     seam = f;
     /* The landed font bench grants at both signed bakes, with no external
-     * files in this suite. Three one-cell rows include chrome and overscan. */
-    font_async_caps caps = {{2, 0, 1u << 16, 8, 512, 32768, 16, 30}, slots, 3};
+     * files in this suite. The live grant covers the whole mixed screen. */
+    font_async_caps caps = {{2, 0, 1u << 16, 8, 512, 32768, 16, 30}, slots, LIVE_CELLS};
     font_async_size size;
     assert(font_async_measure(&caps, &size) == FONT_ASYNC_OK);
-    assert(size.source_bytes == 3 * sizeof(render_cell));
+    assert(size.source_bytes == LIVE_CELLS * sizeof(render_cell));
     assert(base_arena_init(&f->arena, size.service_bytes) == 0);
     assert(work_pool_init_foreground(&f->pool, 1, 0) == 0);
     assert(os_waitset_init(&f->wait) == OS_OK);
@@ -195,6 +198,9 @@ static void init(fixture *f, size_t slots, bool synthetic)
            FONT_ASYNC_CAPACITY);
     assert(!f->a && !base_arena_mark(&f->arena));
     ++f->arena.size;
+    /* The arena may have been used before. Untouched buckets cannot
+     * depend on anonymous mappings supplying their initial contents. */
+    memset(f->arena.base, 0xa5, size.service_bytes);
     assert(font_async_open(&f->arena, &f->pool, 1, &caps, sources, font_bootstrap(15), &f->a) == FONT_ASYNC_OK);
     font_async_update update;
     assert(font_async_step(f->a, 0, &update) == FONT_ASYNC_OK);
@@ -358,9 +364,15 @@ static void pressure(void)
     f.live[2] = o; /* Overscan is the only accepted row that names old. */
     p = paint(&f);
     (void)font_async_test_counts(f.a);
-    assert(blank(lookup(&f, more, FONT_ASYNC_OK)));
+    assert(lookup(&f, more, FONT_ASYNC_PRESSURE).atlas_slot == RENDER_ASCII_COUNT + 1u);
     font_async_counts count = font_async_test_counts(f.a);
     assert(count.rows == 3 && count.cells == 3 && count.entries == 2);
+    assert(paint(&f) == p);
+    /* The speculative young glyph is protected for one decoration. After
+     * the grace period the overscan glyph is still live and young goes. */
+    for (size_t i = 0; i < LIVE_CELLS; ++i)
+        (void)lookup(&f, KEY("X", 1, FONT_TEXT), FONT_ASYNC_OK);
+    assert(blank(lookup(&f, more, FONT_ASYNC_OK)));
     assert(paint(&f) == p + 1u);
     render_tile_view t;
     assert(font_async_tile(f.a, f.v, image(y), &t) == FONT_ASYNC_STALE);
@@ -375,6 +387,113 @@ static void pressure(void)
     for (size_t i = 0; i < 2; ++i)
         assert(lookup(&f, young, FONT_ASYNC_PRESSURE).atlas_slot == RENDER_ASCII_COUNT);
     assert(paint(&f) == p && f.notifications == notifications);
+    close_fixture(&f);
+}
+
+/* A caller decorates in screen order and accepts only a current paint stamp.
+ * A newly accepted pressure picture gets one more pass, even with no input.
+ * The same picture then waits for a new settlement or publication. */
+static size_t app_screen(fixture *f, const font_key *keys, size_t count, size_t job_limit)
+{
+    assert(count <= LIVE_CELLS);
+    uint64_t accepted = 0, deadline = DEADLINE;
+    size_t jobs = 0;
+    bool decorate = true, idle = false;
+    drain(f);
+    (void)font_async_test_counts(f->a);
+    for (;;) {
+        uint64_t stamp = paint(f);
+        if (decorate || stamp != accepted) {
+            render_cell next[LIVE_CELLS] = {0};
+            bool pressure = false;
+            for (size_t i = 0; i < count; ++i) {
+                font_async_rc rc = font_async_lookup(f->a, f->v, keys[i], &next[i]);
+                assert(rc == FONT_ASYNC_OK || rc == FONT_ASYNC_PRESSURE);
+                pressure |= rc == FONT_ASYNC_PRESSURE;
+            }
+            decorate = true;
+            if (paint(f) == stamp) {
+                bool new_picture = f->rows != count || memcmp(f->live, next, count * sizeof *next);
+                memcpy(f->live, next, count * sizeof *next);
+                f->rows = count;
+                accepted = stamp;
+                decorate = pressure && new_picture;
+            }
+        }
+        drain(f);
+        font_async_update update;
+        font_async_rc rc = font_async_step(f->a, 1, &update);
+        jobs += font_async_test_counts(f->a).jobs;
+        if (jobs > job_limit)
+            fprintf(stderr, "app_screen: %zu jobs for %zu cells, expected at most %zu\n",
+                    jobs, count, job_limit);
+        assert(jobs <= job_limit && os_now_ns() < deadline);
+        if (decorate || paint(f) != accepted || rc == FONT_ASYNC_MORE) {
+            idle = false;
+            continue;
+        }
+        /* An OK can announce paint while another lease is still running. */
+        if (rc == FONT_ASYNC_OK) {
+            if (idle) return jobs;
+            idle = true;
+        } else {
+            assert(rc == FONT_ASYNC_WAIT);
+            idle = false;
+            wait_pool(f, deadline);
+        }
+    }
+}
+
+static void app_pressure(void)
+{
+    fixture f;
+    const font_key text[] = {
+        KEY("é", 1, FONT_TEXT), KEY("ñ", 1, FONT_TEXT), KEY("ö", 1, FONT_TEXT)
+    };
+    init(&f, 2, true);
+    assert(app_screen(&f, text, 3, 3) == 3); /* Bootstrap and two resident compositions. */
+    expect_sample(&f, f.live[0], text[0]);
+    expect_sample(&f, f.live[1], text[1]);
+    assert(f.live[2].atlas_slot == RENDER_ASCII_COUNT);
+    assert(app_screen(&f, text, 3, 0) == 0);
+    assert(app_screen(&f, text + 2, 1, 1) == 1); /* Pure scroll. */
+    expect_sample(&f, f.live[0], text[2]);
+    assert(app_screen(&f, text + 2, 1, 0) == 0);
+    close_fixture(&f);
+}
+
+static void app_mixed_pressure(void)
+{
+    fixture f;
+    const font_key first[] = {
+        KEY("\x1f!", 1, FONT_TEXT), KEY("é", 1, FONT_TEXT),
+        KEY("\x7f!", 1, FONT_TEXT), KEY("ö", 1, FONT_TEXT)
+    };
+    const font_key second[] = {
+        KEY("\x1f?", 1, FONT_TEXT), KEY("ñ", 1, FONT_TEXT),
+        KEY("\x7f?", 1, FONT_TEXT), KEY("ü", 1, FONT_TEXT)
+    };
+    init(&f, 3, true);
+    /* Mixed screen has one EMPTY and one MISSING, which adds a resolve job. */
+    assert(app_screen(&f, first, LIVE_CELLS, 5) == 5);
+    assert(blank(f.live[0]));
+    expect_sample(&f, f.live[1], first[1]);
+    assert(f.live[2].atlas_slot == RENDER_ASCII_COUNT && f.live[3].atlas_slot == RENDER_ASCII_COUNT);
+    assert(app_screen(&f, first, LIVE_CELLS, 0) == 0);
+    assert(app_screen(&f, first + 3, 1, 1) == 1);
+    expect_sample(&f, f.live[0], first[3]);
+
+    /* Switch screens with the prior publication still live on the first pass. */
+    assert(app_screen(&f, second, LIVE_CELLS, 5) > 0);
+    assert(blank(f.live[0]));
+    assert(f.live[2].atlas_slot == RENDER_ASCII_COUNT);
+    size_t ink_cell = f.live[1].atlas_slot == RENDER_ASCII_COUNT ? 3u : 1u;
+    size_t refused = ink_cell == 1 ? 3u : 1u;
+    expect_sample(&f, f.live[ink_cell], second[ink_cell]);
+    assert(f.live[refused].atlas_slot == RENDER_ASCII_COUNT);
+    assert(app_screen(&f, second, LIVE_CELLS, 0) == 0);
+    assert(app_screen(&f, second + refused, 1, 1) == 1);
+    expect_sample(&f, f.live[0], second[refused]);
     close_fixture(&f);
 }
 
@@ -746,6 +865,8 @@ static void r5_and_stale_submit(void)
     ctx.cell = lookup(&f, other, FONT_ASYNC_OK);
     ctx.stamp.paint = paint(&f);
     offer.stamp = ctx.stamp; /* Keep the same candidate stamp across the slice. */
+    for (size_t i = 0; i < LIVE_CELLS; ++i)
+        (void)lookup(&f, KEY("X", 1, FONT_TEXT), FONT_ASYNC_OK);
     assert(blank(lookup(&f, space, FONT_ASYNC_OK))); /* Touch EMPTY after preparing the candidate. */
     assert(blank(lookup(&f, KEY("ñ", 1, FONT_TEXT), FONT_ASYNC_OK)));
     assert(paint(&f) == offer.stamp.paint + 1u);
@@ -776,6 +897,7 @@ typedef struct model_slot {
     model_state state;
     uint8_t key;
     uint64_t age, paint;
+    bool seen;
     render_cell cell;
 } model_slot;
 
@@ -808,7 +930,7 @@ static void model(void)
     init(&f, 2, true);
     model_slot slots[2] = {0};
     uint32_t rng = UINT32_C(0x49162419);
-    uint64_t serial = 0, adoptions = 0, settlements = 0, evictions = 0;
+    uint64_t serial = 0, adoptions = 0, settlements = 0, evictions = 0, lookups = 0;
     /* 100,000 commands as required by the sanitizer model acceptance.
      * With two slots the independent model never needs a hash table. */
     for (uint64_t t = 1; t <= 100000u; ++t) {
@@ -850,7 +972,7 @@ static void model(void)
                     s->cell = (render_cell){.glyph_index = id.version, .atlas_slot = id.slot};
                 }
                 (void)model_lookup(&f, s, k);
-                s->age = t;
+                s->age = ++lookups;
                 s->paint = paint(&f);
                 ++settlements;
             }
@@ -863,7 +985,7 @@ static void model(void)
         } else {
             uint8_t buf[2], id = (uint8_t)((rng >> 8u) % 16u);
             font_key k = model_key(id, buf);
-            uint64_t p = paint(&f);
+            uint64_t p = paint(&f), age = ++lookups;
             model_slot *hit = NULL, *victim = NULL, *free = NULL;
             for (size_t i = 0; i < 2; ++i) {
                 model_slot *s = &slots[i];
@@ -873,7 +995,7 @@ static void model(void)
             }
             if (hit) {
                 (void)model_lookup(&f, hit, k);
-                hit->age = t;
+                hit->age = age;
                 hit->paint = p;
                 continue;
             }
@@ -884,8 +1006,10 @@ static void model(void)
                     if (f.rows && s->state == MODEL_INK &&
                         f.live[i].glyph_index == s->cell.glyph_index) {
                         s->paint = p;
+                        s->seen = true;
                         continue;
                     }
+                    if (!s->seen && age - s->age <= LIVE_CELLS) continue;
                     if (!victim || s->paint < victim->paint ||
                         (s->paint == victim->paint && s->age < victim->age)) victim = s;
                 }
@@ -906,7 +1030,7 @@ static void model(void)
                 }
                 ++evictions;
             }
-            *next = (model_slot){.state = MODEL_PENDING, .key = id, .age = t, .paint = paint(&f)};
+            *next = (model_slot){.state = MODEL_PENDING, .key = id, .age = age, .paint = paint(&f)};
         }
     }
     assert(adoptions && settlements && evictions);
@@ -917,6 +1041,8 @@ static void model(void)
 
 int main(void)
 {
+    app_pressure();
+    app_mixed_pressure();
     bootstrap();
     caps();
     pressure();

@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <time.h>
 
 #define BYTES(s) { (const uint8_t *)(s), sizeof(s) - 1 }
@@ -121,6 +122,35 @@ static uint64_t lookup(bench *b, font_key k, render_cell *cell)
     return ns;
 }
 
+/* Isolate the service arena's resident backing from worker stacks,
+ * shared libraries and the bench's own process heap. */
+static size_t resident_bytes(const base_arena *arena)
+{
+    size_t page = os_page_size();
+    size_t pages = (arena->used + page - 1u) / page;
+    unsigned char *map = calloc(pages, 1);
+    assert(map && mincore(arena->base, arena->used, map) == 0);
+    size_t backed = 0;
+    for (size_t i = 0; i < pages; ++i) backed += map[i] & 1u;
+    free(map);
+    return backed * page;
+}
+
+static void resident_bench(size_t slots)
+{
+    bench b;
+    init(&b, slots);
+    size_t open = resident_bytes(&b.arena);
+    for (uint8_t c = ' '; c <= '~'; ++c) {
+        render_cell cell;
+        font_key key = {{&c, 1}, 1, FONT_TEXT};
+        assert(font_async_lookup(b.a, b.v, key, &cell) == FONT_ASYNC_OK);
+    }
+    printf("font_async_bench slots=%zu reserved=%zu page=%zu open_resident=%zu ascii_resident=%zu\n",
+           slots, b.arena.used, os_page_size(), open, resident_bytes(&b.arena));
+    finish(&b);
+}
+
 static void path_bench(void)
 {
     bench b;
@@ -150,7 +180,12 @@ static void path_bench(void)
     paint = font_async_paint_serial(b.a, b.v);
     (void)lookup(&b, k[1], &cell);
     pump(&b, paint, false);
+    font_key ascii = {BYTES("X"), 1, FONT_TEXT};
     for (size_t i = 0; i < SAMPLES; ++i) {
+        /* Advance a full decoration before timing a sweep of the
+         * offscreen, never-published replacement. */
+        for (size_t j = 0; j < ROWS * COLS; ++j)
+            assert(font_async_lookup(b.a, b.v, ascii, &cell) == FONT_ASYNC_OK);
         samples[i] = lookup(&b, k[i % 2u], &cell);
         assert(!cell.glyph_index);
         paint = font_async_paint_serial(b.a, b.v);
@@ -221,6 +256,8 @@ static void atom_bench(void)
 
 int main(void)
 {
+    resident_bench(512);  /* Comparison requested by the send-back brief. */
+    resident_bench(8192); /* Trial slot setting per bank. */
     path_bench();
     atom_bench();
     return 0;

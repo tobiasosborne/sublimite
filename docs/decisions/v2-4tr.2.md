@@ -18,9 +18,11 @@ and mailbox protocol.
   `service_bytes` covers the full arena reservation, including both banks
   and worst entry alignment. `source_bytes` prices the caller's live-cell
   spans at 20 bytes per admitted cell. The adapter owns any row metadata.
-- Entry and way arrays are touched at open. A bank reset changes its
-  generation namespace and its fresh and free cursors in constant time.
-  Workers fill only private tiles. The owner reserves a checked stride
+- Open clears one initialization bit per bucket. The first admission to
+  a bucket initializes its four ways. Admission initializes each entry
+  before publishing it, and workers fill only private tiles. A bank reset
+  changes its generation namespace and fresh cursor in constant time.
+  The owner reserves a checked stride
   of twice the maximum cell width. An export supplies the settled span
   and actual cell dimensions, with the reserved pitch.
 - The bootstrap sheet is available at open. The first dynamic admission
@@ -62,7 +64,9 @@ that exceeds either bound makes the attempted eviction fail closed.
 Publication walks are confined to misses with an insertion way and no
 free entry.
 The accepted overscan and chrome are ordinary members of the live adapter.
-Sweep and touch counters are non-wrapping. The incarnation ceiling is
+A sweep records whether an incarnation has ever appeared there. Until
+then, a settled entry is protected for the previous `live_cells` lookups,
+including ASCII and refusals. Sweep and touch counters are non-wrapping. The incarnation ceiling is
 2³²−1 admissions in a generation, which also bounds the paint increments
 below 2³³.
 
@@ -89,8 +93,8 @@ content in that directory.
 
 - The signed header has no publication-change callback for a PRESSURE
   refusal. The service emits no wake for a repeated refusal. Its caller
-  revisits these lookups in screen order on the next eligible decoration,
-  including when accepting a publication frees a formerly visible user.
+  decorates once more after accepting a new publication that answered
+  PRESSURE, as signed in the R-C erratum.
 - The packet bind requires descriptors for every printable ASCII slot,
   also an inkless one. `sheet` exports the full R8 backing for binding;
   `identity` and `tile` export only ink. The app supplies presentation
@@ -167,3 +171,78 @@ overflow-checked sizing of all bank and family regions, ASCII ink
 detection at preparation, and distinct ready-bank and physical-lease
 lifecycle steps. The test, guard, fuzzer and bench have 936, 107, 99 and
 227 raw lines respectively.
+
+## Landing send-back
+
+The app-loop test reproduced M1 before the fix. With two slots and three
+distinct ink keys, the fourth job exceeded the budget of three (one
+bootstrap plus two compositions). The mixed screen reached six jobs
+against its budget of five on the old implementation. The red receipts
+are `build/font-async-sendback/app-red.log` and `mixed-red.log`.
+
+A sweep ordinal of zero records that a slot incarnation has never been
+found in an accepted frame. Recent entries with that ordinal qualify for
+the signed R-C grace period regardless of settlement type. Once the first
+accepted picture has two ink cells and one marker, another decoration
+runs zero jobs. Scrolling to the refused key admits it in one composition.
+The mixed test uses three slots, an EMPTY key, a MISSING key, and two ink
+keys. It checks the fixed picture, scroll progress and a switch to another
+such screen with the prior publication still live at the start. The
+speculative-entry test checks protection first, then eviction after the
+grace window while the overscan ink stays protected. The randomized
+model counts lookups independently of its operation counter.
+
+**Trial setting.** The app_paint trial uses 8,192 runtime slots per bank
+(advisor, 2026-12-25). A full four-way bucket
+can refuse a key while other buckets have free entries. For 2,048
+distinct random CJK keys, the review reports a mean of 4.2 markers at
+4,096 slots and 0.0 at 8,192 across ten runs (M, counts). The tile backing
+cost is twice the maximum cell width times the maximum cell height bytes
+per slot (P, R8).
+
+**Cold residency.** The arena can contain previous allocations, so open
+zeros the per-bank bitmap of initialized buckets. That is 32 bytes per
+bank for 512 slots and 512 bytes per bank for 8,192 slots (P, one bit per
+four-way bucket, two slots per bucket). Neither the entry array nor the
+way or tile region is cleared at open. The first admission initializes
+the target bucket, and a generation reset reuses the map and qualifies
+entries by their generation. Tests poison the arena before open.
+
+The release bench measures resident backing of the font service arena
+with Linux `mincore`, separately from work-pool stacks and other process
+mappings. The page size was 4,096 bytes. Both cases looked up every
+printable ASCII singleton (95 calls), without starting a worker job or
+admitting a runtime tile. These are page counts (M), independent of the
+machine load. Bytes below are for the entire two-bank service.
+
+| Slots per bank | Reserved, green | Resident at open, red | After ASCII, red | Resident at open, green | After ASCII, green |
+|---:|---:|---:|---:|---:|---:|
+| 512 | 8,747,855 | 282,624 | 282,624 | 36,864 | 36,864 |
+| 8,192 | 71,417,615 | 3,969,024 | 3,969,024 | 36,864 | 36,864 |
+
+The bench exits 0 and prints the counts in
+`build/font-async-sendback/resident-green.log`. The eager version is in
+`resident-red.log`. The green arena has nine pages resident in both cases.
+
+**Contract edge.** With two slots, `live_cells=16`, and the ordered screen
+EMPTY, MISSING, ink, both slots can settle with an inkless answer. After
+scrolling to the ink key alone, accepting its pressure picture and doing
+the signed extra decoration still leaves its marker. It runs zero jobs.
+The accepted frame cannot name either incumbent by slot, and neither has
+aged out after two lookups. The probe in
+`build/font-async-sendback/inkless-only.log` records this separate case.
+The last look (r1) found the same with inked glyphs: a screen that fills the
+table without pressure is not marked as seen, so an ASCII screen after it
+leaves every slot in its grace period. Both heal within a few further
+decorations and need thousands of distinct characters at 8,192 slots.
+Accepted as MINOR (v2-1d2.1); the signed grace period stands.
+
+The send-back font suite passed 100 runs each in release, ASan/UBSan and
+TSan with the 100,000-operation model in each run. See
+`build/font-async-sendback/rel-100.log`, `san-100.log` and `tsan-100.log`.
+
+With `CONTRACT_CHECK_DISPLAYS=:150-:155`, `make check`, `make check-tsan`
+and `make fuzz-smoke` each exited 0. The send-back logs record 44
+ASan/UBSan binaries, 13 release Law-2 suites, 64 passing contract records,
+23 TSan suites and 23 fuzzer corpora. The live font guard measured zero
+UI allocations and zero other-thread allocations.

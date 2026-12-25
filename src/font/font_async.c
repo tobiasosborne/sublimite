@@ -1,5 +1,6 @@
 #include "font/font_async.h"
 #include "font/private.h"
+#include <limits.h>
 #include <string.h>
 
 enum {
@@ -41,10 +42,10 @@ typedef struct font_async_bank {
     const font_family *family;
     bool ascii_ink[FONT_ASCII_COUNT];
     font_queue compose, resolve;
-    font_entry *entries, *free;
+    font_entry *entries;
     size_t fresh;
     font_way *ways;
-    uint8_t *tiles;
+    uint8_t *tiles, *initialized_buckets;
     base_arena store;
 } font_async_bank;
 typedef struct font_token {
@@ -144,10 +145,11 @@ static font_async_rc measure(const font_async_caps *c, font_async_size *out, siz
         !reserve(&face_store, FONT_ASCII_COUNT, sizeof(font_metric)) ||
         !reserve(&face_store, FONT_ASCII_COUNT + 3u, area) ||
         !reserve(&face_store, 1, c->font.scratch_bytes)) return FONT_ASYNC_CAPACITY;
-    size_t bank = 0;
+    size_t bank = 0, buckets = (c->slots + 1u) / 2u;
     if (!reserve(&bank, c->slots, sizeof(font_entry)) ||
-        !reserve(&bank, (c->slots / 2u + c->slots % 2u), FONT_ASYNC_WAYS * sizeof(font_way)) ||
+        !reserve(&bank, buckets, FONT_ASYNC_WAYS * sizeof(font_way)) ||
         !reserve(&bank, c->slots, 2u * area) ||
+        !reserve(&bank, (buckets + CHAR_BIT - 1u) / CHAR_BIT, 1) ||
         !reserve(&bank, 1, face_store)) return FONT_ASYNC_CAPACITY;
     size_t service = 0;
     if (!reserve(&service, 1, sizeof(font_async)) ||
@@ -221,7 +223,7 @@ font_async_rc font_async_open(base_arena *arena, work_pool *pool, uint64_t owner
     if (!a) goto fail;
     *a = (font_async){.arena = arena, .mark = mark, .pool = pool, .sources = sources,
         .caps = *caps, .owner = owner, .generation = 1, .announce = true,
-        .buckets = caps->slots / 2u + caps->slots % 2u,
+        .buckets = (caps->slots + 1u) / 2u,
         .stride = 2u * (size_t)caps->font.max_cell_width};
     a->tile_bytes = a->stride * caps->font.max_cell_height;
     a->scratch = (base_arena){base_arena_alloc(&prepaid, caps->font.scratch_bytes, FONT_ASYNC_ALIGN),
@@ -237,9 +239,10 @@ font_async_rc font_async_open(base_arena *arena, work_pool *pool, uint64_t owner
             size_t ways = a->buckets * FONT_ASYNC_WAYS * sizeof *b->ways;
             b->ways = base_arena_alloc(&region, ways, FONT_ASYNC_ALIGN);
             b->tiles = base_arena_alloc(&region, caps->slots * a->tile_bytes, FONT_ASYNC_ALIGN);
-            if (!b->entries || !b->ways || !b->tiles) goto fail;
-            memset(b->entries, 0, caps->slots * sizeof *b->entries);
-            memset(b->ways, 0, ways);
+            size_t map_bytes = (a->buckets + CHAR_BIT - 1u) / CHAR_BIT;
+            b->initialized_buckets = base_arena_alloc(&region, map_bytes, FONT_ASYNC_ALIGN);
+            if (!b->entries || !b->ways || !b->tiles || !b->initialized_buckets) goto fail;
+            memset(b->initialized_buckets, 0, map_bytes);
         }
         b->store = (base_arena){base_arena_alloc(&region, store, FONT_ASYNC_ALIGN), store, 0};
         if (!b->store.base) goto fail;
@@ -534,7 +537,6 @@ static font_async_rc advance(font_async *a, bool bulk, bool batch[2], font_async
         b->paint = 1;
         b->incarnation = 0;
         b->fresh = 0;
-        b->free = NULL;
         b->family = NULL;
         b->bootstrap_failure = FONT_OK;
         b->compose = b->resolve = (font_queue){0};
@@ -637,7 +639,10 @@ static font_entry *victim(font_async *a, font_async_bank *b)
     for (size_t i = 0; i < b->fresh; ++i) {
         FONT_ASYNC_COUNT(entries, 1);
         font_entry *e = b->entries + i;
-        if (e->state == ENTRY_PENDING || e->sweep == a->touch) continue;
+        /* A zero sweep ordinal means no accepted publication has named this
+         * incarnation. Give a recent lookup a full decoration to reach one. */
+        if (e->state == ENTRY_PENDING || e->sweep == a->touch ||
+            (!e->sweep && a->touch - e->touch <= a->caps.live_cells)) continue;
         if (!oldest || e->paint < oldest->paint ||
             (e->paint == oldest->paint && e->touch < oldest->touch)) oldest = e;
     }
@@ -673,6 +678,10 @@ font_async_rc font_async_lookup(font_async *a, font_async_version v, font_key ke
         return FONT_ASYNC_INVALID;
     font_async_bank *b = find_bank(a, v);
     if (!b) return FONT_ASYNC_STALE;
+    /* Count ASCII and refusals in the decoration window. Each admission
+     * enqueues at most three times, so neither clock wraps. */
+    bool touch_available = a->touch < UINT64_MAX / 3u;
+    if (touch_available) ++a->touch;
     if (key.cluster.len > FONT_KEY_MAX_BYTES) return marker(cell, key.span, FONT_ASYNC_LIMIT);
     if (key.span == 1 && key.presentation == FONT_TEXT && key.cluster.len == 1 &&
         key.cluster.data[0] >= FONT_ASCII_FIRST && key.cluster.data[0] < FONT_ASCII_FIRST + FONT_ASCII_COUNT) {
@@ -682,20 +691,22 @@ font_async_rc font_async_lookup(font_async *a, font_async_version v, font_key ke
         return FONT_ASYNC_OK;
     }
     if (!a->buckets) return marker(cell, key.span, FONT_ASYNC_PRESSURE);
-    /* Each admission enqueues at most three times, so neither clock wraps. */
-    if (a->touch == UINT64_MAX / 3u) return marker(cell, key.span, FONT_ASYNC_LIMIT);
-    ++a->touch;
+    if (!touch_available) return marker(cell, key.span, FONT_ASYNC_LIMIT);
     uint64_t hash = key_hash(key);
     FONT_ASYNC_COUNT(hashed, key.cluster.len);
 #ifdef FONT_TEST_HOOKS
     if (a->collide) hash = 0;
 #endif
-    font_way *bucket = b->ways + (hash % a->buckets) * FONT_ASYNC_WAYS;
+    size_t index = hash % a->buckets;
+    font_way *bucket = b->ways + index * FONT_ASYNC_WAYS;
+    uint8_t *initialized = b->initialized_buckets + index / CHAR_BIT;
+    uint8_t bit = (uint8_t)(1u << (index % CHAR_BIT));
+    bool known = (*initialized & bit) != 0;
     font_way *hole = NULL;
     for (size_t i = 0; i < FONT_ASYNC_WAYS; ++i) {
         FONT_ASYNC_COUNT(ways, 1);
         font_way *w = bucket + i;
-        if (w->generation != b->generation || !w->entry) {
+        if (!known || w->generation != b->generation || !w->entry) {
             if (!hole) hole = w;
             continue;
         }
@@ -716,19 +727,19 @@ font_async_rc font_async_lookup(font_async *a, font_async_version v, font_key ke
     }
     if (!hole) return marker(cell, key.span, FONT_ASYNC_PRESSURE);
     if (b->incarnation == UINT32_MAX) return marker(cell, key.span, FONT_ASYNC_LIMIT);
-    bool eviction = !b->free && b->fresh == a->caps.slots;
-    if (eviction) {
-        font_entry *e = victim(a, b);
+    font_entry *e;
+    if (b->fresh < a->caps.slots) e = &b->entries[b->fresh++];
+    else {
+        e = victim(a, b);
         if (!e) return marker(cell, key.span, FONT_ASYNC_PRESSURE);
         e->way->entry = NULL;
-        e->next = b->free;
-        b->free = e;
         ++b->paint;
         a->announce = true;
     }
-    font_entry *e = b->free;
-    if (e) b->free = e->next;
-    else e = b->entries + b->fresh++;
+    if (!known) {
+        memset(bucket, 0, FONT_ASYNC_WAYS * sizeof *bucket);
+        *initialized |= bit;
+    }
     e->hash = hash;
     e->paint = b->paint;
     e->touch = a->touch;
