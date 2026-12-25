@@ -8,7 +8,9 @@
 #include "app/app.h"
 
 typedef enum app_step_disposition {
-    APP_STEP_MORE, APP_STEP_DONE, APP_STEP_FAILED
+    APP_STEP_MORE, APP_STEP_DONE,
+    APP_STEP_ABANDONED,   /* a clean end over a broken journal: exit, no destroy */
+    APP_STEP_FAILED
 } app_step_disposition;
 typedef struct app_step_result {
     app_step_disposition step;

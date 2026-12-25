@@ -523,11 +523,15 @@ static void draw_status(app_paint *p, picture *pic)
     uint8_t place[sizeof "Ln , Col " - 1 + 2 * 20]; /* two uint64_t decimal fields */
     const uint8_t *position = unknown;
     size_t position_len = sizeof unknown - 1;
-    if (s->line && s->column && s->caret == pic->answer.selection.caret) {
+    uint64_t line = s->line, column = s->column;
+    if (p->frame.place)
+        p->frame.place(piece_snapshot_view(p->frame.source.snapshot), pic->answer.selection.caret,
+                       &line, &column);
+    if (line && column && (p->frame.place || s->caret == pic->answer.selection.caret)) {
         memcpy(place, "Ln ", sizeof "Ln " - 1);
-        uint8_t *end = number(place + sizeof "Ln " - 1, s->line);
+        uint8_t *end = number(place + sizeof "Ln " - 1, line);
         memcpy(end, ", Col ", sizeof ", Col " - 1);
-        end = number(end + sizeof ", Col " - 1, s->column);
+        end = number(end + sizeof ", Col " - 1, column);
         position = place;
         position_len = (size_t)(end - place);
     }
@@ -540,6 +544,7 @@ static void draw_status(app_paint *p, picture *pic)
     case APP_PAINT_DISK_CHANGED: notice = "File changed on disk"; break;
     case APP_PAINT_SAVED_IN_PLACE: notice = "Saved in place without crash safety"; break;
     }
+    if (s->message) notice = s->message;
 
     uint32_t cols = pic->binding.cols;
     for (uint32_t x = 0; x < cols; ++x) pic->status[x] = blank(colors.chrome, colors.status);

@@ -3,7 +3,21 @@
 
 #include "app/app_loop.h"
 #include "app/app_stream.h"
+#include "app/app_window.h"
+#include "config/config.h"
 #include "os/os.h"
+
+typedef struct app_arguments {
+    int headless_fd;            /* -1: a window */
+    app_window_options window;
+} app_arguments;
+
+static int usage(void)
+{
+    (void)fprintf(stderr, "usage: %s [--font-size POINTS] [FILE]\n       %s --headless-fd FD\n",
+                  os_app_id(), os_app_id());
+    return 2;
+}
 
 static int report(const char *what, const app_diagnosis *why)
 {
@@ -13,55 +27,122 @@ static int report(const char *what, const app_diagnosis *why)
     return 1;
 }
 
-int app_headless(int fd, const char *journal_path)
+static int report_os(const char *what, os_err err)
 {
-    app *a = NULL;
+    app_diagnosis why = { .origin = APP_ORIGIN_OS, .code = (int)err };
+    return report(what, &why);
+}
+
+/* One loop for both programs. */
+static int serve(app *a)
+{
     os_waitset outer = OS_WAITSET_INIT;
-    app_result made = app_create(&a, fd, journal_path);
-    if (made.status != APP_OK) return report("start", &made.why);
     os_err err = os_waitset_init(&outer);
     if (err == OS_OK) err = os_waitset_add(&outer, app_wait_fd(a), OS_WAIT_IN, 1);
-    if (err != OS_OK) {
-        app_diagnosis why = { .origin = APP_ORIGIN_OS, .code = (int)err };
-        return report("wait", &why);
-    }
+    if (err != OS_OK) return report_os("wait", err);
     for (;;) {
         app_step_result r = app_step(a);
-        if (r.step == APP_STEP_FAILED) return report("session", &r.why);
-        if (r.step == APP_STEP_DONE) break;
+        switch (r.step) {
+        case APP_STEP_FAILED: return report("session", &r.why);
+        case APP_STEP_ABANDONED: return 0;
+        case APP_STEP_DONE:
+            app_destroy(a);
+            os_waitset_close(&outer);
+            return 0;
+        case APP_STEP_MORE: break;
+        }
         if (app_work_pending(a)) continue;
         os_wait_event ev;
         size_t n;
         (void)os_waitset_wait(&outer, app_next_deadline_ns(a), &ev, 1, &n);
     }
-    app_destroy(a);
-    os_waitset_close(&outer);
-    return 0;
+}
+
+int app_headless(int fd, const char *journal_path)
+{
+    app *a = NULL;
+    app_result made = app_create(&a, fd, journal_path);
+    if (made.status != APP_OK) return report("start", &made.why);
+    return serve(a);
+}
+
+/* A name no other run has: the monotonic clock, made exclusive by the
+ * creation of the file. */
+static os_err journal_name(char *out, size_t cap)
+{
+    static const char leaf[] = "/preview-", tail[] = ".journal";
+    os_err err = os_app_dir(OS_APP_DATA, out, cap);
+    if (err != OS_OK) return err;
+    size_t n = strlen(out);
+    char digit[20];     /* (P) ceil(log10(2^64)) */
+    size_t k = sizeof digit;
+    for (uint64_t t = os_now_ns(); t || k == sizeof digit; t /= 10u) digit[--k] = (char)('0' + t % 10u);
+    if (n + sizeof leaf + sizeof digit + sizeof tail > cap) return OS_E_NAMETOOLONG;
+    memcpy(out + n, leaf, sizeof leaf - 1u);
+    n += sizeof leaf - 1u;
+    memcpy(out + n, digit + k, sizeof digit - k);
+    n += sizeof digit - k;
+    memcpy(out + n, tail, sizeof tail);
+    return OS_OK;
+}
+
+static bool number(const char *text, bool fraction, double *out)
+{
+    double value = 0, unit = 1;
+    bool point = false, any = false;
+    for (const char *p = text; *p; p++) {
+        if (*p == '.' && fraction && !point) {
+            point = true;
+            continue;
+        }
+        if (*p < '0' || *p > '9' || value > 100000) return false;
+        any = true;
+        value = value * 10 + (*p - '0');
+        if (point) unit *= 10;
+    }
+    *out = value / unit;
+    return any;
+}
+
+static bool parse(int argc, char **argv, app_arguments *out)
+{
+    config_settings settings = config_load();
+    *out = (app_arguments){ .headless_fd = -1,
+        .window = { .font_points = settings.font_points, .note = settings.note } };
+    double value;
+    bool names = false;     /* after "--" */
+    for (int i = 1; i < argc; i++) {
+        const char *arg = argv[i];
+        if (!names && !strcmp(arg, "--")) {
+            names = true;
+        } else if (!names && !strcmp(arg, "--headless-fd") && i + 1 < argc) {
+            if (!number(argv[++i], false, &value)) return false;
+            out->headless_fd = (int)value;
+        } else if (!names && !strcmp(arg, "--font-size") && i + 1 < argc) {
+            if (!number(argv[++i], true, &value) || value <= 0) return false;
+            out->window.font_points = value;
+        } else if ((!names && arg[0] == '-') || out->window.path || !arg[0]) {
+            return false;
+        } else {
+            out->window.path = arg;
+        }
+    }
+    return out->headless_fd < 0 || !out->window.path;
 }
 
 int app_main(int argc, char **argv)
 {
-    int fd = 0;
-    char path[OS_PATH_MAX];
-    if (argc != 3 || strcmp(argv[1], "--headless-fd") != 0) {
-        (void)fputs("usage: --headless-fd FD\n", stderr);
-        return 2;
-    }
-    for (const char *p = argv[2]; *p; p++) {
-        if (*p < '0' || *p > '9' || fd > 100000) {
-            (void)fputs("usage: --headless-fd FD\n", stderr);
-            return 2;
-        }
-        fd = fd * 10 + (*p - '0');
-    }
-    os_err err = os_app_dir(OS_APP_DATA, path, sizeof path);
-    size_t n = err == OS_OK ? strlen(path) : 0;
-    static const char leaf[] = "/session.journal";
-    if (err == OS_OK && n + sizeof leaf > sizeof path) err = OS_E_NAMETOOLONG;
-    if (err != OS_OK) {
-        app_diagnosis why = { .origin = APP_ORIGIN_OS, .code = (int)err };
-        return report("data directory", &why);
-    }
-    memcpy(path + n, leaf, sizeof leaf);
-    return app_headless(fd, path);
+    app_arguments args;
+    char journal[OS_PATH_MAX];
+    if (!parse(argc, argv, &args)) return usage();
+    if (args.window.path && strlen(args.window.path) >= OS_PATH_MAX)
+        return report_os("file name", OS_E_NAMETOOLONG);
+    os_err err = journal_name(journal, sizeof journal);
+    if (err != OS_OK) return report_os("data directory", err);
+    if (args.headless_fd >= 0) return app_headless(args.headless_fd, journal);
+    app *a = NULL;
+    app_result made = app_create(&a, -1, journal);
+    if (made.status == APP_OK) made = app_window_open(a, &args.window);
+    if (made.status != APP_OK) return report("start", &made.why);
+    return serve(a);
 }

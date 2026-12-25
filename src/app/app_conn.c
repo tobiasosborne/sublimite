@@ -5,6 +5,10 @@
 os_err app_conn_init(app_conn *c, base_arena *storage, int fd)
 {
     *c = (app_conn){ .stream = OS_STREAM_INIT };
+    if (fd < 0) {
+        c->state = APP_CONN_NONE;
+        return OS_OK;
+    }
     os_err err = os_stream_adopt(&c->stream, fd);
     if (err != OS_OK) return err;
     c->in = base_arena_alloc(storage, APP_CONN_BUFFER, 1);

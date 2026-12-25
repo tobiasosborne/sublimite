@@ -12,7 +12,6 @@
 #include "edit/edit.h"
 #include "file/file.h"
 #include "journal/journal.h"
-#include "savectl/savectl.h"
 #include "work/work.h"
 
 /* One record or barrier this app waits for. NULL is none. */
@@ -24,13 +23,11 @@ typedef enum app_effect {
  * record, so other producers keep their turns. */
 typedef enum open_step {
     OPEN_ACQUIRE,        /* the file worker, or a twin to settle */
-    OPEN_DEFERRED,       /* a save's claim on the name: acquire again after */
     OPEN_REGISTER,       /* an owner and its source's key */
     OPEN_DECLARE,        /* the source's GENERATION */
     OPEN_BASE, OPEN_TARGET,
     OPEN_LISTED,         /* the TABS decision that names it */
-    OPEN_FAILED,         /* physical retirement, then removal */
-    OPEN_UNRESOLVED      /* a recovered member without its verified source */
+    OPEN_FAILED          /* physical retirement, then removal */
 } open_step;
 
 typedef enum close_step {
@@ -67,7 +64,7 @@ struct app_buffer {
     app_entry_state state;
     open_step open;
     close_step close;
-    app_diagnosis why;          /* of a failed open or an unresolved member */
+    app_diagnosis why;          /* of a failed open */
     app_call call;              /* OPENED, then CLOSED */
     journal_request *effect;    /* the open's or close's record or barrier */
     file *acquiring;
@@ -77,7 +74,10 @@ struct app_buffer {
     file_source *source;
     uint64_t origin;            /* its bytes' generation, 0 for none */
     edit_buffer *edit;
-    savectl *ctl;
+    uint64_t saved_id;          /* content of the file as last read or saved */
+    app_save_state save;        /* the last request's */
+    app_diagnosis save_why;     /* APP_SAVE_CHANGED and APP_SAVE_FAILED */
+    file_expectation found;     /* APP_SAVE_CHANGED: what the next save replaces */
     app_call edit_call;         /* an edit held by the journal, reported */
     count_state counting;
     app_count *count;           /* COUNT_RUNNING */
@@ -85,7 +85,8 @@ struct app_buffer {
     uint64_t listed;            /* the TABS version an open or close waits for */
     journal_request *view_request;
     edit_selection view;        /* as last recorded */
-    app_call settle_call;       /* KEEP, RELOAD or RESOLVE */
+    app_call save_call;
+    uint64_t rank_serial;       /* counts the slices that may have made lines exact */
 };
 
 /* The members of one published TABS decision. */
@@ -103,8 +104,29 @@ typedef struct app_tabs_call {
 } app_tabs_call;
 
 typedef enum drain_step {
-    DRAIN_SETTLE, DRAIN_RECORD, DRAIN_SYNC, DRAIN_RETIRE, DRAIN_CLOSE
+    DRAIN_WINDOW, DRAIN_SETTLE, DRAIN_RECORD, DRAIN_SYNC, DRAIN_RETIRE, DRAIN_CLOSE
 } drain_step;
+
+/* One save at a time, on a worker, from the published snapshot. The job
+ * owns every field but handle until it is physically finished. */
+typedef struct app_save_job {
+    work_handle handle;         /* epoch 0: idle */
+    app_buffer *b;
+    piece_snapshot *text;
+    uint64_t content_id;
+    file_expectation expect, found;
+    bool bookmarked;            /* edit holds the cutoff */
+    int err;                    /* file_err */
+    file_save_outcome out;
+} app_save_job;
+
+/* The idle barrier of the crash journal. */
+typedef enum app_barrier {
+    BARRIER_NONE,               /* no text since the last one */
+    BARRIER_DUE,                /* at barrier_at */
+    BARRIER_VIEW,               /* the record whose position it will cover */
+    BARRIER_SYNC
+} app_barrier;
 
 /* What the active slot means for input addressed to it. */
 typedef enum app_active_state {
@@ -128,11 +150,18 @@ struct app {
     app_session_state session;
     drain_step drain;
     journal *log;
-    journal_request *recovery;
+    os_dir journal_dir;         /* and its leaf: this run's image, removed at a clean end */
+    char journal_name[OS_NAME_MAX];
     app_call quit;
     bool quit_told;             /* SUSPENDED sent for the present obstacle */
     uint64_t drain_version;
     journal_request *final_sync;
+    app_barrier barrier;
+    uint64_t barrier_at;
+    journal_request *barrier_request;
+
+    app_window *window;         /* NULL: headless */
+    app_save_job saving;
 
     base_pool entries, files, counts;
     app_buffer *first, *last;
@@ -156,7 +185,7 @@ struct app {
 };
 
 /* wait-set tags */
-enum { TAG_CONN = 1, TAG_POOL };
+enum { TAG_CONN = 1, TAG_POOL, TAG_WINDOW };
 #define APP_COUNT_MAIL UINT32_C(0x41504301)  /* "AP", count, 1 */
 
 /* ---- results ---- */
@@ -199,20 +228,22 @@ void app_target_of(const file_target *t, journal_target *out);
 
 /* The selection of b, recorded when it changed since the last record. */
 void app_view_record(app_buffer *b);
-app_result app_session_compact(app *a, app_call *call);
+/* Text changed: a barrier becomes due. */
+void app_session_text(app *a);
 
 /* ---- app_save ---- */
-app_diagnosis app_save_why(const savectl_failure *f);
-app_result app_save_command(app_buffer *b, const char *path, app_call *call);
-bool app_save_runnable(const app *a);
+void app_save_service(app *a);
 
-/* A held claim that an acquisition of this name or inode would cross. */
-bool app_claim_blocks(const app_buffer *b, const char *path, const file_expectation *is);
-bool app_claims_held(const app *a);
-/* An admitted effect waits for RESOLVE alone. */
-bool app_save_needs_retry(const app *a, app_diagnosis *why);
-/* No admitted save effect of b is open. */
-bool app_save_settled(const app_buffer *b);
+/* ---- app_window ---- */
+/* The input and paint share of a turn. */
+void app_window_step(app_window *w);
+/* b published c; the window rebases what it holds. */
+void app_window_change(app_window *w, const app_buffer *b, const edit_change *c);
+/* An admitted edit of b ended without effect after its call had returned. */
+void app_window_refused(app_window *w, app_diagnosis why);
+/* Retires the window and frees it; false until every owner has let go. */
+bool app_window_shut(app_window *w);
+uint64_t app_window_deadline_ns(const app_window *w);
 
 /* ---- app_buffers ---- */
 void app_identity_of(const os_stat *st, journal_wire_identity *out);
@@ -226,7 +257,7 @@ void app_buffers_mail(app *a, const work_msg *m);
 void app_buffers_abandon_opens(app *a, app_diagnosis why);
 /* A member of the next TABS decision. */
 bool app_buffer_member(const app_buffer *b);
-/* Ends counts, controller and editor of b; true when nothing is left. */
+/* Ends counts and editor of b; true when nothing is left. */
 bool app_buffer_retire(app_buffer *b);
 void app_buffer_remove(app_buffer *b);
 

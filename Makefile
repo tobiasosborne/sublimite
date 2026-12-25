@@ -66,12 +66,6 @@ SAN_SUITES   := $(call lane_suites,san)
 LAW2_SUITES  := $(call lane_suites,law2)
 TSAN_SUITES  := $(call lane_suites,tsan)
 FUZZ_SUITES  := $(call lane_suites,fuzz)
-# The application's core calls savectl, journal_recover and journal_rotate,
-# which have no definition yet (v2-0fv.32, .29, .30). Until they land it stays
-# out of libapp.a, the shipped binary keeps its smoke stub (src/app/app.c),
-# and the app suites below link the core with doubles. Delete then.
-APP_CORE := src/app/app_buffers src/app/app_loop src/app/app_main src/app/app_save src/app/app_session
-override L5_SRCS := $(filter-out $(APP_CORE:=.c),$(wildcard src/app/*.c))
 include mk/layers.mk
 
 # Include unlinked translation units under src/, tests/ and fuzz/. The test
@@ -272,10 +266,10 @@ $(B)/fuzz/edit_fuzz: $(B)/fuzz/tests/support/edit_journal.o
 $(B)/rel/bench/edit_bench: $(B)/rel/bench/edit_bench.o $(call libs_of,rel,L2 L1 L0)
 	$(CC_RELEASE) $(REL_F) -pthread $^ $(LDLIBS) -o $@
 
-# The minimal application (v2-0fv.34): its core, the doubles, and the faults
-# and gates of tests/support/app_script.h. No archive holds any of them.
+# The minimal application (v2-0fv.34): the faults and gates of
+# tests/support/app_script.h. No archive holds any of them.
 APP_TEST_SUITES := app_test law2_app_test
-APP_TEST_OBJS := $(APP_CORE:=.o) tests/support/app_recovery_double.o tests/support/app_savectl_double.o
+APP_TEST_OBJS := tests/support/app_recovery_double.o
 APP_TEST_WRAPS := app_step journal_request_result journal_request_release \
                   os_file_sync_data os_file_pwrite_once os_path_canonical file_open_begin
 APP_TEST_LDFLAGS = $(foreach o,$(APP_TEST_OBJS),$(filter %/$(o),$^)) $(foreach s,$(APP_TEST_WRAPS),-Wl,--wrap=$(s))

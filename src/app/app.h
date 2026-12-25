@@ -10,6 +10,7 @@
 
 typedef struct app app;
 typedef struct app_buffer app_buffer;
+typedef struct app_window app_window;
 
 /* The service whose code a diagnosis carries. */
 typedef enum app_origin {
@@ -19,7 +20,7 @@ typedef enum app_origin {
     APP_ORIGIN_FILE,       /* file_err */
     APP_ORIGIN_EDIT,       /* edit_err */
     APP_ORIGIN_JOURNAL,    /* journal_err */
-    APP_ORIGIN_SAVECTL     /* savectl_err */
+    APP_ORIGIN_PLAT        /* plat_code */
 } app_origin;
 
 typedef enum app_err {
@@ -41,6 +42,7 @@ typedef enum app_err {
     APP_ERR_UNCLASSIFIED,     /* a dependency could not be classified */
     APP_ERR_UNRESOLVED,       /* recovered bytes await their verified source */
     APP_ERR_NOT_BOUND,        /* SAVE on a buffer without a file */
+    APP_ERR_UNSUPPORTED,      /* its bead has not landed */
     APP_ERR_COUNT
 } app_err;
 
@@ -61,10 +63,5 @@ typedef struct app_result {
     app_status status;
     app_diagnosis why;
 } app_result;
-
-/* Smoke symbol: proves L5 links downward through L4 into L0. It is the
- * shipped program until savectl, recovery and rotation have landed
- * (docs/decisions/v2-0fv.34.md). */
-size_t app_smoke(void);
 
 #endif

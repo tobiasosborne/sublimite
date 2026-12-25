@@ -101,34 +101,22 @@ static const char *edit_phase_name(edit_phase p)
     return "";
 }
 
-static const char *save_phase_name(savectl_phase p)
+static const char *save_name(const app *a, const app_buffer *b)
 {
-    switch (p) {
-    case SAVECTL_IDLE_CLEAN: return "IDLE_CLEAN";
-    case SAVECTL_IDLE_CHANGED: return "IDLE_CHANGED";
-    case SAVECTL_RELOADING: return "RELOADING";
-    case SAVECTL_PREPARING: return "PREPARING";
-    case SAVECTL_WRITING: return "WRITING";
-    case SAVECTL_VERIFYING_FD: return "VERIFYING_FD";
-    case SAVECTL_DIRSYNC_RETRY: return "DIRSYNC_RETRY";
-    case SAVECTL_FINISHING: return "FINISHING";
-    case SAVECTL_RECOVERY_PENDING_CLEAN: return "RECOVERY_PENDING_CLEAN";
-    case SAVECTL_RECOVERY_PENDING_CHANGED: return "RECOVERY_PENDING_CHANGED";
-    case SAVECTL_CONFLICT_CANCEL: return "CONFLICT_CANCEL";
-    }
-    return "";
+    if (a->saving.b == b) return "WRITING";
+    return b->save == APP_SAVE_CHANGED ? "IDLE_CHANGED" : "IDLE_CLEAN";
 }
 
-static const char *outcome_name(savectl_outcome o)
+static const char *outcome_name(app_save_state s)
 {
-    switch (o) {
-    case SAVECTL_NO_SAVE: return "NO_SAVE";
-    case SAVECTL_ADMITTED: return "ADMITTED";
-    case SAVECTL_SAVED: return "SAVED";
-    case SAVECTL_CANCELLED: return "CANCELLED";
-    case SAVECTL_SAVE_FAILED: return "SAVE_FAILED";
+    switch (s) {
+    case APP_SAVE_NONE: return "NO_SAVE";
+    case APP_SAVE_RUNNING: return "ADMITTED";
+    case APP_SAVE_SAVED: return "SAVED";
+    case APP_SAVE_CHANGED:
+    case APP_SAVE_FAILED: break;
     }
-    return "";
+    return "SAVE_FAILED";
 }
 
 static const char *journal_state_name(journal_condition c)
@@ -152,16 +140,15 @@ static void observe_status(app *a, app_call *call, const app_buffer *b)
     app_reply_text(&r, entry_state_name(b->state));
     if (b->edit) {
         edit_boundary at;
-        savectl_model m = savectl_get_model(b->ctl);
         app_reply_text(&r, edit_phase_name(edit_read(b->edit, &at)));
-        app_reply_text(&r, save_phase_name(m.phase));
-        app_reply_text(&r, m.closing == SAVECTL_OPEN ? "OPEN" : "CLOSE_PENDING");
+        app_reply_text(&r, save_name(a, b));
+        app_reply_text(&r, b->state == BUF_CLOSING ? "CLOSE_PENDING" : "OPEN");
         app_reply_u64(&r, at.content_id);
-        app_reply_u64(&r, m.saved_id);
-        app_reply_u64(&r, m.dirty);
-        app_reply_u64(&r, m.request_id);
-        app_reply_text(&r, outcome_name(m.outcome));
-        if (m.failure.error != SAVECTL_OK) why = app_save_why(&m.failure);
+        app_reply_u64(&r, b->saved_id);
+        app_reply_u64(&r, at.content_id != b->saved_id);
+        app_reply_u64(&r, 0);
+        app_reply_text(&r, outcome_name(b->save));
+        if (b->save_why.origin != APP_ORIGIN_NONE) why = b->save_why;
     } else {
         for (int i = 0; i < 8; i++) app_reply_text(&r, "");
     }
@@ -279,7 +266,7 @@ static app_buffer *active_target(app *a, app_result *why)
     switch (b->state) {
     case BUF_OPENING:
         /* The one wait for another entry: its open ends by itself. */
-        *why = b->open == OPEN_UNRESOLVED ? (app_result){ APP_REFUSED, b->why } : app_wait();
+        *why = app_wait();
         return NULL;
     case BUF_CLOSING: break;
     case BUF_LIVE: break;
@@ -321,12 +308,6 @@ static app_result edit_command(app *a, app_command *cmd, app_buffer *b)
     return r;
 }
 
-static savectl_err save_action(app_buffer *b, app_verb verb)
-{
-    return app_save_action(b, verb == APP_KEEP ? APP_ACTION_KEEP
-                              : verb == APP_RELOAD ? APP_ACTION_RELOAD : APP_ACTION_RESOLVE);
-}
-
 /* The path of cmd as a C string; the codec refused NUL and length. */
 static const char *path_of(app *a, const app_command *cmd, char out[OS_PATH_MAX])
 {
@@ -338,7 +319,7 @@ static const char *path_of(app *a, const app_command *cmd, char out[OS_PATH_MAX]
 static bool allowed_while_draining(app_verb v)
 {
     return v == APP_LIST || v == APP_STATUS || v == APP_READ || v == APP_LINE_BEFORE ||
-           v == APP_LINE_START || v == APP_RESOLVE;
+           v == APP_LINE_START;
 }
 
 /* Executes the head once. OK consumed its call or left it with an owner. */
@@ -347,7 +328,6 @@ static app_result execute(app *a, app_command *cmd)
     char path[OS_PATH_MAX];
     if (cmd->refusal != APP_ERR_NONE) return app_refuse_app(cmd->refusal);
     switch (a->session) {
-    case SESSION_RECOVERING: return app_wait();
     case SESSION_DRAINING:
         if (!allowed_while_draining(cmd->verb)) return app_refuse_app(APP_ERR_CLOSING);
         break;
@@ -373,16 +353,15 @@ static app_result execute(app *a, app_command *cmd)
     case APP_LIST: return observe_list(a, &cmd->call);
     case APP_STATUS: case APP_READ: case APP_LINE_BEFORE: case APP_LINE_START:
         return observe(a, cmd);
-    case APP_COMPACT:
-        return app_session_compact(a, &cmd->call);
+    case APP_COMPACT: case APP_KEEP: case APP_RELOAD: case APP_RESOLVE: case APP_SAVE_AS:
+        return app_refuse_app(APP_ERR_UNSUPPORTED);
     case APP_QUIT:
         a->quit = cmd->call;
         cmd->call = (app_call){ 0 };
         app_session_shutdown(a);
         return app_ok();
     case APP_CLOSE_DISCARD: case APP_SELECT: case APP_TYPE: case APP_DELETE: case APP_REPLACE:
-    case APP_UNDO: case APP_REDO: case APP_SAVE: case APP_SAVE_AS: case APP_KEEP:
-    case APP_RELOAD: case APP_RESOLVE: case APP_VERB_COUNT: break;
+    case APP_UNDO: case APP_REDO: case APP_SAVE: case APP_VERB_COUNT: break;
     }
     b = active_target(a, &r);
     if (!b) return r;
@@ -394,19 +373,12 @@ static app_result execute(app *a, app_command *cmd)
         }
         return r;
     }
-    if (cmd->verb == APP_SAVE || cmd->verb == APP_SAVE_AS)
-        return app_save_command(b, cmd->verb == APP_SAVE ? NULL : path_of(a, cmd, path),
-                                &cmd->call);
-    if (cmd->verb == APP_KEEP || cmd->verb == APP_RELOAD || cmd->verb == APP_RESOLVE) {
-        if (b->settle_call.id) return app_refuse_app(APP_ERR_BUSY);
-        savectl_err e = save_action(b, cmd->verb);
-        if (e != SAVECTL_OK) return app_refuse(APP_ORIGIN_SAVECTL, (int)e);
-        app_reply reply;
-        app_reply_begin(&reply, cmd->call.id, "ACCEPTED");
-        app_reply_u64(&reply, b->owner);
-        app_conn_reply(&a->conn, &cmd->call, &reply);
-        b->settle_call = cmd->call;
-        cmd->call = (app_call){ 0 };
+    if (cmd->verb == APP_SAVE) {
+        r = app_save_request(b);
+        if (r.status == APP_OK) {
+            b->save_call = cmd->call;
+            cmd->call = (app_call){ 0 };
+        }
         return r;
     }
     return edit_command(a, cmd, b);
@@ -461,8 +433,6 @@ static void route(const work_msg *m, void *ud)
     app *a = ud;
     a->moved = true;
     if (a->log && journal_receive(a->log, m)) return;
-    for (app_buffer *b = a->first; b; b = b->next)
-        if (b->ctl && savectl_receive(b->ctl, m)) return;
     app_buffers_mail(a, m);
 }
 
@@ -491,7 +461,7 @@ static void repair(app *a)
  * preceded it. */
 static void end_of_input(app *a)
 {
-    if (a->conn.state == APP_CONN_OPEN || a->conn.count || a->session == SESSION_DRAINING) return;
+    if (a->conn.state == APP_CONN_OPEN || a->conn.state == APP_CONN_NONE || a->conn.count || a->session == SESSION_DRAINING) return;
     if (a->conn.ended_by != APP_ERR_NONE && app_conn_room(&a->conn, APP_REPLY_SMALL)) {
         app_reply r;
         app_diagnosis why = app_why(APP_ORIGIN_APP, (int)a->conn.ended_by);
@@ -508,7 +478,7 @@ app_step_result app_step(app *a)
     if (a->end.step != APP_STEP_MORE) return a->end;
     a->turn = TURN_INSIDE;
     a->moved = false;
-    os_wait_event ev[4];
+    os_wait_event ev[8];
     size_t n = 0;
     (void)os_waitset_wait(&a->wait, 0, ev, sizeof ev / sizeof *ev, &n);
     bool mail = work_mailbox_pending(a->pool);
@@ -517,6 +487,7 @@ app_step_result app_step(app *a)
     if (app_conn_read(&a->conn)) a->moved = true;
     repair(a);
     dispatch(a);
+    if (a->window) app_window_step(a->window);
     if (mail) (void)work_mailbox_drain(a->pool, route, a);
     if (a->log && journal_runnable(a->log)) {
         journal_service(a->log);
@@ -538,15 +509,14 @@ app_step_result app_step(app *a)
 bool app_work_pending(const app *a)
 {
     if (a->end.step != APP_STEP_MORE) return false;
-    return a->moved || work_mailbox_pending(a->pool) || (a->log && journal_runnable(a->log)) ||
-           app_save_runnable(a);
+    return a->moved || work_mailbox_pending(a->pool) || (a->log && journal_runnable(a->log));
 }
 
-/* Wave 1 has no deadline source (spec correction 3). */
 uint64_t app_next_deadline_ns(const app *a)
 {
-    (void)a;
-    return OS_DEADLINE_NEVER;
+    uint64_t at = a->window ? app_window_deadline_ns(a->window) : OS_DEADLINE_NEVER;
+    if (a->barrier == BARRIER_DUE && a->barrier_at < at) at = a->barrier_at;
+    return at;
 }
 
 int app_wait_fd(const app *a) { return os_waitset_fd(&a->wait); }
@@ -561,6 +531,7 @@ static void release(app *a)
     if (a->entries.base) base_pool_free(&a->entries);
     if (a->files.base) base_pool_free(&a->files);
     if (a->counts.base) base_pool_free(&a->counts);
+    os_dir_close(&a->journal_dir);
     os_waitset_close(&a->wait);
     app_conn_close(&a->conn);
     base_arena_free(&memory);
@@ -575,14 +546,17 @@ app_result app_create(app **out, int command_fd, const char *journal_path)
     base_arena memory = { 0 };
     if (base_arena_init(&memory, size) != 0) {
         os_stream s;
-        (void)os_stream_adopt(&s, command_fd);
-        os_stream_close(&s);
+        if (command_fd >= 0) {
+            (void)os_stream_adopt(&s, command_fd);
+            os_stream_close(&s);
+        }
         return app_refuse(APP_ORIGIN_OS, OS_E_NOMEM);
     }
     app *a = base_arena_alloc(&memory, sizeof *a, 64);
     work_pool *pool = base_arena_alloc(&memory, sizeof *pool, _Alignof(work_pool));
     /* Fresh reservations read as zero. */
     a->wait = (os_waitset)OS_WAITSET_INIT;
+    a->journal_dir = (os_dir)OS_DIR_INIT;
     a->memory = memory;
     a->generation = 1;
     os_err err = app_conn_init(&a->conn, &a->memory, command_fd);

@@ -1,4 +1,5 @@
 #include "app/private.h"
+#include "journal/writer.h"
 
 #include <string.h>
 
@@ -160,15 +161,12 @@ static void put64(unsigned char *p, uint64_t v)
     for (int i = 0; i < 8; i++) p[i] = (unsigned char)(v >> (8 * i));
 }
 
-void app_view_record(app_buffer *b)
+static bool view_append(app_buffer *b, journal_request **slot)
 {
     app *a = b->a;
     edit_boundary at;
-    journal_result got;
-    if (!b->edit || app_effect_poll(a, &b->view_request, &got) == EFFECT_PENDING) return;
     edit_read(b->edit, &at);
     edit_selection s = at.selection.active;
-    if (s.cursor == b->view.cursor && s.anchor == b->view.anchor) return;
     unsigned char opaque[VIEW_BYTES];
     put64(opaque, s.cursor);
     put64(opaque + 8, s.anchor);
@@ -176,59 +174,113 @@ void app_view_record(app_buffer *b)
     journal_view v = { .version = VIEW_VERSION, .opaque = opaque, .opaque_len = sizeof opaque };
     journal_codec_err e = journal_view_encode(a->payload, sizeof a->payload, &n, &v);
     ASSERT(e == JOURNAL_CODEC_OK);
-    if (app_record(a, JOURNAL_REC_VIEW, b->owner, a->payload, n, &b->view_request).status == APP_OK)
-        b->view = s;
+    if (app_record(a, JOURNAL_REC_VIEW, b->owner, a->payload, n, slot).status != APP_OK) return false;
+    b->view = s;
+    return true;
 }
 
-/* ---- compaction ---------------------------------------------------------- */
-
-app_result app_session_compact(app *a, app_call *call)
+void app_view_record(app_buffer *b)
 {
-    (void)a;
-    (void)call;
-    return app_refuse(APP_ORIGIN_JOURNAL, JOURNAL_LIMIT);
+    edit_boundary at;
+    journal_result got;
+    if (!b->edit || app_effect_poll(b->a, &b->view_request, &got) == EFFECT_PENDING) return;
+    edit_read(b->edit, &at);
+    edit_selection s = at.selection.active;
+    if (s.cursor != b->view.cursor || s.anchor != b->view.anchor)
+        (void)view_append(b, &b->view_request);
 }
 
-app_result app_session_rotate(app *a)
+/* ---- the idle barrier -----------------------------------------------------
+ * Text reaches the page cache with its keystroke and the disk with a barrier
+ * a while after the first text since the last one: one flush a second at
+ * most however fast the typing. */
+#define BARRIER_DELAY_NS UINT64_C(1000000000) /* (G) */
+
+void app_session_text(app *a)
 {
-    (void)a;
-    return app_wait();
+    if (a->barrier != BARRIER_NONE) return;
+    a->barrier = BARRIER_DUE;
+    a->barrier_at = os_now_ns() + BARRIER_DELAY_NS;
+}
+
+/* The view goes in front of the barrier: it is a record of ours, so its
+ * position is known, and it covers the text before it. */
+static void barrier_service(app *a)
+{
+    journal_result got;
+    app_buffer *b = a->active;
+    switch (a->barrier) {
+    case BARRIER_NONE: return;
+    case BARRIER_DUE:
+        if (os_now_ns() < a->barrier_at || journal_state(a->log) != JOURNAL_HEALTHY) return;
+        if (!b || !b->edit) {
+            a->barrier = BARRIER_NONE;
+            return;
+        }
+        if (view_append(b, &a->barrier_request)) a->barrier = BARRIER_VIEW;
+        return;
+    case BARRIER_VIEW:
+        got = journal_request_result(a->barrier_request);
+        if (got.status == JOURNAL_WAIT) return;
+        journal_request_release(a->barrier_request);
+        a->barrier_request = NULL;
+        if (got.status == JOURNAL_OK && app_sync(a, got.position, &a->barrier_request).status == APP_OK)
+            a->barrier = BARRIER_SYNC;
+        else
+            a->barrier = BARRIER_NONE;
+        a->moved = true;
+        return;
+    case BARRIER_SYNC:
+        /* Text since the seal waits for the next one. A failure shows in the
+         * writer's state, which refuses text from then on. */
+        if (app_effect_poll(a, &a->barrier_request, &got) != EFFECT_PENDING) a->barrier = BARRIER_NONE;
+        return;
+    }
 }
 
 /* ---- lifetime ------------------------------------------------------------ */
 
-app_result app_session_start(app *a, const char *journal_path)
+static journal_err image_open(app *a, os_file *image)
 {
-    journal_err e = journal_recover(&a->log, journal_path, a->pool, a->reserve, &a->recovery);
-    if (e != JOURNAL_OK) {
-        a->log = NULL;
-        return app_refuse(APP_ORIGIN_JOURNAL, (int)e);
-    }
-    a->session = SESSION_RECOVERING;
-    return app_ok();
+    /* (P) The preamble names no high-water: nothing has been allocated. */
+    uint8_t preamble[JOURNAL_PREAMBLE_BYTES];
+    size_t done = 0;
+    journal_preamble_encode(preamble, 0, 0);
+    if (os_file_pwrite(image, preamble, sizeof preamble, 0, &done) != OS_OK) return JOURNAL_IO;
+    journal_writer_start start = { .file_end = JOURNAL_PREAMBLE_BYTES, .byte_limit = INT64_MAX };
+    return journal_writer_open(&a->log, image, &start, a->pool);
 }
 
-static void recovering(app *a)
+/* A new image for this run, never an old one: the preview does not recover. */
+app_result app_session_start(app *a, const char *journal_path)
 {
-    journal_result got = journal_request_result(a->recovery);
-    if (got.status == JOURNAL_WAIT) return;
-    a->moved = true;
-    journal_request_release(a->recovery);
-    a->recovery = NULL;
-    if (got.status != JOURNAL_OK) {
-        app_diagnosis why = app_why(APP_ORIGIN_JOURNAL, (int)got.status);
-        why.native = got.native_error;
-        app_fail(a, why);
-        return;
-    }
-    a->session = SESSION_SERVING;
+    char dir[OS_PATH_MAX];
+    const char *slash = strrchr(journal_path, '/');
+    size_t n = slash ? (size_t)(slash - journal_path) : 0;
+    if (!n || n >= sizeof dir || strlen(slash + 1) >= sizeof a->journal_name)
+        return app_refuse(APP_ORIGIN_OS, OS_E_NAMETOOLONG);
+    memcpy(dir, journal_path, n);
+    dir[n] = 0;
+    memcpy(a->journal_name, slash + 1, strlen(slash + 1) + 1u);
+    os_file image = OS_FILE_INIT;
+    os_err err = os_dir_create(dir);
+    if (err == OS_OK) err = os_dir_open(&a->journal_dir, dir);
+    if (err == OS_OK)
+        err = os_file_open_at(&image, &a->journal_dir, a->journal_name,
+                              OS_OPEN_RDWR | OS_OPEN_CREATE | OS_OPEN_EXCL);
+    if (err != OS_OK) return app_refuse(APP_ORIGIN_OS, (int)err);
+    journal_err e = image_open(a, &image);
+    if (e == JOURNAL_OK) return app_ok();
+    os_file_close(&image);
+    (void)os_unlink_at(&a->journal_dir, a->journal_name);
+    return app_refuse(APP_ORIGIN_JOURNAL, (int)e);
 }
 
 void app_session_shutdown(app *a)
 {
     if (a->session == SESSION_DRAINING) return;
     a->session = SESSION_DRAINING;
-    a->drain = DRAIN_SETTLE;
+    a->drain = a->window ? DRAIN_WINDOW : DRAIN_SETTLE;
     app_buffers_abandon_opens(a, app_why(APP_ORIGIN_APP, APP_ERR_CLOSING));
     a->moved = true;
 }
@@ -237,11 +289,9 @@ static bool settled(app *a)
 {
     if (a->running) return false;
     for (const app_buffer *b = a->first; b; b = b->next) {
-        if (b->state == BUF_CLOSING || (b->state == BUF_OPENING && b->open != OPEN_UNRESOLVED))
-            return false;
-        if (app_buffer_editing(b) || !app_save_settled(b)) return false;
+        if (b->state != BUF_LIVE || app_buffer_editing(b)) return false;
     }
-    return true;
+    return !a->saving.b;
 }
 
 /* Everybody the parent could still ask is gone: a drain that only an
@@ -250,11 +300,25 @@ static void drain_stuck(app *a, app_diagnosis why)
 {
     if (a->quit.id && !a->quit_told) app_send_suspended(a, &a->quit, why);
     a->quit_told = true;
-    if (a->conn.state != APP_CONN_OPEN) app_fail(a, why);
+    if (a->conn.state == APP_CONN_NONE) {
+        /* The user has saved or given up the text, so nothing is left to
+         * keep. The writer cannot be closed over a held record: the process
+         * ends with it. */
+        (void)os_unlink_at(&a->journal_dir, a->journal_name);
+        a->end.step = APP_STEP_ABANDONED;
+    } else if (a->conn.state != APP_CONN_OPEN) {
+        app_fail(a, why);
+    }
 }
 
 static void draining(app *a)
 {
+    if (a->drain == DRAIN_WINDOW) {
+        if (!app_window_shut(a->window)) return;
+        a->window = NULL;
+        a->drain = DRAIN_SETTLE;
+        a->moved = true;
+    }
     if (journal_state(a->log) != JOURNAL_HEALTHY) {
         drain_stuck(a, app_journal_why(a));
         return;
@@ -264,12 +328,9 @@ static void draining(app *a)
     app_result r;
     bool left = false;
     switch (a->drain) {
+    case DRAIN_WINDOW: return;
     case DRAIN_SETTLE:
-        if (!settled(a)) {
-            app_diagnosis why;
-            if (app_save_needs_retry(a, &why)) drain_stuck(a, why);
-            return;
-        }
+        if (!settled(a) || a->barrier_request) return;
         for (app_buffer *b = a->first; b; b = b->next) app_view_record(b);
         a->drain_version = app_tabs_change(a);
         a->drain = DRAIN_RECORD;
@@ -311,6 +372,7 @@ static void closing(app *a)
     if (a->log) {
         if (journal_close(a->log) != JOURNAL_OK) return;
         a->log = NULL;
+        (void)os_unlink_at(&a->journal_dir, a->journal_name);
         app_reply r;
         app_reply_begin(&r, a->quit.id, "CLOSED_SESSION");
         app_send(a, &a->quit, &r);
@@ -323,14 +385,8 @@ static void closing(app *a)
 void app_session_service(app *a)
 {
     switch (a->session) {
-    case SESSION_RECOVERING: recovering(a); return;
     case SESSION_SERVING: break;
     case SESSION_DRAINING:
-        if (a->recovery) {
-            recovering(a);
-            a->session = SESSION_DRAINING;
-            return;
-        }
         if (a->drain == DRAIN_CLOSE) {
             closing(a);
             return;
@@ -338,5 +394,6 @@ void app_session_service(app *a)
         draining(a);
         break;
     }
+    if (a->session == SESSION_SERVING || a->barrier_request) barrier_service(a);
     tabs_service(a);
 }

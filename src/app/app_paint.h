@@ -21,6 +21,7 @@ typedef struct app_paint_status {
     uint64_t line, column; /* one-based, zero if unknown or inexact */
     bool modified;
     app_paint_notice notice;
+    const char *message; /* UTF-8 in place of notice, or NULL; lives as long as tabs */
 } app_paint_status;
 
 typedef struct app_paint_frame {
@@ -30,6 +31,9 @@ typedef struct app_paint_frame {
     edit_change change; /* nonzero revision if the envelope is known */
     const tabs *tabs; /* title by buffer owner; NULL draws an empty strip */
     app_paint_status status;
+    /* If set, answers line and column for the caret the frame ends with, in
+     * place of status.caret, line and column. Bounded reads only. */
+    void (*place)(const piece_view *, uint64_t caret, uint64_t *line, uint64_t *column);
     uint32_t gutter_cols, tab_cols, margin_rows;
     uint64_t input_first, input_last; /* both zero for an input-free frame */
 } app_paint_frame;

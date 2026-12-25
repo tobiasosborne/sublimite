@@ -198,7 +198,7 @@ static void names(void)
     for (int v = 0; v < APP_VERB_COUNT; v++) ASSERT(app_verb_name((app_verb)v)[0]);
     for (int e = 0; e < APP_ERR_COUNT; e++) ASSERT(app_code_name(APP_ORIGIN_APP, e)[0]);
     ASSERT(!strcmp(app_code_name(APP_ORIGIN_JOURNAL, 7), "IO"));
-    ASSERT(!strcmp(app_code_name(APP_ORIGIN_SAVECTL, 1), "BUSY"));
+    ASSERT(!strcmp(app_code_name(APP_ORIGIN_PLAT, (int)PLAT_BUSY), "BUSY"));
     ASSERT(!strcmp(app_code_name(APP_ORIGIN_FILE, 3), "ERR_NOTREG"));
     ASSERT(!strcmp(app_code_name(APP_ORIGIN_OS, OS_E_NOENT), "E_NOENT"));
     ASSERT(!strcmp(app_code_name(APP_ORIGIN_EDIT, 7), "SUSPENDED"));

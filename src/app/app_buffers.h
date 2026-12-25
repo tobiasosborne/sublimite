@@ -10,10 +10,9 @@
 #include "app/app.h"
 #include "app/app_conn.h"
 #include "edit/edit.h"
-#include "savectl/savectl.h"
 
-/* OPENING owns an acquisition or a recovered member without its verified
- * source; LIVE owns an editor and a controller; CLOSING settles a discard. */
+/* OPENING owns an acquisition; LIVE owns an editor; CLOSING settles a
+ * discard. */
 typedef enum app_entry_state {
     BUF_OPENING, BUF_LIVE, BUF_CLOSING
 } app_entry_state;
@@ -37,6 +36,9 @@ app_result app_buffers_type(app_buffer *b, const unsigned char *bytes, size_t n,
 app_result app_buffers_delete(app_buffer *b, uint64_t off, uint64_t len, uint64_t receipt_ns);
 app_result app_buffers_replace(app_buffer *b, uint64_t off, uint64_t len,
                                const unsigned char *bytes, size_t n);
+/* The same with the selection to end on: the answer of a cmd editing key. */
+app_result app_buffers_splice(app_buffer *b, const edit_splice *s, edit_selection after);
+app_result app_buffers_backspace(app_buffer *b, uint64_t off, uint64_t len, uint64_t receipt_ns);
 app_result app_buffers_replay(app_buffer *b, undo_replay_direction direction);
 app_result app_buffers_caret(app_buffer *b, uint64_t cursor, uint64_t anchor);
 

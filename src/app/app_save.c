@@ -1,56 +1,90 @@
 #include "app/private.h"
 
-app_diagnosis app_save_why(const savectl_failure *f)
+/* The job. A changed file is looked at once more here, so that the UI knows
+ * what a second request would replace. */
+static void save_run(work_ctx *w)
 {
-    app_diagnosis why = { .native = f->native_error };
-    switch (f->origin) {
-    case SAVECTL_CONTROLLER:
-        why.origin = APP_ORIGIN_SAVECTL;
-        why.code = (int)f->error;
-        break;
-    case SAVECTL_FILE:
-        why.origin = APP_ORIGIN_FILE;
-        why.code = f->service_error;
-        break;
-    case SAVECTL_JOURNAL:
-        why.origin = APP_ORIGIN_JOURNAL;
-        why.code = f->service_error;
-        break;
+    app_save_job *j = w->arg;
+    j->err = file_save_write(j->b->binding.path, j->text, &j->expect, 0, NULL, &j->out);
+    os_err native;
+    if (j->err == FILE_ERR_CHANGED &&
+        file_expectation_observe_path(j->b->binding.path, &j->found, &native) != FILE_OK) {
+        j->err = FILE_ERR_IO;
+        j->out.oserr = native;
     }
-    return why;
 }
 
-app_result app_save_command(app_buffer *b, const char *path, app_call *call)
+app_result app_save_request(app_buffer *b)
 {
-    (void)b; (void)path; (void)call;
-    return app_refuse_app(APP_ERR_NOT_BOUND);
+    app *a = b->a;
+    app_save_job *j = &a->saving;
+    if (b->state != BUF_LIVE) return app_refuse_app(APP_ERR_CLOSING);
+    if (!b->binding.path[0]) return app_refuse_app(APP_ERR_NOT_BOUND);
+    if (j->b) return app_refuse_app(APP_ERR_BUSY);
+    edit_boundary at;
+    edit_phase phase = edit_read(b->edit, &at);
+    *j = (app_save_job){ .b = b, .text = piece_snapshot_retain(at.snapshot),
+                         .content_id = at.content_id,
+                         .expect = b->save == APP_SAVE_CHANGED ? b->found : b->binding.expectation };
+    j->handle = work_submit(a->pool, (work_job){ .fn = save_run, .arg = j, .cls = WORK_BULK });
+    if (!j->handle.epoch) {
+        piece_snapshot_release(j->text);
+        *j = (app_save_job){ 0 };
+        return app_refuse_app(APP_ERR_BUSY);
+    }
+    /* An edit held by a broken journal keeps its boundary; the text saved is
+     * the published one before it, and undo then finds no saved mark. */
+    j->bookmarked = phase == EDIT_IDLE;
+    if (j->bookmarked) edit_save_boundary(b->edit, EDIT_SAVE_CAPTURED);
+    b->save = APP_SAVE_RUNNING;
+    b->save_why = app_why(APP_ORIGIN_NONE, 0);
+    a->moved = true;
+    return app_ok();
 }
-savectl_err app_save_action(app_buffer *b, app_save_action_kind action)
+
+static app_save_state settle(app_buffer *b, const app_save_job *j)
 {
-    (void)b; (void)action;
-    return SAVECTL_BUSY;
+    b->save_why = app_why(APP_ORIGIN_FILE, j->err);
+    b->save_why.native = (int)j->out.oserr;
+    switch ((file_err)j->err) {
+    case FILE_OK:
+        b->binding.expectation = j->out.installed;
+        b->saved_id = j->content_id;
+        b->save_why = app_why(APP_ORIGIN_NONE, 0);
+        return APP_SAVE_SAVED;
+    case FILE_ERR_CHANGED:
+        b->found = j->found;
+        return APP_SAVE_CHANGED;
+    case FILE_ERR_DIRSYNC:
+        /* Our bytes are in place, but the disk has not confirmed the name. */
+        b->binding.expectation = j->out.installed;
+        break;
+    case FILE_ERR_IO:
+    case FILE_ERR_NOMEM:
+    case FILE_ERR_NOTREG:
+    case FILE_ERR_BUSY:
+    case FILE_ERR_CANCELLED:
+    case FILE_ERR_STATE:
+    case FILE_ERR_POOL:
+    case FILE_ERR_NOSPC:
+    case FILE_ERR_NOTSUP:
+    case FILE_ERR_CONFLICT:
+    case FILE_ERR_SOURCE: break;
+    }
+    return APP_SAVE_FAILED;
 }
-bool app_save_runnable(const app *a) { (void)a; return false; }
-bool app_claim_blocks(const app_buffer *b, const char *path, const file_expectation *is)
+
+void app_save_service(app *a)
 {
-    (void)b; (void)path; (void)is;
-    return false;
-}
-bool app_claims_held(const app *a) { (void)a; return false; }
-bool app_save_settled(const app_buffer *b) { (void)b; return true; }
-bool app_save_needs_retry(const app *a, app_diagnosis *why) { (void)a; (void)why; return false; }
-void app_save_service(app *a) { (void)a; }
-savectl_err app_buffers_checkpoint(void *ctx, const journal_target *t, journal_request **out)
-{
-    (void)ctx; (void)t; (void)out;
-    return SAVECTL_BUSY;
-}
-savectl_err app_buffers_fence(void *ctx, uint64_t token, os_identity incoming)
-{
-    (void)ctx; (void)token; (void)incoming;
-    return SAVECTL_BUSY;
-}
-void app_buffers_release_fence(void *ctx, uint64_t token, savectl_settlement s)
-{
-    (void)ctx; (void)token; (void)s;
+    app_save_job *j = &a->saving;
+    app_buffer *b = j->b;
+    if (!b || !work_handle_finished(a->pool, j->handle)) return;
+    b->save = settle(b, j);
+    if (j->bookmarked)
+        edit_save_boundary(b->edit, b->save == APP_SAVE_SAVED ? EDIT_SAVE_INSTALLED : EDIT_SAVE_RELEASED);
+    piece_snapshot_release(j->text);
+    *j = (app_save_job){ 0 };
+    if (b->save == APP_SAVE_SAVED) app_send_owner(a, &b->save_call, "SAVED", b->owner);
+    else app_send_refused(a, &b->save_call, b->save_why);
+    a->moved = true;
 }

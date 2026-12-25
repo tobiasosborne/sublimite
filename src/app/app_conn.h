@@ -44,6 +44,7 @@ typedef struct app_command {
 
 typedef enum app_conn_state {
     APP_CONN_OPEN = 0,
+    APP_CONN_NONE,           /* a program without a command stream */
     APP_CONN_ENDED,          /* no further input: end of stream or framing */
     APP_CONN_GONE            /* the peer cannot receive either */
 } app_conn_state;
@@ -60,7 +61,8 @@ typedef struct app_conn {
     size_t head, count;
 } app_conn;
 
-/* Takes fd on every result. NOMEM or the adoption's error. */
+/* Takes fd on every result; a negative fd is no stream. NOMEM or the
+ * adoption's error. */
 os_err app_conn_init(app_conn *c, base_arena *storage, int fd);
 void app_conn_close(app_conn *c);
 

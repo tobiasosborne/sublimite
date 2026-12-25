@@ -55,10 +55,8 @@ bool app_buffer_member(const app_buffer *b)
     case BUF_OPENING: break;
     }
     switch (b->open) {
-    case OPEN_LISTED:
-    case OPEN_UNRESOLVED: return true;
+    case OPEN_LISTED: return true;
     case OPEN_ACQUIRE:
-    case OPEN_DEFERRED:
     case OPEN_REGISTER:
     case OPEN_DECLARE:
     case OPEN_BASE:
@@ -186,17 +184,6 @@ static void count_adopt(app_buffer *b)
 
 /* ---- maintenance --------------------------------------------------------- */
 
-/* The one place that asks whether another idle slice can progress. Until the
- * signed `more` of edit_maintain lands (v2-4ht), it is read off the tree:
- * retired storage still queued, or counted chunks not yet in the geometry. */
-static bool maintain_more(const app_buffer *b)
-{
-    const piece_view *v = piece_tree_view(b->tree);
-    uint64_t lines;
-    if (piece_reclaim(b->tree, 0)) return true;
-    return b->counting == COUNT_ADOPTED && !piece_lines_before(v, piece_length(v), &lines);
-}
-
 static void maintain(app *a)
 {
     app_buffer *b = a->maintain_next ? a->maintain_next : a->first;
@@ -207,9 +194,9 @@ static void maintain(app *a)
     }
     if (!b) return;
     a->maintain_next = b->next;
-    edit_result r = edit_maintain(b->edit, RECLAIM_STEPS, RESOLVE_VISITS, UNDO_RECORDS);
-    /* NOMEM waits for capacity: the next edit or activation asks again. */
-    b->maintain_due = r == EDIT_OK && maintain_more(b);
+    /* A refusal waits for capacity: the next edit or activation asks again. */
+    (void)edit_maintain(b->edit, RECLAIM_STEPS, RESOLVE_VISITS, UNDO_RECORDS, &b->maintain_due);
+    b->rank_serial++;
     a->moved = true;
 }
 
@@ -237,7 +224,6 @@ static void publish(app_buffer *b)
     if (!edit_take_change(b->edit, &change)) return;
     edit_boundary at;
     edit_read(b->edit, &at);
-    savectl_content_identity(b->ctl, at.content_id);
     const piece_view *v = piece_snapshot_view(at.snapshot);
     edit_selection_state s = at.selection;
     s.active.cursor = app_caret_snap(v, s.active.cursor);
@@ -246,6 +232,8 @@ static void publish(app_buffer *b)
     ASSERT(r == EDIT_OK);
     b->maintain_due = true;
     b->a->moved = true;
+    app_session_text(b->a);
+    if (b->a->window) app_window_change(b->a->window, b, &change);
 }
 
 static app_result edited(app_buffer *b, edit_result r)
@@ -283,13 +271,23 @@ app_result app_buffers_delete(app_buffer *b, uint64_t off, uint64_t len, uint64_
     return edited(b, edit_replace(b->edit, EDIT_DELETE_FORWARD, s, receipt_ns));
 }
 
+app_result app_buffers_backspace(app_buffer *b, uint64_t off, uint64_t len, uint64_t receipt_ns)
+{
+    edit_splice s = { .off = off, .remove = len };
+    return edited(b, edit_replace(b->edit, EDIT_BACKSPACE, s, receipt_ns));
+}
+
+app_result app_buffers_splice(app_buffer *b, const edit_splice *s, edit_selection after)
+{
+    return edited(b, edit_apply_plan(b->edit, s, 1, after));
+}
+
 app_result app_buffers_replace(app_buffer *b, uint64_t off, uint64_t len,
                                const unsigned char *bytes, size_t n)
 {
     edit_splice s = { .off = off, .remove = len, .bytes = bytes, .length = n };
     if (off > UINT64_MAX - n) return app_refuse(APP_ORIGIN_EDIT, EDIT_RANGE);
-    edit_selection after = { off + n, off + n };
-    return edited(b, edit_apply_plan(b->edit, &s, 1, after));
+    return app_buffers_splice(b, &s, (edit_selection){ off + n, off + n });
 }
 
 app_result app_buffers_replay(app_buffer *b, undo_replay_direction direction)
@@ -410,12 +408,6 @@ static void open_adopt(app_buffer *b)
     app *a = b->a;
     file *f = b->acquiring;
     const file_expectation *is = file_baseline(f);
-    if (app_claim_blocks(b, file_path(f), is)) {
-        /* The name or inode is about to change hands: look again after. */
-        b->open = OPEN_DEFERRED;
-        a->moved = true;
-        return;
-    }
     app_buffer *twin = open_twin(b, file_path(f), is);
     if (twin) {
         if (twin->state != BUF_LIVE) return;   /* it settles by itself */
@@ -473,28 +465,19 @@ static journal_err declare(app_buffer *b)
     return journal_source_key(b->a->log, &g, &b->origin, &b->effect);
 }
 
-/* Editor and controller over b->tree with the same identities and backing. */
-static app_diagnosis construct(app_buffer *b, uint64_t current, uint64_t saved,
-                               const savectl_recovery *recovery)
+/* The editor over b->tree. */
+static app_diagnosis construct(app_buffer *b)
 {
     app *a = b->a;
-    savectl_options so = {
-        .session = { .ctx = b, .checkpoint = app_buffers_checkpoint, .fence = app_buffers_fence,
-                     .release_fence = app_buffers_release_fence },
-        .pool = a->pool, .reserve = a->reserve, .log = a->log, .source = b->source,
-        .binding = b->binding.path[0] ? &b->binding : NULL,
-        .buffer_id = b->owner, .current_id = current, .saved_id = saved, .recovery = recovery };
-    if (!b->ctl) {
-        savectl_err e = savectl_create(&b->ctl, &so);
-        if (e != SAVECTL_OK) return app_why(APP_ORIGIN_SAVECTL, (int)e);
-    }
     bool mapped = piece_view_backing(piece_tree_view(b->tree)) != NULL;
     edit_options eo = { .tree = b->tree, .journal = a->log, .buffer_id = b->owner,
                         .history_cap_bytes = undo_default_cap_bytes(),
-                        .validate = file_backing_validate, .current_id = current,
-                        .saved_id = saved, .original_generation = mapped ? b->origin : 0 };
+                        .validate = file_backing_validate, .current_id = FIRST_ID,
+                        .saved_id = FIRST_ID, .original_generation = mapped ? b->origin : 0 };
     edit_result r = edit_create(&b->edit, &eo);
     if (r != EDIT_OK) return app_why(APP_ORIGIN_EDIT, (int)r);
+    b->saved_id = FIRST_ID;
+    b->rank_serial = 1;
     b->maintain_due = true;
     b->counting = mapped ? COUNT_DUE : COUNT_NONE;
     return app_why(APP_ORIGIN_NONE, 0);
@@ -535,11 +518,6 @@ static void open_service(app_buffer *b)
         if (!b->acquiring) acquire(b);
         else if (file_open_ready(b->acquiring)) open_adopt(b);
         return;
-    case OPEN_DEFERRED:
-        if (b->acquiring || app_claims_held(a)) return;
-        b->open = OPEN_ACQUIRE;
-        a->moved = true;
-        return;
     case OPEN_REGISTER: {
         journal_err e = b->owner ? JOURNAL_OK : journal_new_owner(a->log, &b->owner);
         if (e == JOURNAL_OK && b->binding.path[0]) e = declare(b);
@@ -570,7 +548,7 @@ static void open_service(app_buffer *b)
     }
     case OPEN_TARGET:
         if (!open_step_done(b)) return;
-        why = construct(b, FIRST_ID, FIRST_ID, NULL);
+        why = construct(b);
         if (why.origin != APP_ORIGIN_NONE) {
             open_fail(b, why);
             return;
@@ -587,7 +565,6 @@ static void open_service(app_buffer *b)
     case OPEN_FAILED:
         if (app_buffer_retire(b)) app_buffer_remove(b);
         return;
-    case OPEN_UNRESOLVED: return;
     }
 }
 
@@ -599,7 +576,6 @@ app_result app_buffers_close(app_buffer *b)
     if (b->state != BUF_LIVE) return app_refuse_app(APP_ERR_CLOSING);
     b->state = BUF_CLOSING;
     b->close = CLOSE_SETTLE;
-    savectl_close_begin(b->ctl);
     /* The active owner is decided here: the next live neighbour in session
      * order, else the previous one. */
     app_buffer *to = b->next;
@@ -620,12 +596,6 @@ bool app_buffer_retire(app_buffer *b)
     if (b->view_request) journal_request_release(b->view_request);
     b->effect = b->view_request = NULL;
     count_retire(b, COUNT_NONE);
-    if (b->ctl) {
-        savectl_close_begin(b->ctl);
-        savectl_tick(b->ctl);
-        if (savectl_destroy(b->ctl) != SAVECTL_OK) return false;
-        b->ctl = NULL;
-    }
     if (b->edit) edit_destroy(b->edit);
     else if (b->tree) piece_close(b->tree);
     b->edit = NULL;
@@ -642,7 +612,7 @@ static void close_service(app_buffer *b)
     app_result r;
     switch (b->close) {
     case CLOSE_SETTLE:
-        if (app_buffer_editing(b) || !app_save_settled(b)) return;
+        if (app_buffer_editing(b) || a->saving.b == b) return;
         b->close = CLOSE_OMIT;
         b->listed = app_tabs_change(a);
         return;
@@ -706,8 +676,12 @@ void app_buffers_service(app *a)
             /* Held by the journal: it ends on the call it began with. */
             app_result r = app_buffer_continue(b);
             if (!app_buffer_editing(b)) {
+                a->moved = true;
                 if (r.status == APP_OK) app_send_apply(a, &b->edit_call, b);
                 else app_send_refused(a, &b->edit_call, r.why);
+                if (r.status != APP_OK && a->window) app_window_refused(a->window, r.why);
+            } else if (journal_state(a->log) == JOURNAL_HEALTHY) {
+                a->moved = true;
             }
         }
         count_adopt(b);
