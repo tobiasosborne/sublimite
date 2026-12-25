@@ -62,10 +62,23 @@ os_err __wrap_os_file_sync(os_file *f)
     if (atomic_load(&fault_file_sync) > 0) { atomic_fetch_sub(&fault_file_sync, 1); return OS_E_IO; }
     return SYNC(__real_os_file_sync(f));
 }
+/* A gate stops the worker. Either at a step of file_temp_*, or in the first
+ * read-back of a verification, or as a look at a name starts. */
+enum { GATE_VERIFY = 100, GATE_LOOK };
+static _Atomic int gate_step, gate_entered, gate_open;
+static void gate_wait(int step)
+{
+    if (atomic_load(&gate_step) != step) return;
+    atomic_store(&gate_step, 0);
+    atomic_store(&gate_entered, 1);
+    while (!atomic_load(&gate_open)) os_sleep_ns(20000);
+    atomic_store(&gate_entered, 0);
+}
 os_err __real_os_stat_path(const char *path, unsigned flags, os_stat *st);
 os_err __wrap_os_stat_path(const char *path, unsigned flags, os_stat *st);
 os_err __wrap_os_stat_path(const char *path, unsigned flags, os_stat *st)
 {
+    if (!on_ui) gate_wait(GATE_LOOK);
     if (!on_ui && atomic_load(&fault_stat_path) > 0) { /* the test's own looks work */
         atomic_fetch_sub(&fault_stat_path, 1);
         return OS_E_IO;
@@ -109,18 +122,6 @@ work_handle __wrap_work_submit(work_pool *p, work_job job)
     return h;
 }
 
-/* A gate stops the worker. Either at a step of file_temp_*, or in the first
- * read-back of a verification. */
-enum { GATE_VERIFY = 100 };
-static _Atomic int gate_step, gate_entered, gate_open;
-static void gate_wait(int step)
-{
-    if (atomic_load(&gate_step) != step) return;
-    atomic_store(&gate_step, 0);
-    atomic_store(&gate_entered, 1);
-    while (!atomic_load(&gate_open)) os_sleep_ns(20000);
-    atomic_store(&gate_entered, 0);
-}
 os_err __real_os_file_pread(os_file *f, void *buf, size_t n, uint64_t off, size_t *got);
 os_err __wrap_os_file_pread(os_file *f, void *buf, size_t n, uint64_t off, size_t *got);
 os_err __wrap_os_file_pread(os_file *f, void *buf, size_t n, uint64_t off, size_t *got)

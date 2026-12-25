@@ -389,14 +389,16 @@ bool savectl_runnable(const savectl *s);
  * whenever the phase is IDLE_CHANGED even if it is not. An unmodified text
  * there can be the last copy of what the file held. After close nobody can be
  * asked: a look that failed is dropped, and so is an idle conflict's
- * protection that its source denies.
+ * protection that its source denies, unless a save still waits for it.
  *
  * Discard is close_begin plus the user's explicit word that this text can go,
  * idempotent and also valid after close_begin. It matters while a token is
  * open and the conflict checkpoint is refused with SOURCE. If this save's
  * rename is known not to have happened, resolve then writes CANCELLED without
- * a checkpoint, and it claims none (A38 c). After a rename, or with its
- * outcome unknown, the token stays until a checkpoint succeeds, which takes a
+ * a checkpoint, and it claims none (A38 c). It matters as well after a
+ * complete FINISHED whose file is not at its name: the temp's descriptor then
+ * holds the last intact copy, and only this word drops it. After a rename, or with its
+ * outcome unknown, an open token stays until a checkpoint succeeds, which takes a
  * text that does not read the changed source.
  *
  * Destroy returns BUSY unless closing, idle and clear of all outstanding

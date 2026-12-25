@@ -634,15 +634,16 @@ static void idle_conflict(savectl *s, savectl_err e, int rc, verdict home)
 }
 
 /* After a close nobody is left to ask: a look that failed owes nothing, nor
- * does a protection that its own source denies. While a token is open that
- * takes the user's word, and that nothing was renamed (A38 c). */
+ * does a protection that its own source denies. While a save still holds its
+ * cutoff that takes the user's word, and with an open token also that nothing
+ * was renamed (A38 c). */
 static bool waived(const savectl *s)
 {
     if (s->closing != SAVECTL_CLOSE_PENDING || s->transport != STOPPED) return false;
     if (s->op == OP_CHECK) return true;
-    return s->op == OP_PROTECT &&
-           (s->phase == SAVECTL_IDLE_CHANGED ||
-            (s->text == DISCARD_TEXT && s->renamed == NOT_RENAMED));
+    if (s->op != OP_PROTECT) return false;
+    if (s->phase == SAVECTL_IDLE_CHANGED) return s->cutoff == NULL || s->text == DISCARD_TEXT;
+    return s->text == DISCARD_TEXT && s->renamed == NOT_RENAMED;
 }
 
 /* Where CANCELLED leaves the buffer, by the look before it. A Save As whose
@@ -861,11 +862,13 @@ static void land_job(savectl *s)
         if (s->phase == SAVECTL_IDLE_CHANGED) { /* asked only whether the file is gone */
             rest(s);
             if (r->binding == GONE) idle_conflict(s, SAVECTL_CHANGED, FILE_ERR_CHANGED, GONE);
+            else if (r->source == DIFFERS) stop(s, OP_PROTECT); /* still denied */
             return;
         }
         if (r->rc != FILE_OK) { /* the binding stands, but no save until it is seen */
             blame_file(s, r->rc, r->oserr);
             stop(s, OP_CHECK);
+            if (s->hinted != s->checked) s->transport = READY; /* a hint came meanwhile */
             return;
         }
         rest(s);
@@ -906,6 +909,17 @@ static void land_job(savectl *s)
 
 /* ---- landing a request -------------------------------------------------------------- */
 
+/* The source denies the protection: not again until somebody asks. A hint that
+ * came asks for the file first, which may be gone (A38 b). */
+static void denied(savectl *s)
+{
+    if (s->phase == SAVECTL_IDLE_CHANGED && s->cutoff == NULL && s->closing == SAVECTL_OPEN &&
+        s->saved_id != 0 && s->hinted != s->checked)
+        go(s, OP_CHECK);
+    else
+        stop(s, OP_PROTECT);
+}
+
 static void land_checkpoint(savectl *s, effect e, operation again, operation sync)
 {
     if (e == VISIBLE) {
@@ -925,8 +939,7 @@ static void land_checkpoint(savectl *s, effect e, operation again, operation syn
         return;
     }
     blame_protection(s, why);
-    /* A stale source fails every time: not again until somebody asks. */
-    if (r.status == JOURNAL_SOURCE) stop(s, again);
+    if (r.status == JOURNAL_SOURCE) denied(s);
     else block(s, again);
 }
 
@@ -1179,7 +1192,7 @@ static void issue_checkpoint(savectl *s)
         return;
     }
     blame_protection(s, why);
-    if (e == SAVECTL_SOURCE) stop(s, OP_PROTECT);
+    if (e == SAVECTL_SOURCE) denied(s);
 }
 
 static void issue_sync(savectl *s, request_role role)

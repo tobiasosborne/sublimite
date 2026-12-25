@@ -352,6 +352,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
                 heal();
                 buf_close(&R, i);
                 open_side(i);
+                judge(); /* a save of the other side can have ended in there */
             }
             break;
         case 15: break;

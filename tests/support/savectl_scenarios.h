@@ -744,6 +744,45 @@ static inline void s_discard(void)
         rig_stop(&r);
     }
 }
+/* FINISHED is complete, the name is taken and the text's source has changed: the
+ * descriptor holds the last intact copy of S. A close alone does not drop it. */
+static inline void s_discard_after_finished(void)
+{
+    TEST("discard after FINISHED");
+    int fd;
+    to_displaced_source(&r, &a, &fd);
+    bk_hold_barriers(r.log, true);
+    a.fence_answer = SAVECTL_OK;
+    pump(&r);
+    expect(&a, SAVECTL_FINISHING, SAVECTL_ADMITTED, SAVECTL_OK, true);
+    replace_file(a.path, "foreign");
+    spoil(fd);
+    bk_hold_barriers(r.log, false);
+    pump(&r);
+    expect(&a, SAVECTL_IDLE_CHANGED, SAVECTL_SAVE_FAILED, SAVECTL_CHANGED, true);
+    CHECK(a.releases == 1 && wrote(&r).checkpoints == 0);
+    int held = count_fds();
+    CHECK(!buf_settle(&r, &a)); /* the word is missing */
+    CHECK(a.releases == 1 && count_fds() == held);
+    savectl_discard(a.s);
+    CHECK(buf_settle(&r, &a) && a.releases == 2 && a.last.result == SAVECTL_FOREIGN);
+    expect_written(&r, 2, 2, 2, 0);
+    CHECK(wrote(&r).checkpoints == 0 && holds(a.path, "foreign"));
+    buf_close(&r, 0);
+    CHECK(close(fd) == 0);
+    rig_stop(&r);
+
+    AGAIN("close of an idle conflict"); /* no save under way: no word needed */
+    buf_open(&r, 0, &a, "idle.txt", "mapped original bytes", true);
+    type(&a, "x ");
+    write_file_in_place(a.path, "MAPPED");
+    savectl_file_event(a.s);
+    pump(&r);
+    expect(&a, SAVECTL_IDLE_CHANGED, SAVECTL_NO_SAVE, SAVECTL_CHANGED, true);
+    CHECK(wrote(&r).checkpoints == 0 && buf_settle(&r, &a));
+    buf_close(&r, 0);
+    rig_stop(&r);
+}
 /* Save As from a mapped original that is written in place. */
 static inline void s_save_as_source(void)
 {
@@ -1024,6 +1063,37 @@ static inline void s_deleted(void)
         buf_close(&r, 0);
         rig_stop(&r);
     }
+}
+/* A file that is appended to, deleted and made anew, as in log rotation, under
+ * a buffer that nobody edited. Mapped or copied, the answers are the same: from
+ * the deletion on the buffer holds the only copy, so a save has to ask. */
+static inline void s_rotated(void)
+{
+    static char what[64];
+    for (int mapped = 0; mapped < 2; mapped++)
+        for (int reload = 0; reload < 2; reload++) {
+            (void)snprintf(what, sizeof what, "rotated, mapped %d reload %d", mapped, reload);
+            TEST(what);
+            buf_open(&r, 0, &a, "app.log", "old log", mapped);
+            write_file(a.path, " +", 2, O_APPEND);
+            savectl_file_event(a.s);
+            pump(&r); /* the mapped source denies the protection */
+            CHECK(wrote(&r).checkpoints == (mapped ? 0u : 1u));
+            expect(&a, SAVECTL_IDLE_CHANGED, SAVECTL_NO_SAVE, SAVECTL_CHANGED, false);
+            if (reload) CHECK(savectl_reload(a.s) == SAVECTL_OK); /* silent (A28) */
+            CHECK(unlink(a.path) == 0);
+            savectl_file_event(a.s);
+            pump(&r);
+            expect(&a, SAVECTL_IDLE_CHANGED, SAVECTL_NO_SAVE, SAVECTL_CHANGED, true);
+            CHECK(model(&a).saved_id == 0);
+            write_file(a.path, "new log", 7, O_EXCL);
+            savectl_file_event(a.s);
+            pump(&r);
+            expect(&a, SAVECTL_IDLE_CHANGED, SAVECTL_NO_SAVE, SAVECTL_CHANGED, true);
+            CHECK(model(&a).saved_id == 0 && save(&a) == SAVECTL_CHANGED && holds(a.path, "new log"));
+            buf_close(&r, 0);
+            rig_stop(&r);
+        }
 }
 static inline void s_reload(void)
 {
@@ -1479,6 +1549,47 @@ static inline void s_looks(void)
     buf_close(&r, 0);
     rig_stop(&r);
 }
+/* Hints arrive at any moment of a look that fails, and the text can still go
+ * elsewhere without another one. */
+static inline void s_hints_while_unseen(void)
+{
+    static char what[64];
+    enum { BEFORE = 1, QUEUED = 2, LOOKING = 4, LOOKED = 8, LANDED = 16, EVERY = 31 };
+    for (int at = 1; at <= EVERY; at = at == LANDED ? EVERY : at * 2) {
+        (void)snprintf(what, sizeof what, "hints while unseen, moments %d", at);
+        TEST(what);
+        char dir[OS_PATH_MAX], other[OS_PATH_MAX];
+        CHECK(snprintf(dir, sizeof dir, "%s/own", r.dir) > 0 && mkdir(dir, 0700) == 0);
+        CHECK(snprintf(other, sizeof other, "%s/other.txt", r.dir) > 0);
+        buf_open(&r, 0, &a, "own/file.txt", "disk", false);
+        type(&a, "x ");
+        CHECK(chmod(dir, 0) == 0);
+        savectl_file_event(a.s);
+        if (at & BEFORE) savectl_file_event(a.s);
+        hold_worker(&r);
+        savectl_tick(a.s);
+        if (at & QUEUED) savectl_file_event(a.s);
+        gate_at(GATE_LOOK);
+        release_worker(&r);
+        while (!atomic_load(&gate_entered)) os_sleep_ns(20000);
+        if (at & LOOKING) savectl_file_event(a.s);
+        gate_release();
+        while (rig_jobs(&r)) os_sleep_ns(20000);
+        if (at & LOOKED) savectl_file_event(a.s);
+        savectl_tick(a.s);
+        if (at & LANDED) savectl_file_event(a.s);
+        pump(&r);
+        expect(&a, SAVECTL_IDLE_CLEAN, SAVECTL_NO_SAVE, SAVECTL_FILE_IO, true);
+        CHECK(save_as(&a, other) == SAVECTL_OK);
+        pump(&r);
+        expect(&a, SAVECTL_IDLE_CLEAN, SAVECTL_SAVED, SAVECTL_OK, false);
+        CHECK(holds(other, "x disk") && chmod(dir, 0700) == 0);
+        buf_close(&r, 0);
+        remove_dir(dir);
+        rig_stop(&r);
+        if (at == EVERY) break;
+    }
+}
 /* A38 (e): the own name cannot be looked at, and the text can go elsewhere. */
 static inline void s_save_as_unseen(void)
 {
@@ -1869,17 +1980,20 @@ static inline void run_scenarios(void)
     s_changed_before_the_rename();
     s_custody_source();
     s_discard();
+    s_discard_after_finished();
     s_save_as_source();
     s_mapped_lease();
     s_bad_paths();
     s_checks();
     s_looks();
+    s_hints_while_unseen();
     s_save_as_unseen();
     s_messages();
     s_save_as();
     s_keep();
     s_keep_looks();
     s_deleted();
+    s_rotated();
     s_reload();
     s_close_each_phase();
     s_custody_handovers();
