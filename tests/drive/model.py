@@ -134,11 +134,12 @@ def prev_edge(text, at):
     return found[-1]
 
 
-def snap(text, at):
-    """The cluster edge at or before `at`."""
+def snap(text, at, up=False):
+    """The cluster edge at or before `at`, or with `up` at or after it."""
     if _certain(text, at):
         return at
-    return [e for e in edges(text, _start(text, at), at + 1) if e <= at][-1]
+    edge = [e for e in edges(text, _start(text, at), at + 1) if e <= at][-1]
+    return next_edge(text, edge) if up and edge != at else edge
 
 
 SEPARATORS = set(b"./\\()\"'-:,.;<>~!@#$%^&*|+=[]{}`~?")
@@ -369,7 +370,8 @@ class Model:
         text = s.text[:off] + new + s.text[off + remove:]
         caret = off + len(new) if caret is None else caret
         mark = caret if mark is None else mark
-        caret, mark = snap(text, caret), snap(text, mark)
+        up = not self.profile.v1        # inside a cluster v2 takes its end, v1 its start
+        caret, mark = snap(text, caret, up), snap(text, mark, up)
         if s.caret != s.mark:
             kind = "other"
         prior, joins = s.node, False
@@ -612,6 +614,8 @@ class Model:
                           "End": (s.caret, line_end(s.text, s.caret))}[name]
             mark = None if both else s.mark if extend else SAME
             yield replace(s, caret=None, mark=mark, column=None, sealed=True, within=within)
+            if not s.sealed:    # it may have gone nowhere, which ends no undo group
+                yield replace(s, caret=None, mark=mark, column=None, within=within)
         self._each(step)
 
     def escape(self):
@@ -622,6 +626,9 @@ class Model:
 
     def seal(self):
         self._each(lambda s: [replace(s, sealed=True)])
+
+    def maybe_seal(self):
+        self._each(lambda s: [replace(s, sealed=True), s])
 
     # -- probes -------------------------------------------------------------------------
 
@@ -643,7 +650,7 @@ class Model:
                 continue
             if snap(s.text, at) != at or snap(s.text, hi) != hi:
                 continue
-            whole = replace(s, caret=to, mark=at + hi - to, sealed=True, within=None)
+            whole = replace(s, caret=to, mark=at + hi - to, within=None)
             new = marker
             for i in range(len(new)):
                 whole = self._splice(whole, *((at, hi - at) if not i else (at + i, 0)),

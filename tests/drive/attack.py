@@ -17,6 +17,8 @@ import sys
 import time
 import traceback
 
+from PIL import Image
+
 from drive import Editor, Server, die_with_parent, np, target_for
 from gen import TABLES, make
 from model import Model, Profile, Unmodelled
@@ -24,6 +26,8 @@ from screen import CHARS, Letters, Screen
 import files
 
 SCRATCH = Path("/dev/shm/gui-fuzz")
+SMALLEST = (40, 54) # three rows at 11 pt. Less, and v2 can freeze: edge.py small_window has that
+DRAIN_S = 90        # (E) 1,000 queued keys at 20 ms, four times as slow under sanitizers
 HANG_S = 6.0        # (E) no answer for this long is reported as a hang; a person has given up by then
 SETTLED_S = 1.5     # (E) a save that is still behind another one lands within this
 RESAVE_S = 0.5      # (E) a person who sees no "saved" presses Ctrl+S again after this
@@ -64,8 +68,9 @@ class Run:
         name, _ = files.FILES[case["file"]]
         self.path = self.editor.work / name
         self.stats = {"events": 0, "checks": 0, "slowest": 0.0, "slow": 0, "odd": 0, "rss": 0,
-                      "resaved": 0, "looks": 0, "read": 0}
+                      "resaved": 0, "drain": 0.0, "looks": 0, "read": 0}
         self.probes = 0
+        self.owed = False       # input that may take a while is on its way
         self.focused = True
         self.size = tuple(case["size"])
         self.conflict = False
@@ -215,10 +220,12 @@ class Run:
         if done:
             self._send(self.editor.key, chord, done, events=done)
             self.last_key = chord
+            self.owed = self.owed or done > 20
 
     def do_hold(self, name, ms):
         name = {"space": " "}.get(name, name)
         self.stats["events"] += 1
+        self.owed = True
         self.editor.hold(name, True)
         time.sleep(ms / 1000)
         self.editor.hold(name, False)
@@ -265,6 +272,8 @@ class Run:
         self.last_key = None
 
     def do_resize(self, width, height):
+        if not self.v1:
+            width, height = max(width, SMALLEST[0]), max(height, SMALLEST[1])
         self.size = (width, height)
         self._send(self.editor.resize, width, height)
 
@@ -276,8 +285,24 @@ class Run:
     def do_save(self):
         if self.v1:
             return  # see _save
-        self.model.seal()
+        self.model.maybe_seal()     # not if it is refused, because another save runs
+        self.owed = True
         self._send(self.editor.key, "ctrl+s")
+
+    def _drain(self):
+        """Waits for the keys and the save still to be worked off: v2 takes up to 20 ms (M) for
+        an arrow key, and refuses a save while another runs. The longest wait is reported."""
+        if self.v1 or not self.owed:
+            return
+        self.owed, begun, calm = False, time.monotonic(), 0
+        used = self.editor.usage()[0]
+        while calm < 10 and self.editor.alive():
+            time.sleep(.03)
+            now = self.editor.usage()[0]
+            calm, used = calm + 1 if now == used else 0, now
+            if time.monotonic() - begun > DRAIN_S:
+                raise Failure("busy", f"still at work {DRAIN_S} s after the last input")
+        self.stats["drain"] = max(self.stats["drain"], time.monotonic() - begun)
 
     def do_check(self):
         self.check()
@@ -287,9 +312,9 @@ class Run:
 
     def do_cover(self):
         """Another window passes over this one. What it hid must come back."""
-        if min(self.size) < 100:
+        if min(self.size) < 100 or self._late_letters():
             return
-        before = self.editor.settle(quiet=.3)   # letters of a fallback font come late
+        before = self.editor.settle(quiet=.3)
         root = self.editor.server.root
         other = root.create_window(20, 20, 500, 400, 0, self.editor.server.x.screen().root_depth,
                                    background_pixel=0xff00ff, override_redirect=True)
@@ -301,9 +326,13 @@ class Run:
         time.sleep(.05)
         self._same_picture(before, "after another window covered it")
 
+    def _late_letters(self):
+        """Letters of a fallback font come seconds after the text, so pictures cannot be compared."""
+        return any(ord(c) > 0x17f and c != "\ufffd" for c in self.model.best().text.decode("utf-8", "replace"))
+
     def do_repaint(self):
         """A full repaint must give the picture that small updates have built up."""
-        if min(self.size) < 100 or self.model.wraps:
+        if min(self.size) < 100 or self.model.wraps or self._late_letters():
             return      # a wrapped text may rightly come back with another top row
         before = self.editor.settle(quiet=.3)
         width, height = self.size
@@ -460,6 +489,7 @@ class Run:
                 return data     # saved, and it stays wrong
             if (now == before or self.v1) and again < 9 and waited > RESAVE_S * (1 + again) and again < 3:
                 again += 1      # the editor may refuse a save while another one runs
+                self.owed = True    # both may be carried out, one after the other
                 self.stats["resaved"] += 1
                 self.editor.key("ctrl+s")
             if waited > HANG_S:
@@ -480,6 +510,7 @@ class Run:
             self.editor.key("ctrl+s")
 
     def check(self):
+        self._drain()
         if self.model.unknown_caret():
             self.probe()
         self.stats["checks"] += 1
@@ -535,6 +566,10 @@ class Run:
         at = self.model.best()
         if self.v1 and at.text[at.caret:at.caret + 1] > b"~":
             return  # v1 draws no caret on some characters
+        here = at.text[at.caret:at.caret + 2]
+        if not self.v1 and here[:1] != b"\n" and here != b"\r\n" and (here[:1] < b" " and here[:1] != b"\t"
+                                                                     or here[:1] >= b"\x7f"):
+            return  # known: v2 fills no block on what it shows as "?"
         if self.v1 and self.case["file"] in ("nul", "invalid"):
             return
         read = self.screen.read
@@ -546,6 +581,7 @@ class Run:
 
     def probe(self):
         """Types a marker where the caret is, saves, and lets the model find it."""
+        self._drain()
         self.probes += 1
         marker = f"zq{self.probes}j"
         texts = [s.text for s in self.model.states]
@@ -753,7 +789,7 @@ def main():
                "end": time.monotonic() + args.seconds}
     if args.action != "run":
         target = target_for(args.role, args.exe)
-        server = Server(SCRATCH / f"w{os.getpid()}")
+        server = Server(SCRATCH / f"w{os.getpid()}", offset=os.getpid() * 7 % 60)
         status = 0
         try:
             calibrate(server, target, sanitized=args.sanitized)

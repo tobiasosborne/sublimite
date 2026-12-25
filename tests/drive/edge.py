@@ -78,7 +78,10 @@ def big_line(editor):
         note.append(f"{name} {(answer(editor, act) or -1) * 1000:.0f} ms")
     editor.settle(timeout=10)
     editor.key("ctrl+s")
-    return wait_file(path, b"head\nY" + data[5:-6] + b"X\ntail\n", 30), note
+    wrong = wait_file(path, b"head\nY" + data[5:-6] + b"X\ntail\n", 5)
+    if wrong:
+        wrong = f"End typed at byte {path.read_bytes().find(b'X')}; {wrong}"
+    return wrong, note
 
 
 def key_storm(editor):
