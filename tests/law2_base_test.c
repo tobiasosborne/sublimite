@@ -14,13 +14,15 @@ static bool test_guard_active(void)
     void *(*volatile allocate)(size_t) = malloc;
     base_malloc_guard_begin();
     void *p = allocate(1);
-    size_t count = base_malloc_guard_end();
+    size_t other;
+    size_t count = base_malloc_guard_end(&other);
     bool allocated = p != NULL;
     free(p);
 
     bool active = base_malloc_guard_active();
-    printf("guard positive control: active=%d count=%zu\n", (int)active, count);
-    return active && allocated && count > 0;
+    printf("guard positive control: active=%d count=%zu other=%zu\n",
+           (int)active, count, other);
+    return active && allocated && count == 1 && other == 0;
 }
 
 static bool test_allocator_window(void)
@@ -54,18 +56,22 @@ static bool test_allocator_window(void)
     base_pool_put(&pool, b);
     base_pool_put(&pool, a);
     ASSERT(pool.live == 0);
-    size_t count = base_malloc_guard_end();
+    size_t other;
+    size_t count = base_malloc_guard_end(&other);
 
     base_arena_free(&arena);
     base_pool_free(&pool);
     bool active = base_malloc_guard_active();
-    printf("arena/pool Law-2 window: active=%d count=%zu\n", (int)active, count);
+    printf("arena/pool Law-2 window: active=%d count=%zu other=%zu\n",
+           (int)active, count, other);
     return active && count == 0;
 }
 
 typedef struct guard_probe {
+    size_t calls;
+    _Atomic unsigned ready;
     _Atomic bool run;
-    _Atomic bool done;
+    _Atomic unsigned done;
 } guard_probe;
 
 static void allocate_byte(void)
@@ -79,47 +85,84 @@ static void allocate_byte(void)
 static void probe_worker(void *arg)
 {
     guard_probe *probe = arg;
+    atomic_fetch_add(&probe->ready, 1);
     while (!atomic_load(&probe->run)) (void)sched_yield();
-    allocate_byte();
-    atomic_store(&probe->done, true);
+    for (size_t i = 0; i < probe->calls; i++) allocate_byte();
+    atomic_fetch_add(&probe->done, 1);
 }
 
-static size_t guard_worker_window(void)
+static bool test_guard_worker(bool start_inside)
 {
-    guard_probe probe = {0};
+    guard_probe probe = {.calls = 1};
     os_thread worker;
-    ASSERT(os_thread_start(&worker, probe_worker, &probe) == OS_OK);
+    if (!start_inside) {
+        ASSERT(os_thread_start(&worker, probe_worker, &probe) == OS_OK);
+        while (atomic_load(&probe.ready) != 1) (void)sched_yield();
+    }
 
     base_malloc_guard_begin();
-    allocate_byte();
-    allocate_byte();
+    if (start_inside) ASSERT(os_thread_start(&worker, probe_worker, &probe) == OS_OK);
     atomic_store(&probe.run, true);
-    while (!atomic_load(&probe.done)) (void)sched_yield();
-    size_t count = base_malloc_guard_end();
+    while (atomic_load(&probe.done) != 1) (void)sched_yield();
+    size_t other;
+    size_t count = base_malloc_guard_end(&other);
     ASSERT(os_thread_join(&worker) == OS_OK);
-    return count;
+
+    bool active = base_malloc_guard_active();
+    printf("guard worker started %s window: active=%d count=%zu other=%zu\n",
+           start_inside ? "inside" : "before", (int)active, count, other);
+    return active && count == 0 && other == probe.calls;
+}
+
+/* The existing OS contention probe repeats its operations 1000 times. */
+enum { CONTENTION_STEPS = 1000 };
+
+static bool test_guard_concurrent(void)
+{
+    guard_probe probe = {.calls = CONTENTION_STEPS};
+    os_thread first, second;
+    ASSERT(os_thread_start(&first, probe_worker, &probe) == OS_OK);
+    ASSERT(os_thread_start(&second, probe_worker, &probe) == OS_OK);
+    while (atomic_load(&probe.ready) != 2) (void)sched_yield();
+
+    base_malloc_guard_begin();
+    atomic_store(&probe.run, true);
+    for (size_t i = 0; i < probe.calls; i++) allocate_byte();
+    while (atomic_load(&probe.done) != 2) (void)sched_yield();
+    size_t other;
+    size_t count = base_malloc_guard_end(&other);
+    ASSERT(os_thread_join(&first) == OS_OK);
+    ASSERT(os_thread_join(&second) == OS_OK);
+
+    bool active = base_malloc_guard_active();
+    printf("guard concurrent owner and two workers: active=%d count=%zu other=%zu\n",
+           (int)active, count, other);
+    return active && count == probe.calls && other == 2 * probe.calls;
 }
 
 static bool test_guard_allocators(void)
 {
-    size_t across_threads = guard_worker_window();
-
-    base_malloc_guard_begin();
-    allocate_byte();
     void *(*volatile allocate)(size_t, size_t) = calloc;
     void *(*volatile resize)(void *, size_t) = realloc;
+    size_t calloc_other, realloc_other;
+
+    base_malloc_guard_begin();
     void *p = allocate(1, 1);
+    size_t calloc_count = base_malloc_guard_end(&calloc_other);
     ASSERT(p != NULL);
+
     /* A larger request exercises realloc separately from the calloc. */
+    base_malloc_guard_begin();
     p = resize(p, 2);
+    size_t realloc_count = base_malloc_guard_end(&realloc_other);
     ASSERT(p != NULL);
-    size_t allocators = base_malloc_guard_end();
     free(p);
 
     bool active = base_malloc_guard_active();
-    printf("guard allocators: active=%d across_threads=%zu malloc_calloc_realloc=%zu\n",
-           (int)active, across_threads, allocators);
-    return active && across_threads == 3 && allocators == 3;
+    printf("guard calloc: active=%d count=%zu other=%zu\n", (int)active, calloc_count, calloc_other);
+    printf("guard realloc: active=%d count=%zu other=%zu\n", (int)active, realloc_count, realloc_other);
+    return active && calloc_count == 1 && calloc_other == 0 &&
+           realloc_count == 1 && realloc_other == 0;
 }
 
 typedef struct os_probe {
@@ -186,7 +229,7 @@ static bool test_os_window(void)
     os_cond_signal(&cold_cond);
     os_cond_broadcast(&cold_cond);
     os_once_run(&cold_once, once_body);
-    for (uint64_t i = 0; i < 1000; i++) {
+    for (uint64_t i = 0; i < CONTENTION_STEPS; i++) {
         clock_sum += os_now_ns() + os_thread_self();
         os_mutex_lock(&probe.mutex);
         os_cond_signal(&probe.cond);
@@ -204,7 +247,8 @@ static bool test_os_window(void)
         ASSERT(os_file_pread(&file, back, sizeof back, off, &n) == OS_OK);
         ASSERT(n == sizeof back && memcmp(record, back, n) == 0);
     }
-    size_t count = base_malloc_guard_end();
+    size_t other;
+    size_t count = base_malloc_guard_end(&other);
 
     os_mutex_lock(&probe.mutex);
     atomic_store(&probe.stop, true);
@@ -221,7 +265,7 @@ static bool test_os_window(void)
     os_mutex_destroy(&probe.mutex);
 
     bool active = base_malloc_guard_active();
-    printf("OS Law-2 window: active=%d count=%zu\n", (int)active, count);
+    printf("OS Law-2 window: active=%d count=%zu other=%zu\n", (int)active, count, other);
     return active && count == 0;
 }
 
@@ -231,14 +275,15 @@ int main(void)
     alarm(120);
     bool proven = test_guard_active();
     bool clean = test_allocator_window();
-    if (!proven || !clean) {
-        fputs("law2_base_test: FAIL (requires a live counting guard and a clean window)\n",
-              stderr);
-        return EXIT_FAILURE;
-    }
+    bool before = test_guard_worker(false);
+    bool inside = test_guard_worker(true);
+    bool concurrent = test_guard_concurrent();
     bool allocators = test_guard_allocators();
     bool os_clean = test_os_window();
-    if (!allocators || !os_clean) return EXIT_FAILURE;
+    if (!proven || !clean || !before || !inside || !concurrent || !allocators || !os_clean) {
+        fputs("law2_base_test: FAIL\n", stderr);
+        return EXIT_FAILURE;
+    }
     puts("law2_base_test: PASS");
     return EXIT_SUCCESS;
 }

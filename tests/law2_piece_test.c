@@ -57,10 +57,11 @@ int main(void)
                    piece_length(v) == 3 && piece_lines_before(v, 3, &count) && count == 1 &&
                    piece_byte_at(v, 2) == letter;
     piece_snapshot_release(now);
-    size_t allocations = base_malloc_guard_end();
+    size_t other;
+    size_t allocations = base_malloc_guard_end(&other);
 
     bool active = base_malloc_guard_active();
-    printf("piece Law-2 window (G): active=%d count=%zu\n", (int)active, allocations);
+    printf("piece Law-2 window (G): active=%d count=%zu other=%zu\n", (int)active, allocations, other);
     piece_close(t);
     piece_reserve_destroy(r);
     return !active || allocations != 0 || !isolated || !regrown;

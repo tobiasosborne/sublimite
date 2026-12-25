@@ -142,3 +142,13 @@ plat_native_ready_fd   wave2-plat-spec # Borrow Wayland presentation readiness.
 plat_native_poll       wave2-plat-spec # Consume Wayland presentation feedback.
 plat_native_cancel     wave2-plat-spec # Retire a named Wayland flight.
 plat_native_unbind     wave2-plat-spec # Release a native presentation lease.
+
+# Wave 2 layout publication and hit testing.
+layout_begin wave2-viewport-layout-spec # Bind an immutable text and intent.
+layout_cancel wave2-viewport-layout-spec # Discard private layout work.
+layout_close wave2-viewport-layout-spec # Retire read leases and the publication.
+layout_hit_at wave2-viewport-layout-spec # Invert an accepted picture's cells.
+layout_open wave2-viewport-layout-spec # Prepay stages, directories and cells.
+layout_present wave2-viewport-layout-spec # Install a matching picture.
+layout_row_at wave2-viewport-layout-spec # Borrow a certified row for paint.
+layout_step wave2-viewport-layout-spec # Advance an intent using shared credits.

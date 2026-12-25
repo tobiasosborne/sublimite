@@ -64,9 +64,11 @@ int main(void)
     ASSERT(file_prefix(&f, &plen) != NULL && plen == 12);
     piece_snapshot_release(s); /* the retain */
     piece_snapshot_release(s); /* the take (a cache hit on warm) */
-    size_t allocated = base_malloc_guard_end();
-    ASSERT(base_malloc_guard_active());
-    ASSERT(allocated == 0);
+    size_t other;
+    size_t allocated = base_malloc_guard_end(&other);
+    bool active = base_malloc_guard_active();
+    printf("file Law-2 window: active=%d count=%zu other=%zu\n", (int)active, allocated, other);
+    ASSERT(active && allocated == 0);
 
     piece_snapshot_release(warm);
     piece_close(t);

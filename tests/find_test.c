@@ -95,7 +95,7 @@ static int snapshot_cases(void)
     CHECK(r.total==2 && r.offsets[0]==0 && r.offsets[1]==3);
     find_match literal;
     CHECK(find_literal_next(&s,(const uint8_t *)"abc",3, (find_literal_options){0},1,NULL,&literal)==FIND_OK && literal.matched && literal.whole.start==3 && literal.whole.end==6);
-    CHECK(base_malloc_guard_end()==0);
+    CHECK(base_malloc_guard_end(NULL)==0);
     base_arena arena; CHECK(base_arena_init(&arena,1024*1024)==0);
     void *mem=base_arena_alloc(&arena,find_regex_bytes(),_Alignof(max_align_t)); find_regex *re=NULL;
     CHECK(find_fixture_compile(mem,find_regex_bytes(),(const uint8_t *)"(a)(bc)",7,&re,NULL)==FIND_OK);
@@ -105,7 +105,7 @@ static int snapshot_cases(void)
     find_match m; CHECK(find_regex_captures(&s,re,3,scratch,find_regex_scratch_bytes(re),NULL,&m)==FIND_OK);
     CHECK(m.matched && m.whole.end==6 && m.captures[1].start==4 && m.captures[1].end==6);
     CHECK(find_fixture_regex_next(&s,re,1,scratch,find_regex_scratch_bytes(re),NULL,&m)==FIND_OK && m.matched && m.whole.start==3 && m.whole.end==6);
-    CHECK(base_malloc_guard_end()==0);
+    CHECK(base_malloc_guard_end(NULL)==0);
     piece_snapshot_release(snap); piece_reserve_destroy(reserve); base_arena_free(&arena); return 0;
 }
 
@@ -188,7 +188,7 @@ static int regex_contract(void)
     CHECK(find_fixture_compile(mem,find_regex_bytes(),(const uint8_t *)many,strlen(many),&re,NULL)==FIND_ERR_LIMIT);
     base_malloc_guard_begin();
     find_code compile_code=find_fixture_compile(mem,find_regex_bytes(),(const uint8_t *)"a",1,&re,NULL);
-    size_t compile_allocations=base_malloc_guard_end();
+    size_t compile_allocations=base_malloc_guard_end(NULL);
     CHECK(compile_code==FIND_OK && compile_allocations==0);
     CHECK(find_regex_bytes()>0 && find_regex_bytes()<=FIND_MAX_PROGRAM_BYTES && find_regex_scratch_bytes(NULL)==0);
     struct cap { const char *p,*text; uint64_t end,a0,b0,a1,b1; size_t groups; } caps[]={
@@ -246,14 +246,14 @@ static int regex_contract(void)
     CHECK(find_fixture_compile(mem,find_regex_bytes(),NULL,0,&re,NULL)==FIND_OK);
     base_malloc_guard_begin();
     find_code code=find_fixture_regex(&s,re,scratch,sn,NULL,&r);
-    size_t allocations=base_malloc_guard_end();
+    size_t allocations=base_malloc_guard_end(NULL);
     CHECK(code==FIND_OK && r.total==6001 && r.stored==FIND_FIXTURE_OFFSETS && r.offsets[4095]==4095 && allocations==0);
     CHECK(find_fixture_regex_next(&s,re,6000,scratch,sn,NULL,&m)==FIND_OK && m.matched && m.whole.end==6000);
     atomic_bool stop; atomic_init(&stop,true); find_control ctl={0}; ctl.cancel=&stop;
     CHECK(find_fixture_regex(&s,re,scratch,sn,&ctl,&r)==FIND_CANCELLED && r.total==0);
     CHECK(find_regex_captures(&s,re,0,scratch,sn,&ctl,&m)==FIND_CANCELLED && !m.matched && m.groups==0);
     CHECK(find_fixture_regex_next(&s,re,0,scratch,sn,&ctl,&m)==FIND_CANCELLED);
-    base_malloc_guard_begin(); code=find_fixture_literal(&s,(const uint8_t *)"x",1, (find_literal_options){0},NULL,&r); allocations=base_malloc_guard_end();
+    base_malloc_guard_begin(); code=find_fixture_literal(&s,(const uint8_t *)"x",1, (find_literal_options){0},NULL,&r); allocations=base_malloc_guard_end(NULL);
     CHECK(code==FIND_OK && allocations==0);
     base_arena_free(&a); return 0;
 }

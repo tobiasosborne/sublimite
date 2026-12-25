@@ -171,6 +171,10 @@ code point whose Emoji_Presentation is No (❤ and ‼ among them), and the test
 not from a hand list. If v1 at the pin sends bare ❤ or ‼ to the emoji font, that is a v1 rendering difference to
 record, not a behaviour to carry.
 
+Erratum (coordinator, 2026-12-25; evidence docs/decisions/v2-4tr.1.md). "Width 1" cannot hold for the whole set. Twelve
+code points with Emoji_Presentation = No, U+3030 WAVY DASH among them, are East Asian Wide, and L1 gives them width 2 as
+Unicode does. Cell width always comes from L1. The rule on the font stands: bare, they are drawn from the text font.
+
 ## A17. Wave 3 acceptance line for session restore and tabs: opening or restoring N tabs is O(N) total
 
 From R4 (v2-he7.17, docs/decisions/v2-he7.17.md, measured (M) [AC, load 0.67]): v1's per-open handoff cost grows

@@ -13,11 +13,12 @@ static bool guard_proven(void)
     void *(*volatile allocate)(size_t) = malloc;
     base_malloc_guard_begin();
     void *p = allocate(1);
-    size_t count = base_malloc_guard_end();
+    size_t other;
+    size_t count = base_malloc_guard_end(&other);
     bool active = base_malloc_guard_active();
     bool allocated = p != NULL;
     free(p);
-    printf("work guard positive control: active=%d count=%zu\n", (int)active, count);
+    printf("work guard positive control: active=%d count=%zu other=%zu\n", (int)active, count, other);
     return active && allocated && count == 1;
 }
 
@@ -119,11 +120,13 @@ int main(void)
     }
     work_cancel(&pool, blocked);
     finish(&pool, blocked);
-    size_t count = base_malloc_guard_end();
+    size_t other;
+    size_t count = base_malloc_guard_end(&other);
     work_pool_shutdown(&pool);
 
     bool active = base_malloc_guard_active();
-    printf("work submit/cancel/drain/reuse Law-2 window: active=%d count=%zu\n", (int)active, count);
+    printf("work submit/cancel/drain/reuse Law-2 window: active=%d count=%zu other=%zu\n",
+           (int)active, count, other);
     if (!active || count != 0) return EXIT_FAILURE;
     puts("law2_work_test: PASS");
     return EXIT_SUCCESS;
