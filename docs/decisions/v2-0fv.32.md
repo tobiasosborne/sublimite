@@ -57,8 +57,25 @@ is no separate list of obligations.
 at every other moment the UI does. savectl's own jobs send no message, so none can be lost, repeated or late, and a full
 mailbox cannot hold a save. `savectl_receive` routes only the acquisition of a reload, after comparing slot and epoch.
 
-**F5 (v2-4xk).** WRITING validates `file_temp.source`, which prepare took from the snapshot's own backing. The controller
-has no path to a `struct file`, so it cannot acquire a newer one.
+**F5 (v2-4xk) and A38 (d).** WRITING validates `file_temp.source`, which prepare took from the snapshot's own backing. The
+controller has no path to a `struct file`, so it cannot acquire a newer one. That look is for a save over the own name
+only: a Save As renames a temp that was proved when it was written, and adoption looks at the source and has the ordinary
+check report it. Every save validates the source before the first byte as well (A38 e).
+
+**Close.** What a stopped operation needs from the user, a closing controller cannot ask for. `waived` names what then falls
+away: a look that failed, and a protection that its own source denies, in IDLE_CHANGED always and with an open token only
+under A38 (c): the user's word through `savectl_discard`, and `renamed == NOT_RENAMED`. That is set at admission, and by
+publish or recovery when they prove it. A restart starts from PERHAPS_RENAMED; only the displaced file, still in its place,
+changes that. CANCELLED then names no checkpoint, and the reader finds a complete terminal that protects nothing.
+
+**What a cancelled Save As leaves (A38 a).** `at_peace` reads the look at the names: if the destination alone is another
+program's, the record says PRIOR_TARGET or UNTITLED and the buffer rests in IDLE_CLEAN with SAVE_FAILED, CHANGED and
+OS_E_EXIST. The conflict checkpoint is still taken first: before that look nobody knows that the own file is untouched. An
+own name that could not be seen ends the same way, with a check owed, which bars a save over it.
+
+**A deleted file (A38 b).** The look says GONE, apart from DIFFERS, and GONE forgets the saved ID also of an unmodified
+buffer. In IDLE_CHANGED a hint asks only that question, and only while there is a saved ID to lose. A reload that fails or
+is superseded counts as a hint, because it had answered one.
 
 **Barriers.** Every `journal_sync` of a save names its cutoff (A37). A LIMIT before PREPARED fails the save with the disk
 untouched. A LIMIT on the conflict checkpoint's own barrier with an open token goes on: CANCELLED lies behind that COMMIT,
@@ -68,7 +85,7 @@ and its barrier is always funded. A barrier counts only when DURABLE, in the rec
 submitted it. The first version relied on the job between two records and was wrong; `s_fast_worker` holds it now.
 
 **Memory.** The object is one arena; a reload's `struct file` is its own reservation, `sizeof(struct file)` rounded up to
-`os_page_size()`. Whoever takes a reload calls `file_close_finish` and then `os_vm_release` with that extent.
+`os_page_size()`. Whoever takes a reload gives it back through `savectl_release_source`, which alone knows that extent.
 
 **Rejected.** Messages from the jobs with a sequence check: the handle already answers the only question. A second
 "cleanup" slot: every clean-up is an operation, and a queue of one is enough because each phase owes one effect at a time.
@@ -85,6 +102,8 @@ comparison. The names in section 1 have the prefix `s_` there (`s_dirsync_retry`
 | T1 to T5, T5 in four variants | `s_t1_` ... `s_t5_*`, `s_possible_finished_saves`, `t_absent_records` |
 | two at once; delayed, repeated, stale messages; a slot reused | `s_two_controllers`, `s_messages`, `s_custody_handovers` |
 | close at every phase; destroy BUSY; holds balanced | `s_close_each_phase`; `rig_stop` after every scenario |
+| close after every turn | `close_after_every_turn`: save, Save As, check, reload and a BUSY checkpoint x copy or mapped x nobody, replaced, written in place, deleted, directory unreadable x before the start or just before the close |
+| A38 (a) to (e) | `s_save_as`, `s_deleted`, `s_discard` and `s_restarts`, `s_save_as_source`, `s_save_as_unseen` |
 | hand-overs of the temp | `s_custody_handovers`, `s_mapped_lease`, `t_full_mailbox` |
 | A37 refusals | `t_full_image` in both suites, `t_refusals`, `t_barriers` |
 | Law 2 | `tests/law2_savectl_test.c`, on the writer |
@@ -132,28 +151,63 @@ means that each suite stopped at the named scenario.
 | a reload survives an edit | both, reload; fuzzer |
 | a restart cancels without looking for an installed file | both, restarts |
 | an absent PREPARED is cancelled | double, absent records |
-| two records in one turn | double, fast worker |
+| two records in one turn | double, fast worker, mapped lease |
+
+The fix round, each new or changed scenario first run alone on the controller as reviewed (8c2a0183), on both journals:
+
+| Scenario | On the reviewed controller |
+|---|---|
+| `close_after_every_turn` | red: the token of a closed buffer never ends |
+| `s_discard` | red: CANCELLED is never written |
+| `s_save_as` (a) | red: IDLE_CHANGED, CANCELLED, no OS_E_EXIST |
+| `s_deleted` (b) | red: the saved ID survives the deletion |
+| `s_save_as_source` (d) | red: the second look refuses the rename |
+| `s_save_as_unseen` (e) | red: FILE_IO at admission |
+| `s_reload` | red: BUSY without memory |
+| `savectl_writer_test` under tsan, before the rig asked the handles | red in 4 of 4 runs; 0 of 8 after |
+
+Its tests for faults that had survived, and one fault for every condition of A38. All are red in both suites:
+
+| Fault | Red in |
+|---|---|
+| Keep on an unmodified buffer leaves it clean | keep of an unmodified buffer |
+| Keep ignores a change during its checkpoint | keep of an unmodified buffer |
+| Keep ignores a stale source | keep with a source that changes |
+| a failed Keep does not renew the protection | keep |
+| CANCELLED claims a saved association for a changed file | CANCELLED for a changed file |
+| adoption accepts a look that failed | adoption sees nothing |
+| FINISHED without the look before it | the look before FINISHED |
+| a hint during a check is lost | a hint during a check |
+| a stopped look, or a stopped idle protection, outlives the close | close after every turn; source changed while the copy is written |
+| a waived operation is not runnable | close after a failed look; discard |
+| (a) ends IDLE_CHANGED; or IDLE_CLEAN although the own file changed; or without OS_E_EXIST | save as; own name unseen, taken |
+| (b) deleted counts as changed; no check in IDLE_CHANGED; a failed reload swallows the change | deleted, in three variants |
+| (c) a close alone counts as the word | discard before the rename |
+| (c) the word counts whatever the rename did | discard after the rename |
+| (c) a restart counts as not renamed; an absent prior file proves it | restart, discard |
+| (d) Save As looks at the source again; a later change is not reported | source changed after the copy was validated |
+| (e) the source is not validated before the first byte | own name unseen, stale source |
+| (e) an unseen own name blocks the cancel; its saved ID is claimed; the look is no longer owed | own name unseen, four variants |
 
 Taking the conflict out of `land_publish` alone stays green: OP_VERIFY reads the same name again and finds it.
 
 ## 5. Questions on signed text
 
-1. **Our own file, untouched, ends IDLE_CHANGED.** Save As to a name that somebody creates before the rename goes through
-   RECOVERY_PENDING_CHANGED, and the table ends that in IDLE_CHANGED. The buffer's own file never changed, yet the user is
-   asked Keep or reload about it. Implemented as signed. Proposal: IDLE_CLEAN when only a foreign destination changed.
-2. **An idle conflict and the saved ID.** The spec marks the association unknown "if lost", and A28 wants a silent reload
-   of an unmodified text; edit.h forgets the bookmark. Implemented: a buffer still equal to its saved text stays clean.
-3. **A stale mapped source under an open token.** The conflict checkpoint can then never be true, so the token, the claim
-   and destroy stay BUSY until the host has text of its own (`s_custody_source`). There is no signed way out for a host
-   that cannot salvage. EDIT-INTEGRATION or L5 needs one.
-4. **`savectl_take_reload` hands over a `struct file` without saying how its storage is freed.** Section 2 has the rule.
-5. **No answer for memory in `savectl_reload`.** The signed list has BUSY, CLOSED, SOURCE and FILE_IO. It answers BUSY and
-   puts NOMEM in the model.
-6. **A capture that must WAIT** answers BUSY with origin JOURNAL. The host has to keep the save at its queue head and ask
-   again; nothing in the model tells this BUSY from "a save is running" except the failure's service code.
-7. **2b-2 must return the pending cutoff in the state PREPARED**, also when the image held the declaration already: the
+Answered by the advisor as A38 and built: Save As onto a taken name (a), the saved ID after a deletion (b), a stale source
+under an open token (c), the look before a Save As's rename (d), Save As while the own name cannot be seen (e). Answered in
+`savectl.h` by this round: who frees a taken reload, NOMEM from `savectl_reload`, a capture that must WAIT.
+
+Open:
+
+1. **journal.h on CANCELLED.** It says the record follows "an independently usable current representation", and that zero
+   means "the prior representation still serves". Under A38 (c) neither is so. The record's layout and the reader need no
+   change (`cancel_protects_nothing` runs the reader on the image); the sentence needs the exception. Not this bead's file.
+2. **What A38 (c) leaves.** After a rename, or with its outcome unknown, a stale source still holds the token, the claim and
+   destroy until the host has text that does not read that source. It takes a mapped source that somebody changes in place
+   in the same moment (`s_discard`, second half). EDIT-INTEGRATION has to make that text.
+3. **2b-2 must return the pending cutoff in the state PREPARED**, also when the image held the declaration already: the
    controller appends the declaration again, and the writer asserts that order.
-8. **The tick that lands a reload builds the tree on the UI thread** (`file_open_tree`; piece's reserve is UI-only).
+4. **The tick that lands a reload builds the tree on the UI thread** (`file_open_tree`; piece's reserve is UI-only).
    Section 6 has its time. It is the open path's cost, not a save's.
 
 ## 6. Bench

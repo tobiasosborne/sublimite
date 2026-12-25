@@ -10,7 +10,8 @@
  *   - clean means the saved version is the live one;
  *   - an action out of turn gives the signed answer and changes nothing;
  *   - a reload is taken only when no edit and no hint came after it;
- *   - a token is released once, and all are at rest.
+ *   - a token is released once, and all are at rest;
+ *   - after a hint that could look, a deleted file leaves no saved version.
  * At the end every hold is given back; the journal double stops the process on
  * a second terminal, a lost credit or a leaked request. */
 #include "../tests/support/savectl_scenarios.h"
@@ -192,6 +193,23 @@ static void foreign(side *s, int k, uint8_t how)
     take_name(n, word, s->accepting);
 }
 
+/* A controller at rest that can look finds out at once that its file is gone. */
+static void hint(side *s)
+{
+    savectl_model m = model(&s->b);
+    const file_expectation *e = savectl_target_identity(s->b.s);
+    bool looks = m.phase == SAVECTL_IDLE_CLEAN && m.closing == SAVECTL_OPEN &&
+                 !savectl_runnable(s->b.s) && !rig_jobs(&R) && atomic_load(&fault_stat_path) == 0 &&
+                 atomic_load(&fault_submit) == 0 && e != NULL && e->presence == FILE_PRESENT &&
+                 access(s->b.path, F_OK) != 0;
+    savectl_file_event(s->b.s);
+    s->news++;
+    if (!looks) return;
+    pump(&R);
+    m = model(&s->b);
+    NEED(m.phase == SAVECTL_IDLE_CHANGED && m.saved_id == 0 && m.dirty);
+}
+
 /* An action whose signed answer is a refusal changes nothing. */
 static void user(side *s, action what, uint8_t arg)
 {
@@ -306,8 +324,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         case 7: if ((arg & 3) == 0) user(s, A_REBASE, (uint8_t)(arg >> 2)); break;
         case 8: foreign(s, arg >> 7 ? 1 - s->bound : s->bound, arg); break;
         case 9:
-            savectl_file_event(s->b.s);
-            s->news++;
+            hint(s);
             break;
         case 10: /* a foreign rename right behind ours */
             if (armed < 0) {
@@ -328,6 +345,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         case 13: savectl_tick(s->b.s); break;
         case 14:
             if ((arg & 7) == 0) savectl_close_begin(s->b.s);
+            if ((arg & 7) == 2) savectl_discard(s->b.s);
             if ((arg & 7) == 1 && model(&s->b).closing == SAVECTL_CLOSE_PENDING) {
                 int i = (int)(s - sides);
                 heal();

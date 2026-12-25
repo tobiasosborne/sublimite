@@ -703,6 +703,7 @@ static inline void s_discard(void)
         CHECK(a.releases == 1 && wrote(&r).cancelled == 0);
         savectl_discard(a.s);
         savectl_discard(a.s); /* idempotent */
+        CHECK(savectl_runnable(a.s));
         pump(&r);
         CHECK(savectl_resolve(a.s) == SAVECTL_OK);
         pump(&r);
@@ -1397,13 +1398,29 @@ static inline void s_looks(void)
 {
     TEST("a hint during a check");
     buf_open(&r, 0, &a, "look.txt", "disk", false);
+    hold_worker(&r); /* the check cannot land in the tick that submits it */
     savectl_file_event(a.s);
     savectl_tick(a.s);
+    release_worker(&r);
     while (rig_jobs(&r)) os_sleep_ns(20000); /* it has looked, and nobody knows yet */
     replace_file(a.path, "foreign");
     savectl_file_event(a.s);
     pump(&r);
     expect(&a, SAVECTL_IDLE_CHANGED, SAVECTL_NO_SAVE, SAVECTL_CHANGED, false);
+    buf_close(&r, 0);
+    rig_stop(&r);
+
+    AGAIN("close after a failed look");
+    buf_open(&r, 0, &a, "look.txt", "disk", false);
+    atomic_store(&fault_stat_path, 1);
+    savectl_file_event(a.s);
+    pump(&r);
+    CHECK(!savectl_runnable(a.s));
+    savectl_close_begin(a.s);
+    CHECK(savectl_runnable(a.s)); /* the host's next turn, not a new event, ends it */
+    pump(&r);
+    CHECK(savectl_destroy(a.s) == SAVECTL_OK);
+    a.s = NULL;
     buf_close(&r, 0);
     rig_stop(&r);
 
@@ -1465,9 +1482,10 @@ static inline void s_looks(void)
 /* A38 (e): the own name cannot be looked at, and the text can go elsewhere. */
 static inline void s_save_as_unseen(void)
 {
-    for (int i = 0; i < 4; i++) {
-        static const char *const how[] = {"own name unseen", "own name unseen, stale source",
-                                          "own name unseen, cancelled", "own name unseen, taken"};
+    for (int i = 0; i < 6; i++) {
+        static const char *const how[] = {
+            "own name unseen", "own name unseen, stale source", "own name unseen, cancelled",
+            "own name unseen, taken", "own name unseen, no temp", "own name unseen later, taken"};
         TEST(how[i]);
         char dir[OS_PATH_MAX], other[OS_PATH_MAX];
         CHECK(snprintf(dir, sizeof dir, "%s/own", r.dir) > 0 && mkdir(dir, 0700) == 0);
@@ -1475,18 +1493,22 @@ static inline void s_save_as_unseen(void)
         buf_open(&r, 0, &a, "own/file.txt", "mapped original bytes", true);
         type(&a, "x ");
         if (i == 1) write_file_in_place(a.path, "MAPPED");
-        CHECK(chmod(dir, 0) == 0);
-        savectl_file_event(a.s);
-        pump(&r);
-        expect(&a, SAVECTL_IDLE_CLEAN, SAVECTL_NO_SAVE, SAVECTL_FILE_IO, true);
-        CHECK(save(&a) == SAVECTL_FILE_IO); /* over the own name: not before it is seen */
-        pump(&r);
+        if (i != 5) {
+            CHECK(chmod(dir, 0) == 0);
+            savectl_file_event(a.s);
+            pump(&r);
+            expect(&a, SAVECTL_IDLE_CLEAN, SAVECTL_NO_SAVE, SAVECTL_FILE_IO, true);
+            CHECK(save(&a) == SAVECTL_FILE_IO); /* over the own name: not before it is seen */
+            pump(&r);
+        }
         if (i == 2) { a.fence_after = 1; a.fence_answer = SAVECTL_LIMIT; }
-        if (i == 3) foreign_at(FILE_STEP_FSYNCED, other, "theirs");
+        if (i == 3 || i == 5) foreign_at(FILE_STEP_FSYNCED, other, "theirs");
+        if (i == 4) atomic_store(&fault_file_sync, 1);
         gate_at(FILE_STEP_TEMP_CREATED);
         CHECK(save_as(&a, other) == SAVECTL_OK);
         pump(&r);
         CHECK((atomic_load(&gate_entered) == 0) == (i == 1)); /* stale: not one byte is copied */
+        if (i == 5) CHECK(chmod(dir, 0) == 0);
         gate_release();
         pump(&r);
         if (i == 0) {
@@ -1495,6 +1517,8 @@ static inline void s_save_as_unseen(void)
         } else if (i == 1) {
             CHECK(model(&a).outcome == SAVECTL_SAVE_FAILED && count_names(r.dir, "other.txt") == 0);
             CHECK(a.last.result == SAVECTL_PRIOR);
+        } else if (i == 4) {
+            CHECK(phase(&a) == SAVECTL_IDLE_CLEAN && model(&a).outcome == SAVECTL_SAVE_FAILED);
         } else {
             CHECK(savectl_resolve(a.s) == SAVECTL_OK);
             pump(&r);
@@ -1502,7 +1526,7 @@ static inline void s_save_as_unseen(void)
             CHECK(model(&a).outcome == (i == 2 ? SAVECTL_CANCELLED : SAVECTL_SAVE_FAILED));
             CHECK(wrote(&r).cancel.cancelled.flags == 0); /* nobody saw the saved text */
         }
-        if (i != 0) CHECK(save(&a) == SAVECTL_FILE_IO); /* still unseen */
+        if (i != 0) CHECK(save(&a) == SAVECTL_FILE_IO); /* the look is still owed */
         CHECK(chmod(dir, 0700) == 0);
         savectl_file_event(a.s);
         pump(&r);
@@ -1646,7 +1670,7 @@ static inline journal_wire_identity wire(const file_expectation *e)
     return (journal_wire_identity){t->id.volume, t->id.index[0], t->id.index[1], t->size,
                                    t->mtime_ns, t->ctime_ns};
 }
-static inline void crash(rig_t *r, buf *b, restart *k, bool renamed)
+static inline void crash(rig_t *r, buf *b, restart *k, const char *prior, bool renamed)
 {
     memset(b, 0, sizeof *b);
     memset(k, 0, sizeof *k);
@@ -1655,7 +1679,7 @@ static inline void crash(rig_t *r, buf *b, restart *k, bool renamed)
     CHECK(journal_new_owner(r->log, &b->owner) == JOURNAL_OK);
     CHECK(piece_open_copy(r->reserve, (const uint8_t *)"new text", 8, &b->tree) == PIECE_OK);
     CHECK(snprintf(b->path, sizeof b->path, "%s/crash.txt", r->dir) > 0);
-    replace_file(b->path, "old text");
+    if (prior != NULL) replace_file(b->path, prior);
     observe(b->path, &k->dest);
 
     journal_capture_info info;
@@ -1669,7 +1693,7 @@ static inline void crash(rig_t *r, buf *b, restart *k, bool renamed)
     k->save = (journal_save){.phase = JOURNAL_SAVE_PREPARED, .token = info.token};
     k->save.prepared = (struct journal_save_prepared){
         .new_key = info.new_key, .snapshot_sequence = info.position.sequence,
-        .saved_content_id = 7, .expected_presence = JOURNAL_PRESENT,
+        .saved_content_id = 7, .expected_presence = prior != NULL ? JOURNAL_PRESENT : JOURNAL_ABSENT,
         .expected = wire(&k->dest.expectation),
         .witness = {t.witness.volume, t.witness.index_low, t.witness.index_high, t.witness.size,
                     t.witness.content_crc32c},
@@ -1688,7 +1712,8 @@ static inline void crash(rig_t *r, buf *b, restart *k, bool renamed)
     file_save_outcome out;
     if (renamed) CHECK(file_temp_publish(&t, &out) == FILE_OK);
     file_temp_discard(&t);
-    k->intended = (journal_target){.binding = JOURNAL_TARGET_BOUND, .presence = JOURNAL_PRESENT,
+    k->intended = (journal_target){.binding = JOURNAL_TARGET_BOUND,
+                                   .presence = k->save.prepared.expected_presence,
                                    .expected = k->save.prepared.expected,
                                    .path = k->save.prepared.path,
                                    .path_len = k->save.prepared.path_len};
@@ -1709,7 +1734,7 @@ static inline void s_restarts(void)
 {
     restart k;
     TEST("restart, prior file");
-    crash(&r, &a, &k, false);
+    crash(&r, &a, &k, "old text", false);
     unsigned renamed = atomic_load(&renames);
     a.fence_answer = SAVECTL_BUSY; /* the reservation comes first */
     restart_with(&r, &a, &k);
@@ -1731,7 +1756,7 @@ static inline void s_restarts(void)
     rig_stop(&r);
 
     AGAIN("restart, installed file");
-    crash(&r, &a, &k, true);
+    crash(&r, &a, &k, "old text", true);
     renamed = atomic_load(&renames);
     atomic_store(&fault_dir_sync, 1); /* the barrier is owed, and can fail again */
     restart_with(&r, &a, &k);
@@ -1747,7 +1772,7 @@ static inline void s_restarts(void)
     rig_stop(&r);
 
     AGAIN("restart, foreign file");
-    crash(&r, &a, &k, true);
+    crash(&r, &a, &k, "old text", true);
     replace_file(a.path, "foreign");
     restart_with(&r, &a, &k);
     pump(&r);
@@ -1760,7 +1785,7 @@ static inline void s_restarts(void)
     rig_stop(&r);
 
     AGAIN("restart, no answer from the disk");
-    crash(&r, &a, &k, false);
+    crash(&r, &a, &k, "old text", false);
     restart_with(&r, &a, &k);
     atomic_store(&fault_stat_path, 1);
     pump(&r);
@@ -1773,6 +1798,31 @@ static inline void s_restarts(void)
     CHECK(phase(&a) == SAVECTL_IDLE_CLEAN && a.last.result == SAVECTL_PRIOR);
     buf_close(&r, 0);
     rig_stop(&r);
+
+    /* A38 (c) after a restart: only the displaced file, still in its place,
+     * proves that nothing was renamed. */
+    for (int i = 0; i < 3; i++) {
+        AGAIN(i == 0 ? "restart, discard, prior file seen"
+              : i == 1 ? "restart, discard, foreign file" : "restart, discard, nothing was there");
+        crash(&r, &a, &k, i == 2 ? NULL : "old text", i == 1);
+        if (i == 1) replace_file(a.path, "foreign");
+        a.checkpoint_answer = SAVECTL_SOURCE;
+        restart_with(&r, &a, &k);
+        pump(&r);
+        if (i != 1) {
+            CHECK(phase(&a) == SAVECTL_RECOVERY_PENDING_CLEAN);
+            replace_file(a.path, "foreign");
+            CHECK(savectl_resolve(a.s) == SAVECTL_OK);
+            pump(&r);
+        }
+        CHECK(phase(&a) == SAVECTL_RECOVERY_PENDING_CHANGED && a.releases == 0);
+        savectl_discard(a.s);
+        CHECK(buf_settle(&r, &a) == (i == 0) && a.releases == (i == 0));
+        CHECK(wrote(&r).cancelled == (i == 0) && holds(a.path, "foreign"));
+        a.checkpoint_answer = SAVECTL_OK;
+        buf_close(&r, 0);
+        rig_stop(&r);
+    }
 
     /* No open token, but the file is not the one the journal names. */
     AGAIN("restart, changed while away");
