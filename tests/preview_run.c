@@ -34,7 +34,7 @@
 
 static pid_t xvfb, editor;
 static char root[512], display[16];
-static const char *binary, *fault, *running = "start";
+static const char *binary, *fault, *displays, *running = "start";
 static xcb_connection_t *x;
 static xcb_window_t top, window;
 
@@ -449,7 +449,7 @@ static bool calibrated(void)
     return calibrate(&p) && cell.h > BUILT_IN_CELL_H;
 }
 
-/* argv after the binary; the editor sees only directories of its own. */
+/* argv after the binary; main has set its directories. */
 static void launch(const char *const *args)
 {
     window = 0;
@@ -459,12 +459,7 @@ static void launch(const char *const *args)
         const char *argv[8] = { binary };
         for (int i = 0; args[i]; i++) argv[i + 1] = args[i];
         (void)prctl(PR_SET_PDEATHSIG, SIGKILL);
-        (void)setenv("DISPLAY", display, 1);
-        (void)setenv("HOME", in_root("home"), 1);
-        (void)setenv("XDG_DATA_HOME", in_root("data"), 1);
-        (void)setenv("XDG_CONFIG_HOME", in_root("config"), 1);
-        (void)setenv("XDG_RUNTIME_DIR", in_root("run"), 1);
-        (void)unsetenv("WAYLAND_DISPLAY");
+        (void)setenv("DISPLAY", display, 1);    /* the private one, or main has ended */
         (void)setenv("LD_PRELOAD", fault, 1);
         (void)setenv("PREVIEW_RUN_FAIL_SYNC", in_root("fail-sync"), 1);
         (void)setenv("PREVIEW_RUN_HOLD_SYNC", in_root("hold-sync"), 1);
@@ -1726,12 +1721,53 @@ static void typing(void)
     trace_fmt_dump_free(&t);
 }
 
+/* What a run without a private display must not do: this server stands for
+ * the user's own. It is in the environment, first as the only one the run may
+ * have, which is taken, and then beside the private ones. No window comes
+ * here either time, and nothing goes to the directories of the environment. */
+static void private_display(void)
+{
+    static const char *const vars[] = { "XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_RUNTIME_DIR", "XDG_CACHE_HOME", "HOME" };
+    const char *theirs = in_root("theirs");
+    char self[600], own[32];
+    ssize_t n = readlink("/proc/self/exe", self, sizeof self - 1u);
+    CHECK(n > 0 && mkdir(theirs, 0700) == 0);
+    self[n] = 0;
+    (void)snprintf(own, sizeof own, "%s-%s", display, display);
+    uint32_t events = XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY;
+    CHECK(!xcb_request_check(x, xcb_change_window_attributes_checked(x, top, XCB_CW_EVENT_MASK, &events)));
+    for (int spare = 0; spare < 2; spare++) {
+        editor = fork();
+        CHECK(editor >= 0);
+        if (editor == 0) {
+            (void)prctl(PR_SET_PDEATHSIG, SIGTERM);
+            (void)setenv("DISPLAY", display, 1);
+            (void)setenv("WAYLAND_DISPLAY", "wayland-0", 1);
+            for (size_t i = 0; i < sizeof vars / sizeof *vars; i++) (void)setenv(vars[i], theirs, 1);
+            if (!spare) {
+                int null = open("/dev/null", O_WRONLY);
+                (void)dup2(null, 1);
+                (void)dup2(null, 2);
+            }
+            execl(self, self, binary, fault, spare ? displays : own, "edit_save_quit", (char *)NULL);
+            _exit(127);
+        }
+        int status = 0;
+        WAIT_FOR(!alive(&status));
+        CHECK(WIFEXITED(status) && WEXITSTATUS(status) == (spare ? 0 : 1));
+    }
+    free(xcb_get_input_focus_reply(x, xcb_get_input_focus(x), NULL));
+    for (xcb_generic_event_t *e; (e = xcb_poll_for_event(x)); free(e))
+        CHECK((e->response_type & 0x7fu) == XCB_MAPPING_NOTIFY);    /* ours, and to every client */
+    CHECK(rmdir(theirs) == 0);
+}
+
 int main(int argc, char **argv)
 {
 #define CASE(name) { #name, name, false }
 #define ALONE(name) { #name, name, true }     /* it measures: nothing runs beside it */
     static const struct { const char *name; void (*run)(void); bool alone; } cases[] = {
-        CASE(edit_save_quit), CASE(wrong_bytes), CASE(failed_sync), CASE(crash), CASE(server_hangs),
+        CASE(private_display), CASE(edit_save_quit), CASE(wrong_bytes), CASE(failed_sync), CASE(crash), CASE(server_hangs),
         CASE(early_resize), CASE(small_sizes), CASE(unseen), CASE(waiting), CASE(full_disk),
         CASE(replace_asks), CASE(write_protected), CASE(font_sizes), CASE(discard_asks), CASE(new_file), CASE(save_behind), CASE(slow_quit),
         CASE(pointing), CASE(quick_click), CASE(queued_moves), CASE(hidden_indent), CASE(failed_says), CASE(saved_twice), CASE(changed_twice), CASE(failed_twice),
@@ -1748,12 +1784,18 @@ int main(int argc, char **argv)
     (void)snprintf(b, sizeof b, argv[2][0] == '/' ? "%.0s%s" : "%s/%s", cwd, argv[2]);
     binary = a;
     fault = b;
+    displays = argv[3];
     (void)snprintf(base, sizeof base, "%s/build/preview-run", cwd);
     (void)mkdir(base, 0700);
     (void)snprintf(root, sizeof root, "%s/%d", base, (int)getpid());
     CHECK(mkdir(root, 0700) == 0);
-    static const char *const dirs[] = { "home", "data", "config", "run" };
-    for (size_t i = 0; i < sizeof dirs / sizeof *dirs; i++) CHECK(mkdir(in_root(dirs[i]), 0700) == 0);
+    /* Nothing started here, the server neither, sees the caller's display or
+     * directories. */
+    static const char *const dirs[][2] = { { "HOME", "home" }, { "XDG_DATA_HOME", "data" },
+        { "XDG_CONFIG_HOME", "config" }, { "XDG_RUNTIME_DIR", "run" }, { "XDG_CACHE_HOME", "cache" } };
+    CHECK(unsetenv("DISPLAY") == 0 && unsetenv("WAYLAND_DISPLAY") == 0 && unsetenv("WAYLAND_SOCKET") == 0);
+    for (size_t i = 0; i < sizeof dirs / sizeof *dirs; i++)
+        CHECK(mkdir(in_root(dirs[i][1]), 0700) == 0 && setenv(dirs[i][0], in_root(dirs[i][1]), 1) == 0);
 
     while (from <= to && !server_start(from)) from++;
     CHECK(from <= to);
