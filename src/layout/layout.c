@@ -1561,8 +1561,17 @@ static bool reveal_horizontal(layout *l, size_t *credit)
     uint64_t t = minimum(r.cert.end, l->answer.selection.caret);
     if (!summaries(l, d, 0, minimum(t + 1, d->end), credit))
         return false;
-    uint64_t col = d->units[at_byte(d, t)].col;
+    uint32_t i = at_byte(d, t);
+    uint64_t col = d->units[i].col, width = 1;
+    if (i < d->count && d->units[i + 1].col > col)
+        width = d->units[i + 1].col - col;
     uint64_t *origin = &l->answer.top.hscroll_cols;
+    /* Home shows the line from its first column where its target, whole,
+     * fits there. The others scroll no more than they must. */
+    if (l->input.intent.action == VIEWPORT_HOME && col + width <= l->columns) {
+        *origin = 0;
+        return true;
+    }
     if (*origin > col)
         *origin = col;
     else if (col - *origin >= l->columns)

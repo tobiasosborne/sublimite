@@ -29,6 +29,7 @@ import files
 # The key that answers a question on the status row. None ends a session at its first question, for
 # a preview without such a key.
 ANSWER = "ctrl+Return"
+READABLE = (900, 200)   # (E) shows the longest question, 71 columns (docs/decisions/v2-0fv.34.md), with room to spare
 HANG_S = 6.0        # (E) v1 only: no answer for this long is a hang; a person has given up by then
 SETTLED_S = 1.5     # (E) v1 only: a save that is still behind another one lands within this
 RESAVE_S = 0.5      # (E) v1 can take a save for a conflict; it is asked again after this
@@ -627,16 +628,25 @@ class Run:
                 self.path.chmod(0o444)
             before = self._identity()
             for n in ("the answer to an older question", f"a second {ANSWER}"):
-                self._press(ANSWER)
+                self._answer()
                 if self._identity() != before:
                     raise Failure("overwrote", f"{n} wrote over a newer fact ({what})")
             self._asks(what, accept)
         before = self._identity()
-        self._press(ANSWER)
+        self._answer()
         now = self.path.read_bytes() if self.path.exists() else b""
         if accept(now) and self._identity() == before:  # the same bytes may have been there before
             raise Failure("wrong-text", f"{ANSWER} saved nothing ({what})")
         return now
+
+    def _answer(self):
+        """ANSWER, in a window that shows the whole question: only there it counts. The size comes back."""
+        large = max(self.size[0], READABLE[0]), max(self.size[1], READABLE[1])
+        self.editor.resize(*large)
+        self.editor.idle()
+        self._press(ANSWER)
+        self.editor.resize(*self.size)
+        self.editor.idle()
 
     def _asks(self, what, accept):
         """Ctrl+S may only ask. After a mere touch it may also save: then this is True."""

@@ -59,9 +59,10 @@ file both changed and write-protected gets one question, answered once. The rule
 
 - The key that asks never answers. Ctrl+S, Ctrl+Q and the close button only ask again, however often or long they are
   pressed.
-- Only `ANSWER` in `attack.py` (Ctrl+Enter) answers, with an Enter freshly pressed after the frame with the question was
-  presented. An Enter that was down when the window got the focus never answers until it has been released. A Ctrl that
-  was down does not matter.
+- Only `ANSWER` in `attack.py` (Ctrl+Enter) answers, with an Enter freshly pressed after the frame with the whole
+  question was presented in a mapped window (`unmapped_question` and `small_question` of `make check-run`). An Enter
+  that was down when the window got the focus never answers until it has been released. A Ctrl that was down does not
+  matter.
 - The key that answers never asks. If the answered save finds a new fact (changed again, now write-protected, deleted,
   no longer a regular file), the row shows a notice, nothing is replaced, and the text stays unsaved. Ctrl+Enter
   does nothing then. Only Ctrl+S, Ctrl+Q or close asks again.
@@ -78,8 +79,8 @@ Input that has to arrive together goes into `with editor.at_once():`.
 
 ## Faults the attack steps around
 
-`_drain` in `attack.py` waits for arrow keys to be worked off, one a picture; `held_arrow` guards that. `ANSWER = None`
-ends a random session at its first question, for a preview without an answer key.
+`_drain` in `attack.py` waits for arrow keys to be worked off; `held_arrow` fails where each takes a picture of its own.
+`ANSWER = None` ends a random session at its first question, for a preview without an answer key.
 
 ## What is checked
 

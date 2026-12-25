@@ -235,15 +235,21 @@ static render_rc raster_consume(void *state, const render_packet *p)
     uint32_t top = s.view.damage.y, end = top + s.view.damage.height;
     uint32_t *pixels = r->image.addr;
     for (uint32_t y = top; y < end; ++y) {
+        if (s.view.line_frames[y] != p->id.frame) continue;
         if (atomic_load_explicit(&r->control, memory_order_relaxed) != RASTER_RUNNING) return RENDER_LOST;
         raster_draw_row(&s, y, pixels + (size_t)y * r->pitch, r->scratch, true);
     }
     xcb_connection_t *c = r->c;
     xcb_sync_reset_fence(c, r->fence);
-    if (top < end)
-        xcb_shm_put_image(c, r->pixmap, r->gc, r->pitch, r->height, 0, (uint16_t)top, r->width,
-            (uint16_t)(end - top), 0, (int16_t)top, r->target.u.x11.depth, XCB_IMAGE_FORMAT_Z_PIXMAP, 0,
-            r->segment, 0);
+    for (uint32_t y = top; y < end;) { /* one request per run of changed lines */
+        uint32_t first = y;
+        while (y < end && s.view.line_frames[y] == p->id.frame) ++y;
+        if (y > first)
+            xcb_shm_put_image(c, r->pixmap, r->gc, r->pitch, r->height, 0, (uint16_t)first, r->width,
+                (uint16_t)(y - first), 0, (int16_t)first, r->target.u.x11.depth, XCB_IMAGE_FORMAT_Z_PIXMAP, 0,
+                r->segment, 0);
+        else ++y;
+    }
     xcb_sync_trigger_fence(c, r->fence);
     xcb_present_pixmap(c, r->target.u.x11.window, r->pixmap, p->id.frame, XCB_NONE, XCB_NONE, 0, 0,
         XCB_NONE, r->fence, XCB_NONE, XCB_PRESENT_OPTION_COPY, 0, 0, 0, 0, NULL);

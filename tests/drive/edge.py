@@ -27,9 +27,6 @@ BIG = 100_000_000
 # Known faults: scenario -> (bead, words its failure must contain). The landing run (lane.py) accepts
 # these failures and no other, and is red as soon as one of them passes: then its line goes.
 EXPECTED = {
-    "held_arrow": ("v2-dvw", "one picture a key"),
-    "quick_click": ("v2-dvw", "clicks did nothing"),
-    "hidden_indent": ("v2-yah", "still scrolled sideways"),
     "big_line": ("v2-vh1", "End typed at byte"),
 }
 
