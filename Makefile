@@ -477,3 +477,9 @@ check-lints: check-tabs-exports
 .PHONY: check-tabs-exports
 check-tabs-exports: $(call libs_desc,rel) $(B)/rel/src/main.o
 	python3 -B tools/check_exports.py $(symbol_inputs) --module tabs
+
+# Cmd: L5 runs the commands and applies the edits (v2-4tr.7).
+check-lints: check-cmd-exports
+.PHONY: check-cmd-exports
+check-cmd-exports: $(call libs_desc,rel) $(B)/rel/src/main.o
+	python3 -B tools/check_exports.py $(symbol_inputs) --module cmd
