@@ -89,7 +89,7 @@ static bool font_cell_fits(const font_cell *c, const font_limits *limits)
         c->height <= SIZE_MAX / FONT_ASCII_COUNT / c->width;
 }
 
-static void markers(font_sheet *s, uint8_t *mark)
+static void markers(font_sheet *s, uint8_t *r8, font_metric *metrics, uint8_t *mark)
 {
     font_cell c = s->cell;
     size_t width = c.width, len = width * c.height;
@@ -110,6 +110,22 @@ static void markers(font_sheet *s, uint8_t *mark)
                 ink |= v != 0;
             }
         if (!ink) mark[(c.height / 2) * width + width / 2] = UINT8_MAX;
+        uint32_t left = c.width, right = 0, top = c.height, bottom = 0;
+        for (uint32_t y = 0; y < c.height; ++y) {
+            uint8_t *row = r8 + (size_t)y * s->stride + ('?' - FONT_ASCII_FIRST) * width;
+            memcpy(row, mark + y * width, width);
+            for (uint32_t x = 0; x < c.width; ++x) {
+                if (!row[x]) continue;
+                if (x < left) left = x;
+                if (x + 1 > right) right = x + 1;
+                if (y < top) top = y;
+                if (y + 1 > bottom) bottom = y + 1;
+            }
+        }
+        metrics['?' - FONT_ASCII_FIRST] = (font_metric){
+            (int32_t)c.width, (int32_t)left, (int32_t)top - (int32_t)c.ascent,
+            right - left, bottom - top
+        };
     }
     memset(mark + len, 0, 2 * len);
     for (size_t y = 0; y < c.height; ++y)
@@ -150,7 +166,7 @@ static font_rc font_sheet_make(base_arena *bank, font_family *family,
     }
     family->sheet = (font_sheet){.r8 = {r8, len}, .stride = stride,
                                  .px = px, .cell = c, .ascii_metrics = metrics};
-    markers(&family->sheet, mark);
+    markers(&family->sheet, r8, metrics, mark);
     return FONT_OK;
 }
 

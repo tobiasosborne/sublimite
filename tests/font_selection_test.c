@@ -91,11 +91,15 @@ static void blank_question(base_arena *bank)
     memcpy(copy, pinned.data, pinned.len);
     /* DejaVu Sans Mono ASCII cmap is glyph 3 at space, contiguous through
      * question mark. Preserve its mapping/advance, remove its contours. */
-    size_t gid = 3u + ('?' - ' ');
-    uint32_t loca = table(copy, "loca");
-    uint32_t at = table(copy, "glyf") + (u16(copy + table(copy, "head") + 50) ?
-        u32(copy + loca + 4 * gid) : 2 * u16(copy + loca + 2 * gid));
-    copy[at] = copy[at + 1] = 0;
+    uint32_t loca = table(copy, "loca"), glyf = table(copy, "glyf");
+    bool long_loca = u16(copy + table(copy, "head") + 50) != 0;
+    const char erase[] = "?!";
+    for (size_t i = 0; i < sizeof erase - 1; ++i) {
+        size_t gid = 3u + (size_t)(erase[i] - ' ');
+        uint32_t at = glyf + (long_loca ? u32(copy + loca + 4 * gid) :
+                                       2 * u16(copy + loca + 2 * gid));
+        copy[at] = copy[at + 1] = 0;
+    }
     char path[128]; /* Fixed prefix plus decimal pid. */
     int count = snprintf(path, sizeof path, "build/font-blank-question-%ld.ttf", (long)getpid());
     assert(count > 0 && (size_t)count < sizeof path);
@@ -116,13 +120,34 @@ static void blank_question(base_arena *bank)
     assert(rc == FONT_OK && notice.primary == FONT_OK);
     const font_sheet *s = font_ascii(out);
     assert(s->r8.data != font_bootstrap(15)->r8.data);
-    for (size_t y = 0; y < s->cell.height; ++y)
-        assert(!ink((font_bytes){s->r8.data + y * s->stride + ('?' - ' ') * s->cell.width,
-                                s->cell.width}));
-    assert(ink(s->marker_r8[0]) && ink(s->marker_r8[1]));
-    for (size_t y = 0; y < s->cell.height; ++y)
+    uint32_t x0 = s->cell.width, x1 = 0, y0 = s->cell.height, y1 = 0;
+    for (uint32_t y = 0; y < s->cell.height; ++y) {
+        const uint8_t *question = s->r8.data + y * s->stride + ('?' - ' ') * s->cell.width;
+        assert(!memcmp(question, s->marker_r8[0].data + y * s->cell.width, s->cell.width));
+        for (uint32_t x = 0; x < s->cell.width; ++x) {
+            if (!question[x]) continue;
+            if (x < x0) x0 = x;
+            if (x + 1 > x1) x1 = x + 1;
+            if (y < y0) y0 = y;
+            if (y + 1 > y1) y1 = y + 1;
+        }
         assert(!ink((font_bytes){s->marker_r8[1].data + (2 * y + 1) * s->cell.width,
                                 s->cell.width}));
+    }
+    assert(ink(s->marker_r8[0]) && ink(s->marker_r8[1]));
+    font_metric m = s->ascii_metrics['?' - ' '];
+    assert(m.advance == (int32_t)s->cell.width && m.bearing_x == (int32_t)x0 &&
+           m.bearing_y == (int32_t)y0 - (int32_t)s->cell.ascent &&
+           m.width == x1 - x0 && m.height == y1 - y0);
+
+    base_arena scratch;
+    assert(base_arena_init(&scratch, room.scratch_bytes) == 0);
+    uint8_t pixels[16 * 30]; /* One signed large cell. */
+    font_key bang = {BYTES("!\xef\xb8\x8e"), 1, FONT_TEXT};
+    assert(font_compose(&scratch, out, bang, pixels, s->cell.width, sizeof pixels) == FONT_EMPTY);
+    assert(!ink((font_bytes){pixels, (size_t)s->cell.width * s->cell.height}));
+    assert(base_arena_mark(&scratch) == 0);
+    base_arena_free(&scratch);
     puts("font_selection: changed bytes reject bake identity, blank question keeps both markers");
 }
 

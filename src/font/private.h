@@ -2,6 +2,7 @@
 #define FONT_PRIVATE_H
 
 #include "font/font.h"
+#include "font/gsub.h"
 #include "os/os.h"
 #include "../../vendor/stb_truetype.h"
 
@@ -9,7 +10,9 @@ enum { FONT_ASCII_FIRST = 0x20, FONT_ASCII_COUNT = 0x7e - 0x20 + 1 };
 
 typedef struct font_face {
     stbtt_fontinfo info;
-    font_bytes bytes, cmap, gsub;
+    font_bytes bytes, cmap;
+    font_gsub gsub;
+    bool color, emoji;
     uint32_t index;
     float scale;
 } font_face;
@@ -45,5 +48,18 @@ typedef struct font_match {
 font_rc font_match_family(font_bytes name, work_ctx *, font_match *);
 font_rc font_match_pattern(const char *pattern, font_bytes exact, work_ctx *, font_match *);
 bool font_index(font_bytes decimal, uint32_t *);
+
+typedef struct font_art {
+    const font_face *face;
+    uint32_t gid;
+} font_art;
+
+typedef struct font_plan {
+    font_art glyphs[FONT_KEY_MAX_BYTES];
+    size_t count;
+    uint32_t query;
+} font_plan;
+
+font_rc font_plan_key(const font_family *, font_key, size_t *visits, font_plan *);
 
 #endif

@@ -358,7 +358,7 @@ font_rc font_face_validate(font_face *out, font_bytes b, uint32_t index, work_ct
     uint32_t ng = rd16(maxp.data, 4), nh = rd16(hhea.data, 34), fmt = rd16(head.data, 50);
     if (!nh || nh > ng || hmtx.len < 4u * nh + 2u * (ng - nh) || fmt > 1u ||
         (glyf.data != NULL) != (loca.data != NULL)) return FONT_INVALID;
-    font_face candidate = {.bytes = b, .index = index, .gsub = sfnt_table(b, start, "GSUB")};
+    font_face candidate = {.bytes = b, .index = index};
     stbtt_fontinfo *info = &candidate.info;
     if (!cmap_validate(cmap, ng, &candidate.cmap)) return FONT_INVALID;
     /* Set only the donor fields used by the admitted primitives. In
@@ -396,6 +396,14 @@ font_rc font_face_validate(font_face *out, font_bytes b, uint32_t index, work_ct
             if (rc != FONT_OK) return rc;
         }
     }
+    (void)font_gsub_parse(&candidate.gsub, sfnt_table(b, start, "GSUB"), worker);
+    if (worker && work_should_stop(worker)) return FONT_CANCELLED;
+    candidate.color = sfnt_table(b, start, "COLR").data || sfnt_table(b, start, "CBDT").data ||
+                      sfnt_table(b, start, "sbix").data || sfnt_table(b, start, "SVG ").data;
+    /* Use the donor's monochrome emoji discovery representative for
+     * typeface eligibility, and also accept a whole-cluster substitution
+     * as evidence for that particular key. */
+    candidate.emoji = !candidate.color && font_face_glyph(&candidate, 0x1f600u) != 0;
     *out = candidate;
     return FONT_OK;
 }
