@@ -15,21 +15,18 @@
  * full, so the socket holds the rest; the number bounds only how far the
  * parent's bytes are decoded ahead. */
 #define APP_FIFO_CAP 64u
-/* (P) The widest reply without a path or text is STATE: 15 fields, of which
- * six numbers (24 B each) and nine names of at most 23 B (27 B framed) and
- * the outer frame (5 B): 392 B. 512 is the power of two above it. */
+/* (P) The widest reply without a path or text is STATE: 11 fields, of which
+ * four numbers (24 B each) and seven names of at most 23 B (27 B framed) and
+ * the outer frame (5 B): 290 B. 512 is the power of two above it. */
 #define APP_REPLY_SMALL 512u
-/* (P) The most small replies one command sends: ADMITTED, SUSPENDED and its
- * completion. */
-#define APP_REPLY_CREDITS 3u
 /* (P) Room for one whole frame while another is consumed or drained. */
 #define APP_CONN_BUFFER (2u * APP_WIRE_MAX)
 
-/* The right to answer one command. credits of small replies are prepaid;
+/* The right to answer one command, once. Room for a small reply is prepaid;
  * id 0 is no call. */
 typedef struct app_call {
     uint64_t id;
-    unsigned credits;
+    bool prepaid;
 } app_call;
 
 typedef struct app_command {
@@ -77,10 +74,10 @@ void app_conn_pop(app_conn *c);
 
 /* Unreserved reply room of at least n bytes. */
 bool app_conn_room(const app_conn *c, size_t n);
-/* Sends a small reply on a prepaid credit, or a larger one from unreserved
- * room, which the caller has checked with app_conn_room. */
+/* Sends a small reply in the prepaid room, or any reply in unreserved room,
+ * which the caller has checked with app_conn_room. */
 void app_conn_reply(app_conn *c, app_call *call, const app_reply *r);
-/* Gives back the credits not used; call becomes no call. */
+/* Gives back prepaid room not used; call becomes no call. */
 void app_conn_finish(app_conn *c, app_call *call);
 /* Writes what the socket takes; true when a byte moved or the state changed. */
 bool app_conn_flush(app_conn *c);

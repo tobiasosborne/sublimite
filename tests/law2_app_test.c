@@ -6,7 +6,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
-#include <sys/stat.h>
 #include <unistd.h>
 
 #include "app/app_loop.h"
@@ -48,14 +47,10 @@ static bool say(int fd, const char *wire)
 int main(void)
 {
     int pair[2];
-    char path[128];
     app *a;
     app_script_map();
-    (void)mkdir("build", 0777);
-    (void)mkdir("build/app-tests", 0777);
-    (void)snprintf(path, sizeof path, "build/app-tests/law2-%ld.journal", (long)getpid());
     CHECK(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) == 0);
-    CHECK(app_create(&a, pair[0], path).status == APP_OK);
+    CHECK(app_create(&a, pair[0]).status == APP_OK);
     CHECK(say(pair[1], "10:1:1,3:NEW,,") && drive(a, pair[1], "OPENED"));
     CHECK(base_malloc_guard_active());
 

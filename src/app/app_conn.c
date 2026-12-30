@@ -25,7 +25,7 @@ static size_t reply_room(const app_conn *c)
 
 static bool admission_space(const app_conn *c)
 {
-    return c->count < APP_FIFO_CAP && reply_room(c) >= APP_REPLY_CREDITS * APP_REPLY_SMALL;
+    return c->count < APP_FIFO_CAP && reply_room(c) >= APP_REPLY_SMALL;
 }
 
 bool app_conn_room(const app_conn *c, size_t n) { return reply_room(c) >= n; }
@@ -77,11 +77,11 @@ static bool decode_ready(app_conn *c, uint64_t now)
             break;
         }
         app_command *cmd = &c->fifo[(c->head + c->count++) % APP_FIFO_CAP];
-        *cmd = (app_command){ .call = { r.id, APP_REPLY_CREDITS }, .verb = r.verb, .refusal = why,
+        *cmd = (app_command){ .call = { r.id, true }, .verb = r.verb, .refusal = why,
                               .num = { r.num[0], r.num[1], r.num[2] },
                               .at = (size_t)(r.bytes - c->in), .len = r.len,
                               .end = c->in_parsed + used, .receipt_ns = now };
-        c->out_reserved += APP_REPLY_CREDITS * APP_REPLY_SMALL;
+        c->out_reserved += APP_REPLY_SMALL;
         c->in_parsed += used;
         if (r.id > c->last_id) c->last_id = r.id;
     }
@@ -126,8 +126,8 @@ void app_conn_pop(app_conn *c)
 void app_conn_reply(app_conn *c, app_call *call, const app_reply *r)
 {
     size_t n = app_reply_size(r);
-    if (n <= APP_REPLY_SMALL && call->credits) {
-        call->credits--;
+    if (n <= APP_REPLY_SMALL && call->prepaid) {
+        call->prepaid = false;
         c->out_reserved -= APP_REPLY_SMALL;
     }
     if (c->state == APP_CONN_GONE) return;
@@ -143,7 +143,7 @@ void app_conn_reply(app_conn *c, app_call *call, const app_reply *r)
 
 void app_conn_finish(app_conn *c, app_call *call)
 {
-    c->out_reserved -= call->credits * (size_t)APP_REPLY_SMALL;
+    if (call->prepaid) c->out_reserved -= APP_REPLY_SMALL;
     *call = (app_call){ 0 };
 }
 

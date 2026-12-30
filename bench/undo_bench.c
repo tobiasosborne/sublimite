@@ -44,7 +44,7 @@ static void report(const char *label, uint64_t times[SAMPLES])
 static bool replay(undo_log *u, undo_replay_direction direction)
 {
     const undo_state *target;
-    undo_err e = undo_replay_prepare(u, direction, OS_DEADLINE_NEVER, &target);
+    undo_err e = undo_replay_prepare(u, direction, &target);
     if (e == UNDO_OK && target) e = undo_commit(u, target);
     if (e != UNDO_OK) undo_abort(u); /* owner abort (undo.h); a no-op if nothing opened */
     return e == UNDO_OK && target;

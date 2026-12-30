@@ -353,8 +353,7 @@ static piece_snapshot *snap_of(piece_tree *t)
     CHECK(piece_snapshot_take(t, &s) == PIECE_OK);
     return s;
 }
-/* One save's file half, on this thread; sv keeps its custody. The jobs
- * and their hand-overs are savectl's (tests/savectl_test.c). */
+/* One save's file half, on this thread; sv keeps its custody. */
 static struct { file_temp tmp; file_save_outcome out; int rc; } sv;
 static void save_prepare(piece_snapshot *s, const char *dest,
                          const file_expectation *exp, unsigned flags)

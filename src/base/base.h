@@ -53,10 +53,6 @@ void  base_pool_put(base_pool *p, void *ptr);
 void  base_pool_reset(base_pool *p);
 void  base_pool_free(base_pool *p);
 
-/* ---- SIMD dispatch: cached after first call ---------------------------- */
-/* SSE4.2 (the CRC32 instruction), selected by journal's CRC32C. */
-bool base_cpu_has_sse42(void);
-
 /* Release builds interpose malloc, calloc and realloc. The guard is inert
  * in sanitizer builds, whose runtime owns those entry points. The thread
  * that opens a window must close it before any thread opens another. */

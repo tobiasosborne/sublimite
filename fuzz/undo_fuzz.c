@@ -83,32 +83,24 @@ static void edit(undo_log *u, model *m, const uint8_t *input, bool burst)
     m->total = m->applied;
 }
 
-static void replay(undo_log *u, model *m, bool reverse, bool clear_at_yield)
+/* give_up: the owner prepares the group and then drops it. */
+static void replay(undo_log *u, model *m, bool reverse, bool give_up)
 {
     undo_replay_direction direction = reverse ? UNDO_REPLAY_UNDO : UNDO_REPLAY_REDO;
     const undo_state *target;
-    /* (P) Yield after one operation when replaying a multi-edit group. */
-    undo_err e = undo_replay_prepare(u, direction, 0, &target);
+    undo_err e = undo_replay_prepare(u, direction, &target);
     if (reverse ? m->applied == 0 : m->applied == m->total) {
         ASSERT(e == UNDO_OK && target == NULL);
         return;
     }
     const group *g = &m->groups[reverse ? m->applied - 1 : m->applied];
-    if (e == UNDO_MORE) {
-        ASSERT(target == NULL);
-        check_view(piece_snapshot_view(undo_replay_snapshot(u)), &m->current);
-        undo_history h = undo_get_history(u);
-        ASSERT(h.undo_groups == m->applied && h.redo_groups == m->total - m->applied);
-        if (clear_at_yield) {
-            undo_clear(u);
-            m->applied = m->total = 0;
-            return;
-        }
-        e = undo_replay_prepare(u, direction, 0, &target);
-    }
     ASSERT(e == UNDO_OK && target);
     const undo_state *want = reverse ? &g->first : &g->last;
     ASSERT(memcmp(target, want, sizeof *want) == 0);
+    if (give_up) {
+        undo_abort(u);
+        return;
+    }
     ASSERT(undo_commit(u, target) == UNDO_OK);
     m->current = reverse ? g->before : g->after;
     if (reverse) m->applied--;
