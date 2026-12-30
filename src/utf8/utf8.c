@@ -1,7 +1,3 @@
-/* utf8: decoder (inline in utf8.h, Unicode Table 3-7 range checks), bounded
- * prev walk-back, width and UAX #29 segmentation over the generated UCD 15.1
- * tables (utf8/tables.h); no hand tables. Harvested from v1 6fec2e8; what
- * changed and why: docs/decisions/v2-0fv.11.md. */
 #include "utf8/utf8.h"
 #include "utf8/tables.h"
 
@@ -77,14 +73,13 @@ static inline int in_tab(const utf8_range *t, size_t n, uint32_t cp)
 }
 #define IN(tab, cp) in_tab(tab, NELEM(tab), cp)
 
-/* Width lookups are the hot table path (CJK and emoji text hit both tables
- * for every scalar), so they use a decision tree instead of a search loop:
- * treeK splits [lo, lo+n) at lo+n/2 and recurses into tree(K-1). Called with
- * a static const table and constant lo/n, always_inline unrolls it fully and
- * the compiler folds every t[i].lo into an immediate, leaving a chain of
- * compare-and-branch that predicts well within a script run. v1 measured it
- * 3x faster than the branchless search on CJK runs (M, v1
- * docs/decisions/P1.1b.md); bench/utf8_bench.c tracks it in v2. */
+/* Width lookups are the hot table path (CJK and emoji text hit both tables for
+ * every scalar), so they use a decision tree instead of a search loop: treeK
+ * splits [lo, lo+n) at lo+n/2 and recurses into tree(K-1). Called with a static
+ * const table and constant lo/n, always_inline unrolls it fully and the
+ * compiler folds every t[i].lo into an immediate, leaving a chain of
+ * compare-and-branch that predicts well within a script run. 3x faster than the
+ * branchless search on CJK runs (M; bench/utf8_bench.c tracks it). */
 #define UTF8_AI static inline __attribute__((always_inline))
 UTF8_AI int tree0(const utf8_range *t, size_t lo, size_t n, uint32_t cp)
 {
@@ -144,13 +139,12 @@ enum gb11 { GB11_NONE, GB11_PICT, GB11_ZWJ };
  * [Extend|Linker]* with at least one Linker. */
 enum gb9c { GB9C_NONE, GB9C_CONSONANT, GB9C_LINKED };
 
-/* Grapheme_Cluster_Break plus Extended_Pictographic, from the generated
- * tables. Below U+0300 the classes are fixed, so Latin text skips every
- * table: CR, LF, Control = Cc + U+00AD, Extended_Pictographic = © U+00A9 and
- * ® U+00AE (UCD_EXT_PICT[0] and [1], its only entries below U+0300), else
- * Other. tests/utf8_test.c t_table_facts pins those table facts, so a Unicode
- * version that adds a third sub-U+0300 ExtPict fails there; t_class_audit
- * checks this function against the tables for every code point. */
+/* Grapheme_Cluster_Break plus Extended_Pictographic, from the generated tables.
+ * Below U+0300 the classes are fixed, so Latin text skips every table: CR, LF,
+ * Control = Cc + U+00AD, Extended_Pictographic = © U+00A9 and ® U+00AE
+ * (UCD_EXT_PICT[0] and [1], its only entries below U+0300), else Other.
+ * tests/utf8_test.c pins those facts, so a Unicode version that adds a third
+ * entry fails there. */
 static enum gcb gcb_of(uint32_t cp)
 {
     if (cp < 0x300) {

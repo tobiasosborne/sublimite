@@ -48,22 +48,20 @@ typedef enum os_err {
     OS_E_OVERFLOW /* A kernel event queue overflowed and events were lost (os_watch_read). */
 } os_err;
 
-/* The one assertion for the whole tree (CLAUDE.md, A15), compiled into every
- * build. Only for conditions no input, file content, resource exhaustion or
- * timing can produce; anything those can produce is a return code. A failure
- * writes "file:line: ASSERT failed: expression" to stderr with write(2) and
- * aborts. Both are async-signal-safe, so a signal handler may ASSERT.
- * An ASSERT argument has no side effects: do the call as a statement, then
- * ASSERT its result. */
+/* The one assertion for the whole tree, compiled into every build. Only for
+ * conditions no input, file content, resource exhaustion or timing can produce;
+ * anything those can produce is a return code. A failure writes "file:line:
+ * ASSERT failed: expression" to stderr with write(2) and aborts. Both are
+ * async-signal-safe, so a signal handler may ASSERT. An ASSERT argument has no
+ * side effects: do the call as a statement, then ASSERT its result. */
 #define ASSERT(x) ((x) ? (void)0 : os_assert_fail(__FILE__, __LINE__, #x))
 _Noreturn void os_assert_fail(const char *file, int line, const char *expr);
 
-/* The second check (CLAUDE.md, A15), for checks too expensive to ship.
- * OS_SAN_CHECKS is 1 exactly in a translation unit built with
- * AddressSanitizer or ThreadSanitizer (the san, tsan and fuzz lanes), else 0.
- * OS_SAN_ASSERT(x) is ASSERT(x) there; elsewhere x is still compiled, so it
- * stays type-checked, but never evaluated. Each use says why it does not
- * ship. */
+/* The second check, for checks too expensive to ship. OS_SAN_CHECKS is 1
+ * exactly in a translation unit built with AddressSanitizer or ThreadSanitizer
+ * (the san, tsan and fuzz lanes), else 0. OS_SAN_ASSERT(x) is ASSERT(x) there;
+ * elsewhere x is still compiled, so it stays type-checked, but never evaluated.
+ * Each use says why it does not ship. */
 #if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
 #define OS_SAN_CHECKS 1
 #elif defined(__has_feature)
@@ -84,12 +82,10 @@ _Noreturn void os_assert_fail(const char *file, int line, const char *expr);
 /* The build supplies EDIT_APP_ID. */
 const char *os_app_id(void);
 
-/* The process file-creation mask (umask), read once at the first call from
- * the "Umask:" line of /proc/self/status: a read that changes nothing, so
- * it has no window and assumes nothing about threads. umask(2) is never
- * called. If the line cannot be read the mask is 077 (the private side).
- * A later change by the process is not seen (L2-1 round 3, advisor). Any
- * thread. */
+/* The process file-creation mask, read once at the first call; a later change
+ * by the process is not seen. It reads /proc/self/status, because umask(2) can
+ * only read the mask by changing it. If the mask cannot be read it is 077 (the
+ * private side). Any thread. */
 uint32_t os_creation_mask(void);
 
 /* Monotonic time for deadlines, in nanoseconds. */
@@ -192,8 +188,8 @@ os_err os_file_write(os_file *f, const void *buf, size_t n, size_t *done);
  * position unchanged. The caller coordinates any overlapping writes. */
 os_err os_file_pread(os_file *f, void *buf, size_t n, uint64_t offset, size_t *got);
 os_err os_file_pwrite(os_file *f, const void *buf, size_t n, uint64_t offset, size_t *done);
-/* One pwrite for a valid offset, including on EINTR. The journal treats a
- * short transfer as an error. No sync or allocation. */
+/* One pwrite for a valid offset, never retried, not even on EINTR; the caller
+ * judges a short transfer. No sync or allocation. */
 os_err os_file_pwrite_once(os_file *f, const void *buf, size_t n, uint64_t offset, size_t *done);
 os_err os_file_stat(const os_file *f, os_stat *st);
 os_err os_file_set_size(os_file *f, uint64_t size);
@@ -254,8 +250,7 @@ os_err os_cwd(char *out, size_t cap);
 typedef enum os_app_dir_kind { OS_APP_CONFIG = 1, OS_APP_DATA = 2 } os_app_dir_kind;
 os_err os_app_dir(os_app_dir_kind kind, char *out, size_t cap);
 /* Environment reads must be serialized against mutation. Shipped code reads
- * only product variables (tools/check_isolation.py); there is no setter, as
- * no shipped caller sets one (v2-0fv.20). */
+ * only product variables. */
 os_err os_env_get(const char *name, char *out, size_t cap);
 
 size_t os_page_size(void);
@@ -273,12 +268,12 @@ typedef struct os_map {
 os_err os_map_file(os_map *out, const os_file *f, uint64_t offset, size_t len);
 void os_unmap(os_map *m);
 
-/* Creates a zero-filled, backed, anonymous shared writable mapping of len bytes and
- * a close-on-exec descriptor for passing to a peer. The file cannot grow,
- * shrink or acquire more seals. The caller owns the descriptor separately
- * and can transfer or close it without invalidating the mapping. Failure
- * leaves an empty mapping and fd -1. Release clears only the local mapping
- * and is idempotent on an empty handle. */
+/* Creates a zero-filled, backed, anonymous shared writable mapping of len bytes
+ * and a close-on-exec descriptor for passing to a peer. The file cannot grow,
+ * shrink or acquire more seals. The caller owns the descriptor separately and
+ * can transfer or close it without invalidating the mapping. Failure leaves an
+ * empty mapping and fd -1. Release clears only the local mapping and is
+ * idempotent on an empty handle. */
 typedef struct os_shared_map {
     void *addr;
     size_t len;
@@ -286,34 +281,25 @@ typedef struct os_shared_map {
 os_err os_shared_map_create(os_shared_map *out, size_t len, int *fd);
 void os_shared_map_release(os_shared_map *m);
 
-/* Mapped-file fault service (docs/decisions/wave1-os-fault-lease.md). A file
- * can shrink, or its device fail, under a view: Linux raises SIGBUS with code
- * BUS_ADRERR or BUS_OBJERR. For a registered view the process-wide handler
- * counts the registration's epoch, then replaces the view from the faulting
- * page through its end with zero pages, and the read completes with zeros.
- * Bytes before that page keep reading the file. A SIGBUS the service does not
- * repair terminates the process by SIGBUS, unless a callable handler was
- * installed before the service, which is then called with the original
- * signal, siginfo and ucontext, errno restored; its SA_RESETHAND is not
- * emulated, and a prior SIG_IGN counts as SIG_DFL. os is the only module that
- * sets a signal action; the service installs on first registration.
- *
- * Capacity: 256 slots, derived from the copy threshold, not inherited. Only
- * files at or above the copy threshold are mapped (v1: 256 MiB on this
- * machine class, (M) v1 src/file/file.c:10 and :139), so the 257th
- * simultaneously registered distinct mapping needs at least
- * 256 x 256 MiB = 64 GiB of open files (P); snapshots of one backing share its
- * slot. Whoever lowers L2 file's copy threshold re-derives this count. On
- * exhaustion register returns OS_E_NOSPC and the open or reload is refused
- * visibly (docs/decisions/wave1-L2-derivations.md Q12).
- * An id is a copyable value. Generation 0 is the absent id; issued
- * generations never repeat, so a stale id never reads another registration.
- * An id grants no access to bytes: readers hold the backing that owns the
- * view, and only its final release retires the id. None of these functions
- * allocate; none may be called from a signal handler. Only conditions an
- * input can produce are returned (A15): misuse is an ASSERT, including a
- * null, empty or unaligned view, an overlapping registration, an absent or
- * forged id, and a second retire. */
+/* Mapped-file fault service. A file can shrink, or its device fail, under a
+ * view: Linux then raises SIGBUS. For a registered view the process-wide
+ * handler counts the registration's epoch, then replaces the view from the
+ * faulting page through its end with zero pages, and the read completes with
+ * zeros. Bytes before that page keep reading the file. A SIGBUS the service
+ * does not repair goes to the callable handler installed before the service, or
+ * else terminates the process by SIGBUS. Only os may set a signal action; the
+ * service installs on first registration.
+ * (P) Capacity: only files at or above the copy threshold (at most 256 MiB,
+ * file.h) are mapped, so with that threshold 256 slots cover 256 x 256 MiB = 64
+ * GiB of open files. Snapshots of one backing share its slot. Whoever lowers
+ * the threshold re-derives the count.
+ * An id is a copyable value. Generation 0 is the absent id; issued generations
+ * never repeat, so a stale id never reads another registration. An id grants no
+ * access to bytes: readers hold the backing that owns the view, and only its
+ * final release retires the id. None of these functions allocate; none may be
+ * called from a signal handler. Misuse is an ASSERT: a null, empty or unaligned
+ * view, an overlapping registration, an absent or forged id, and a second
+ * retire. */
 #define OS_FAULT_SLOTS 256
 
 typedef struct os_fault_id {
@@ -330,12 +316,11 @@ typedef struct os_fault_id {
  * generation is left to issue; *out is then the absent id. */
 os_err os_fault_register(const os_map *view, os_fault_id *out);
 /* Any thread, lock-free, on a copied issued id, concurrently with anything
- * else. On OS_OK *epoch is the registration's recovery count (0: pristine;
- * it never returns to 0). OS_E_NOENT once the owner has retired the id;
- * *epoch is then untouched. Poll once after the mapped reads a result
- * depends on and require 0: the poll orders the caller's earlier reads
- * before it, and since the epoch never decreases, 0 then means 0 at every
- * earlier read (advisor, piece Lines freeze; an early poll is optional). */
+ * else. On OS_OK *epoch is the registration's recovery count (0: pristine; it
+ * never returns to 0). OS_E_NOENT once the owner has retired the id; *epoch is
+ * then untouched. Poll once after the mapped reads a result depends on and
+ * require 0: the poll orders the caller's earlier reads before it, and since
+ * the epoch never decreases, 0 then means 0 at every earlier read. */
 os_err os_fault_poll(os_fault_id id, uint64_t *epoch);
 /* The owner, once, at final release after all byte access has ended.
  * Invalidates the id, waits for handlers already inside the view to finish
@@ -346,9 +331,6 @@ void os_fault_retire(os_fault_id id);
  * reserved extent and releases it once. */
 os_err os_vm_reserve(void **out, size_t len);
 void os_vm_release(void *addr, size_t len);
-
-/* The process id and executable path were removed in v2-0fv.20: no module
- * called them. The bead that needs one adds it together with its client. */
 
 /* Blocking worker call. Run an absolute program in its own process group
  * with stdin/stderr on /dev/null and stdout on a pipe. os resets the
@@ -373,15 +355,15 @@ uint32_t os_user_id(void);
  * descriptor against close and reuse. Harmless when the peer has gone. */
 void os_socket_abort(int fd);
 
-/* ---- local streams (v2-0fv.13) ----
+/* ---- local streams ----
  * Unix-domain stream endpoints. Every descriptor is close-on-exec and
  * nonblocking, and no call here waits: OS_E_AGAIN means nothing can move now,
- * so register the descriptor in an os_waitset and retry on readiness.
- * Transfers restart EINTR, and a write to a closed peer returns OS_E_IO
- * without raising SIGPIPE. A name is one component inside a pinned directory,
- * or, with dir NULL, a Linux abstract name (no filesystem entry; it ends with
- * the last listener). A name the kernel address cannot hold gives
- * OS_E_NAMETOOLONG. Not async-signal-safe. */
+ * so register the descriptor in an os_waitset and retry on readiness. Transfers
+ * restart EINTR, and a write to a closed peer returns OS_E_IO without raising
+ * SIGPIPE. A name is one component inside a pinned directory, or, with dir
+ * NULL, a Linux abstract name (no filesystem entry; it ends with the last
+ * listener). A name the kernel address cannot hold gives OS_E_NAMETOOLONG. Not
+ * async-signal-safe. */
 typedef struct os_stream { int fd; } os_stream;
 #define OS_STREAM_INIT { -1 }
 typedef struct os_listener { int fd; } os_listener;
@@ -400,8 +382,7 @@ os_err os_listener_accept(os_listener *l, os_stream *out);
 void os_listener_close(os_listener *l); /* Idempotent for an initialized handle. */
 int os_listener_fd(const os_listener *l); /* Borrowed: os_waitset_add, diagnostics. */
 
-/* Connects at once or fails (P: a nonblocking Linux AF_UNIX stream connect
- * completes or fails in the call, net/unix/af_unix.c unix_stream_connect).
+/* Connects at once or fails; it never waits (P: Linux AF_UNIX connect).
  * OS_E_REFUSED: the name exists with no listener. OS_E_NOENT: no such name.
  * OS_E_AGAIN: the listener's backlog is full. */
 os_err os_connect_local(os_stream *out, const os_dir *dir, const char *name);
@@ -422,17 +403,17 @@ os_err os_stream_peer_uid(const os_stream *s, uint32_t *uid);
 void os_stream_close(os_stream *s); /* Idempotent for an initialized handle. */
 int os_stream_fd(const os_stream *s); /* Borrowed: os_waitset_add, handoff. */
 
-/* ---- the wait set: the one wait primitive (v2-0fv.13) ----
+/* ---- the wait set: the one wait primitive ----
  * Members are descriptors, each with an interest and a caller tag, plus one
- * alarm: an absolute deadline on the os_now_ns clock. The set's own
- * descriptor is readable while a member is ready or the alarm has fired, so
- * a set nests in another set and carries its alarm with it.
- * Invariant (docs/decisions/v2-0fv.13.md): a thread blocks in os_waitset_wait
- * on one set only, its loop's root set; an owner polls a nested set with
- * deadline 0. Waiting does no I/O on any member: it reports readiness and the
- * member's owner reads. One thread owns a set; others may only make members
- * ready (os_wake_signal). Deadlines are absolute: 0 and any past value poll,
- * OS_DEADLINE_NEVER never expires. */
+ * alarm: an absolute deadline on the os_now_ns clock. The set's own descriptor
+ * is readable while a member is ready or the alarm has fired, so a set nests in
+ * another set and carries its alarm with it.
+ * A thread blocks in os_waitset_wait on one set only, its loop's root set,
+ * because while it blocks on another set it misses the root's members; an owner
+ * polls a nested set with deadline 0. Waiting does no I/O on any member: it
+ * reports readiness and the member's owner reads. One thread owns a set; others
+ * may only make members ready (os_wake_signal). Deadlines are absolute: 0 and
+ * any past value poll, OS_DEADLINE_NEVER never expires. */
 #define OS_DEADLINE_NEVER UINT64_MAX
 #define OS_WAIT_ALARM UINT64_MAX /* Tag of the alarm event; no member may use it. */
 enum {
@@ -463,25 +444,24 @@ os_err os_waitset_wait(os_waitset *ws, uint64_t deadline_ns, os_wait_event *ev,
                        size_t cap, size_t *n);
 int os_waitset_fd(const os_waitset *ws); /* Borrowed: nest in an outer set. */
 
-/* ---- directory-change watch (L2-0a, docs/decisions/L2-0a.md) ----
- * One kernel watch queue, owned by its caller (no global). A watched
- * directory reports changes to its entries and to itself, so watching a
- * file's parent covers the file and the parent. Event names are entry names;
- * an empty name is the directory itself. The watch reports, it does not
- * filter: a holder compares names. One thread owns a watch. Its descriptor is
- * nonblocking and close-on-exec. No call allocates.
+/* ---- directory-change watch ----
+ * One kernel watch queue, owned by its caller. A watched directory reports
+ * changes to its entries and to itself, so watching a file's parent covers the
+ * file and the parent. Event names are entry names; an empty name is the
+ * directory itself. The watch does not filter: a holder compares names. One
+ * thread owns a watch. Its descriptor is nonblocking and close-on-exec. No call
+ * allocates.
  *
  * Holds are counted: adding a directory that is already watched (the same
  * inode, by any path) returns the same id and one more hold, and the kernel
- * watch ends only when the last hold is removed, so one holder's removal
- * never silences another's. The hold table is caller storage given at init;
- * its size is the caller's derivation. */
+ * watch ends only when the last hold is removed, so one holder's removal never
+ * silences another's. The hold table is caller storage given at init; one slot
+ * per distinct directory. */
 typedef uint32_t os_watch_id;
 typedef struct os_watch_slot { int wd; uint32_t holds; } os_watch_slot; /* Private. */
-/* (P) A queued kernel record is a 16-byte header plus a NUL-padded name of
- * at most NAME_MAX + 1 bytes (inotify(7)), so 272 bytes hold any one record.
- * (G) 4096 bytes is v1's read buffer (v1 file_posix.c:96), inherited: it
- * bounds the records one read takes, not correctness. */
+/* (P) One kernel record is a 16-byte header plus a NUL-padded name of at most
+ * NAME_MAX + 1 bytes (inotify(7)), so 272 bytes hold any one record. (G) 4096
+ * bytes bounds the records one read takes, not correctness. */
 #define OS_WATCH_BUF 4096u
 typedef struct os_watch {
     int fd;
@@ -531,35 +511,30 @@ void os_watch_remove(os_watch *w, os_watch_id id);
  *     the *n events before it stand, and the object is drained. */
 os_err os_watch_read(os_watch *w, os_watch_event *ev, size_t cap, size_t *n);
 
-/* ---- metadata copy (L2-0a, docs/decisions/L2-0a.md) ----
+/* ---- metadata copy ----
  * Gives dst src's owner, mode bits and whole extended-attribute set: every name
- * the process can list, ACLs (system.posix_acl_*) and security labels
- * included, with no namespace allowlist. In order:
- *   1. Owner: fchown dst to src's uid and gid, only when they differ (an
- *      unchanged owner needs no privilege). It precedes the xattrs because a
- *      change of owner clears security.capability.
- *   2. Names on dst absent on src are removed (inherited ones, e.g. from a
- *      default ACL).
- *   3. Each src name is set on dst. A set that fails where dst already holds
- *      the identical value counts as copied (an immutable label that already
- *      matches); a different value returns the set's error.
- *   4. Permission and special mode bits from src's stat are applied with
- *      fchmod, since ownership and ACL changes can affect those bits.
- * When neither descriptor supports xattrs there is no state to copy; when
- * only one does, OS_E_NOTSUP. Every refusal is the failing call's error
+ * the process can list, ACLs (system.posix_acl_*) and security labels included.
+ * In order:
+ *  1. Owner: fchown dst to src's uid and gid, only when they differ (an
+ *    unchanged owner needs no privilege). It precedes the xattrs because a
+ *    change of owner clears security.capability.
+ *  2. Names on dst absent on src are removed (inherited ones, e.g. from a
+ *    default ACL).
+ *  3. Each src name is set on dst. A set that fails where dst already holds the
+ *    identical value counts as copied (an immutable label that already
+ *    matches); a different value returns the set's error.
+ *  4. Permission and special mode bits from src's stat are applied with fchmod,
+ *    since ownership and ACL changes can affect those bits.
+ * When neither descriptor supports xattrs there is no state to copy; when only
+ * one does, OS_E_NOTSUP. Every refusal is the failing call's error
  * (OS_E_ACCESS, OS_E_NOTSUP, OS_E_RANGE for a list or value past the kernel
- * limit, OS_E_NOENT for a name removed from src meanwhile, OS_E_NOSPC, ...);
- * a malformed name list is OS_E_IO with native error 0. On failure dst's
- * metadata is partly copied: the caller discards dst. Never allocates: the
- * caller lends the scratch, which holds no state between calls. */
-/* (P) The kernel caps a name list at XATTR_LIST_MAX and a value at
- * XATTR_SIZE_MAX, both 65536 bytes (include/uapi/linux/limits.h; E2BIG past
- * them, fs/xattr.c listxattr/getxattr); os_posix.c asserts both equal
- * OS_XATTR_MAX at compile time. A buffer of that size takes any list or value
- * in one call, with no size probe. The copy needs three at once: src's list
- * for the whole call, dst's list (then each src value, once the removals are
- * done), and dst's value for the matching-label comparison. So the scratch is
- * (P) 3 x 65536 B = 196608 B = 192 KiB. */
+ * limit, OS_E_NOENT for a name removed from src meanwhile, OS_E_NOSPC, ...); a
+ * malformed name list is OS_E_IO with native error 0. On failure dst's metadata
+ * is partly copied: the caller discards dst. Never allocates: the caller lends
+ * the scratch, which holds no state between calls. */
+/* (P) The kernel caps a name list and a value at 65536 bytes each
+ * (linux/limits.h). The copy needs three such buffers at once: 3 x 65536 B =
+ * 192 KiB. */
 #define OS_XATTR_MAX 65536u
 typedef struct os_xattr_scratch {
     char names[OS_XATTR_MAX];          /* src's name list */

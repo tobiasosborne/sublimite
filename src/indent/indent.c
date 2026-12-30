@@ -1,9 +1,9 @@
-/* L1 indent (docs/decisions/v2-0fv.12.md).
+/* L1 indent.
  *
- * Every read is a forward walk over the spans of one window of the text.
- * The typing queries are handed the cursor line's start and read only the
- * blank run from it and the bytes from the end of the selection, so their
- * cost is the length of the indentation, never a search for a line edge. */
+ * Every read is a forward walk over the spans of one window of the text. The
+ * typing queries are handed the cursor line's start and read only the blank run
+ * from it and the bytes from the end of the selection, so their cost is the
+ * length of the indentation, never a search for a line edge. */
 #include "indent/indent.h"
 #include "os/os.h"
 

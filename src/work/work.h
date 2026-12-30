@@ -1,16 +1,16 @@
-/* Fixed worker pool with one mailbox per worker and one UI consumer.
- * Each worker attempts to register a trace slot and releases it at exit.
- * Pool lifecycle, wake access, submit, cancel and drain: UI thread only;
- * serialize them on that thread. Do not overlap shutdown/init with any use.
- * Callbacks may submit/cancel; nested drains return 0. Shutdown/init must wait
- * until the outer drain returns. A pool must be initialized before any use;
- * after shutdown, submit/cancel are harmless and shutdown is idempotent.
- * work_publish / work_should_stop: worker thread (inside a job) only.
- * No allocation here; the caller owns storage aligned to _Alignof(work_pool)
- * (64 bytes). Heap callers use aligned_alloc(_Alignof(work_pool), sizeof *p).
- * Workers sleep until work is runnable or the pool shuts down.
- * Stated preconditions are ASSERTed (os.h, A15): a handle is a submit result,
- * a job's class is one the pool was configured for, callbacks are non-NULL. */
+/* Fixed worker pool with one mailbox per worker and one UI consumer. Each
+ * worker attempts to register a trace slot and releases it at exit. Pool
+ * lifecycle, wake access, submit, cancel and drain: UI thread only; serialize
+ * them on that thread. Do not overlap shutdown/init with any use. Callbacks may
+ * submit/cancel; nested drains return 0. Shutdown/init must wait until the
+ * outer drain returns. A pool must be initialized before any use; after
+ * shutdown, submit/cancel are harmless and shutdown is idempotent. work_publish
+ * / work_should_stop: worker thread (inside a job) only. No allocation here;
+ * the caller owns storage aligned to _Alignof(work_pool) (64 bytes). Heap
+ * callers use aligned_alloc(_Alignof(work_pool), sizeof *p). Workers sleep
+ * until work is runnable or the pool shuts down. Preconditions are ASSERTed
+ * (os.h): a handle is a submit result, a job's class is one the pool was
+ * configured for, callbacks are non-NULL. */
 #ifndef WORK_WORK_H
 #define WORK_WORK_H
 
@@ -169,8 +169,7 @@ int  work_pool_init_foreground(work_pool *p, uint32_t n_bulk, uint32_t n_raster)
  * until drained (and are stale); drain is allowed after shutdown. */
 void work_pool_shutdown(work_pool *p);
 /* Borrowed wake object, NULL while inactive. The owner adds os_wake_fd to its
- * os_waitset (the one wait primitive, v2-0fv.13). Never drain it separately
- * from the mailbox protocol. */
+ * os_waitset. Never drain it separately from the mailbox protocol. */
 const os_wake *work_pool_wake(const work_pool *p);
 /* Returns handle {0, 0} if the pool is full or inactive, or all otherwise
  * free slots exhausted their identities. Slots retire before epoch

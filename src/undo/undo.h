@@ -5,15 +5,15 @@
 
 typedef struct undo_log undo_log;
 
-/* Errors caused by admission, shape or source validity. MORE is a replay
- * yield. Call-sequence and argument preconditions use ASSERT (A15).
+/* Errors come from refused storage, tree shape or source validity. MORE is a
+ * replay yield. Call-sequence and argument preconditions are ASSERTed.
  *
- * Owner abort (D1', advisor 2026-11-24). No undo call ever closes a
- * checkpoint by itself: after any result other than OK or MORE from
- * undo_begin, undo_replace, undo_replay_prepare (initial or resumed) or
- * undo_commit, the owner releases its provisional pins and calls undo_abort;
- * undo_abort is valid after any failed call and does nothing if that call
- * opened no checkpoint. Until then no other call on the log is legal. */
+ * No undo call closes a checkpoint after a failure: after any result other than
+ * OK or MORE from undo_begin, undo_replace, undo_replay_prepare (initial or
+ * resumed) or undo_commit, the owner releases its provisional snapshots and
+ * calls undo_abort; undo_abort is valid after any failed call and does nothing
+ * if that call opened no checkpoint. Until then no other call on the log is
+ * legal. */
 typedef enum undo_err {
     UNDO_OK = 0,
     UNDO_ERR_NOMEM,       /* base refused history/checkpoint/piece storage */
@@ -22,8 +22,8 @@ typedef enum undo_err {
     UNDO_MORE
 } undo_err;
 
-/* (G) Inherited v1 cursor-state slot, v1 undo.h at the oracle pin.
- * Undo transports its 16 B unchanged (P, two 64-bit coordinates). */
+/* (P) The caller's cursor state: two 64-bit coordinates, 16 B. Undo stores and
+ * returns it unchanged. */
 #define UNDO_STATE_BYTES 16u
 
 typedef struct undo_state { uint8_t bytes[UNDO_STATE_BYTES]; } undo_state;

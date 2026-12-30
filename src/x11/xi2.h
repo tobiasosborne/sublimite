@@ -1,6 +1,7 @@
-/* xi2.h - minimal XInput 2 over generic xcb (P2.2). libxcb-xinput has no headers/dev symlink here, so
- * requests are built by hand from the XI2 protocol spec and events decoded from raw bytes. Everything
- * in this header is pure (no X connection): request builders, QueryDevice parser, event decoder. */
+/* xi2.h - minimal XInput 2 over generic xcb. libxcb-xinput has no headers/dev
+ * symlink here, so requests are built by hand from the XI2 protocol spec and
+ * events decoded from raw bytes. Everything in this header is pure (no X
+ * connection): request builders, QueryDevice parser, event decoder. */
 #ifndef EDITOR_X11_XI2_H
 #define EDITOR_X11_XI2_H
 #include <stddef.h>

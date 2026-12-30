@@ -13,7 +13,7 @@ static bool identity_eq(const os_identity *a, const os_identity *b)
            a->index[1] == b->index[1];
 }
 
-/* strcpy has no symbol grant in this tree; copy through memcpy. */
+/* strcpy is not on the list of allowed system symbols; copy through memcpy. */
 static void copy_str(char *dst, const char *src)
 {
     memcpy(dst, src, strlen(src) + 1);
@@ -26,9 +26,9 @@ static size_t bounded_len(const char *s, size_t cap)
     return n;
 }
 
-/* Split a path into its directory (no trailing slash, "/" for the root,
- * "." for a bare leaf) and leaf. Every refusal is a result (A15; file.h
- * "Path diagnosis"): a name can come from a Save As field. */
+/* Split a path into its directory (no trailing slash, "/" for the root, "." for
+ * a bare leaf) and leaf. Every refusal is a result: a name can come from a Save
+ * As field. */
 static os_err split_path(const char *path, char *dir, size_t dir_cap,
                          char *leaf, size_t leaf_cap)
 {
@@ -49,7 +49,7 @@ static os_err split_path(const char *path, char *dir, size_t dir_cap,
 
 uint64_t file_default_copy_threshold(void)
 {
-    /* (G) v1 policy (file.h): min(256 MiB, phys/32). Derivations in file.h. */
+    /* (G) min(256 MiB, phys/32): a copy never takes more than 1/32 of RAM. */
     uint64_t cap = UINT64_C(256) << 20;
     uint64_t phys = os_phys_mem_bytes();
     if (phys != 0 && phys / 32 < cap) cap = phys / 32;
@@ -185,9 +185,8 @@ struct file_backing_impl {
     os_map view;        /* mapped mode only */
     piece_backing backing;
     os_stat stat;       /* fd-captured at acquisition; immutable once published */
-    /* The baseline ctime. Moved only by the publish job, to the value
-     * our own rename over this inode produced (file.h, MF5 ruling);
-     * validators on any thread load it. */
+    /* The baseline ctime. Moved only by the publish job, to the value our own
+     * rename over this inode produced; validators on any thread load it. */
     _Atomic int64_t ctime_ns;
 };
 
@@ -201,7 +200,8 @@ static void backing_release_cb(void *ctx)
 {
     file_source *b = ctx;
     if (atomic_fetch_sub(&b->refs, 1) != 1) return;
-    /* Final release: retire before unmap, exactly once (fault spec). */
+    /* Final release: retire before unmap, because a new mapping may reuse the
+     * address range at once. */
     base_arena arena = b->arena;
     switch (b->mode) {
     case FILE_MODE_MMAP:
@@ -321,8 +321,7 @@ file_mode file_source_mode(const file_source *source)
 int file_source_validate(file_source *source, os_err *oserr)
 {
     ASSERT(source != NULL);
-    /* Only a mapped backing holds its original (owner read O2): a copy's
-     * bytes are private and nothing it holds can drift. */
+    /* A copy holds no original: its bytes are private and cannot drift. */
     if (!os_file_is_open(&source->fd)) return FILE_OK;
     if (backing_poll_changed(source)) return FILE_ERR_CHANGED;
     file_expectation want = { .presence = FILE_PRESENT, .stat = source_baseline(source) };
@@ -351,7 +350,7 @@ bool file_backing_validate(void *ctx, const piece_backing *backing)
 {
     ASSERT(backing != NULL);
     /* A file ctx requires its current backing, compared before ctx is read;
-     * NULL is erratum 5, any backing file created. */
+     * NULL accepts any backing file created. */
     if (ctx != NULL && backing->ctx != (void *)((const file *)ctx)->backing) return false;
     if (!backing_is_ours(backing)) return false;
     os_err oe = OS_OK;
@@ -395,8 +394,8 @@ static void temp_reset(file_temp *t)
     t->dir = (os_dir)OS_DIR_INIT;
 }
 
-/* Unlink our temp name, but only while it still names the held fd: a
- * name we no longer own is never removed (erratum 4). */
+/* Unlink our temp name, but only while it still names the held fd: a name we no
+ * longer own is never removed. */
 static void temp_unlink_own(file_temp *t)
 {
     if (t->tmp[0] == '\0' || !os_dir_is_open(&t->dir) || !os_file_is_open(&t->fd))
@@ -439,14 +438,13 @@ static int copy_metadata(file_temp *t, os_file *dst, os_err *oserr)
     return rc;
 }
 
-/* The temp's metadata, applied before the sync so the sync covers it.
- * When the destination still is the expected regular file, its own
- * metadata is copied. Otherwise the mode is the destination's observed
- * mode while one exists (an owner-unreadable 0060 stays 0060, review
- * MF-B), and 0666 & ~the creation mask only for a name with no
- * destination (advisor ruling, MF7). Special bits travel only with the
- * owner, that is through the copy. The destination opens non-blocking
- * with the leaf not followed, so a FIFO or device never waits (MF9). */
+/* The temp's metadata, applied before the sync so the sync covers it. When the
+ * destination still is the expected regular file, its own metadata is copied.
+ * Otherwise the mode is the destination's observed mode while one exists (an
+ * owner-unreadable 0060 stays 0060), and 0666 & ~the creation mask only for a
+ * name with no destination. Special bits travel only with the owner, that is
+ * through the copy. The destination opens non-blocking with the leaf not
+ * followed, so a FIFO or device never waits. */
 static int temp_metadata(file_temp *t, os_err *oserr)
 {
     uint32_t perm = 0666u & ~os_creation_mask();
@@ -505,11 +503,10 @@ int file_temp_prepare_job(file_temp *t, const char *dest_path,
     t->flags = flags;
     t->state = FILE_TEMP_DONE; /* every early refusal owns nothing */
     if (expect->presence == FILE_PRESENT && expect->stat.kind != OS_KIND_FILE)
-        return FILE_ERR_NOTREG; /* refused before any open or wait (MF9) */
-    /* The source is the snapshot's own (owner read O1; erratum 5): the
-     * file_source of the file-created mapping S reads. A mapping file did
-     * not create cannot be validated, so it is refused. No caller can
-     * lend "no source" for a mapped snapshot. */
+        return FILE_ERR_NOTREG; /* refused before any open, which could wait on
+                                 * a FIFO */
+    /* The source is the file_source of the mapping S reads. A mapping file did
+     * not create cannot be validated, so it is refused. */
     const piece_backing *sb = piece_view_backing(piece_snapshot_view(snap));
     if (sb != NULL && !backing_is_ours(sb)) return FILE_ERR_STATE;
     char dirpath[OS_PATH_MAX];
@@ -523,9 +520,9 @@ int file_temp_prepare_job(file_temp *t, const char *dest_path,
     if (sb != NULL) t->source = file_source_retain(sb->ctx);
 
     /* Temp leaf: ".<base>.sublimite-v2-<stamp>-<attempt>.tmp", created
-     * exclusively beside the destination (v1's shape). The base is
-     * truncated so the leaf and its NUL fit OS_NAME_MAX. Each EXCL retry
-     * changes the attempt, so the loop needs only one free name. */
+     * exclusively beside the destination. The base is truncated so the leaf and
+     * its NUL fit OS_NAME_MAX. Each EXCL retry changes the attempt, so the loop
+     * needs only one free name. */
     uint64_t stamp = os_now_ns() ^ os_thread_self();
     char suffix[64];
     suffix[0] = '.';
@@ -599,11 +596,10 @@ int file_temp_prepare_job(file_temp *t, const char *dest_path,
     }
     if (rc == FILE_OK && !mid_fired) STEP(2);
     if (rc == FILE_OK) STEP(3 /* TEMP_WRITTEN */);
-    /* After the last mapped load the write used, the retained source in
-     * full: its poll is the closing poll (the snapshot's backing is this
-     * source's, one fault id), and its fd stat catches a same-size
-     * in-place overwrite, which raises no fault. Only a mapped S has a
-     * source: a copy's bytes are private (review MF-E; file.h). */
+    /* After the last mapped load the write used, the retained source in full:
+     * its poll is the closing poll (the snapshot's backing is this source's,
+     * one fault id), and its fd stat catches a same-size in-place overwrite,
+     * which raises no fault. A copy has no source: its bytes are private. */
     if (rc == FILE_OK && t->source != NULL) {
         os_err ve = OS_OK;
         if (file_source_validate(t->source, &ve) != FILE_OK) rc = FILE_ERR_SOURCE;
@@ -637,10 +633,9 @@ int file_temp_prepare_job(file_temp *t, const char *dest_path,
     return FILE_OK;
 }
 
-/* The proof of installation: the path names the written fd, whose size
- * and mtime are still those captured after the sync (the rename moves
- * only ctime), so a foreign in-place write into our installed inode
- * disproves it too (review N2). */
+/* The proof of installation: the path names the written fd, whose size and
+ * mtime are still those captured after the sync (the rename moves only ctime),
+ * so a foreign in-place write into our installed inode disproves it too. */
 static bool temp_proven(const file_temp *t, os_stat *now, os_err *oe)
 {
     file_expectation at_path;
@@ -706,25 +701,21 @@ static int temp_barrier_and_verify(file_temp *t, file_save_outcome *out)
     return rc;
 }
 
-/* The source is the displaced generation: our rename drops its link.
- * Custody holds a source only for a mapped snapshot, so the pair keeps a
- * mapped backing's bytes validating and never runs for a copy, whose
- * bytes are private (enumeration §14, the third MF-E site). A foreign
- * write into the displaced destination during our rename is therefore
- * not reported for a copy (review R5-A, a sub-window of N1). */
+/* True when our rename drops a link of the inode the snapshot reads, which
+ * moves the ctime its validation compares. Custody holds a source only for a
+ * mapped snapshot, so a foreign write into the displaced destination during our
+ * rename is not reported for a copy. */
 static bool source_displaced(const file_temp *t)
 {
-    /* A copy never has a source (owner read O1): no mode test needed. */
     return t->source != NULL && t->expect.presence == FILE_PRESENT &&
            identity_eq(&t->source->stat.id, &t->expect.stat.id);
 }
 
-/* MF5 ruling: fstat the displaced backing's held fd immediately before
- * and after our own rename. A pair differing in ctime and a falling
- * link count only is our rename: the after ctime becomes the backing's
- * baseline (when the before value was that baseline; otherwise the
- * backing already fails validation and stays failing). Any other
- * difference, or an unobservable pair, is FOREIGN. */
+/* fstat the displaced backing's held fd immediately before and after our own
+ * rename. A pair differing in ctime and a falling link count only is our
+ * rename: the after ctime becomes the backing's baseline (when the before value
+ * was that baseline; otherwise the backing already fails validation and stays
+ * failing). Any other difference, or an unobservable pair, is FOREIGN. */
 static file_source_pair source_rebaseline(file_source *b, os_err before_err,
                                           const os_stat *before)
 {
@@ -746,15 +737,13 @@ static file_source_pair source_rebaseline(file_source *b, os_err before_err,
     return FILE_PAIR_OURS;
 }
 
-/* What a rename that reported an error actually did, by observation
- * (review N-B): the temp name still naming our fd, with the destination
- * still what it was just before the rename (pre), proves nothing was
- * renamed (a rename removes its source name; pre rules out a foreign
- * rename that moved an installed destination back onto our temp name,
- * R3-A). pre is the recheck's observation without FORCE, which equals the
- * expectation, and a fresh one under FORCE (R4-A);
- * the destination naming our fd with the temp name gone proves it was;
- * anything else is unknown and unlinks nothing. The errno proves neither. */
+/* What a rename that reported an error actually did, by observation, since the
+ * errno proves nothing. The temp name still naming our fd, with the destination
+ * still what it was just before the rename (pre), proves nothing was renamed: a
+ * rename removes its source name, and pre rules out a foreign rename that moved
+ * an installed destination back onto our temp name. The destination naming our
+ * fd with the temp name gone proves it was. Anything else is unknown and
+ * unlinks nothing. */
 typedef enum rename_effect { RENAME_NOT_DONE, RENAME_DONE, RENAME_UNKNOWN } rename_effect;
 
 static rename_effect observe_rename(const file_temp *t, const file_expectation *pre)
@@ -816,8 +805,9 @@ int file_temp_publish(file_temp *t, file_save_outcome *out)
                               : OS_RENAME_REPLACE;
     os_err e = os_rename_at(&t->dir, t->tmp, &t->dir, t->base, mode);
     if (e == OS_E_EXIST || e == OS_E_NOTSUP) {
-        /* Definitely nothing renamed. An absent target without atomic
-         * exclusion is refused, never a check-then-replace race (Q14). */
+        /* Definitely nothing renamed. An absent target without atomic exclusion
+         * is refused: a check followed by a plain rename could overwrite a file
+         * created in between. */
         out->pub = FILE_PUB_PRE_RENAME;
         out->oserr = e;
         temp_release(t, true);
@@ -873,8 +863,8 @@ int file_temp_retry_barrier(file_temp *t, file_save_outcome *out)
     return FILE_ERR_STATE;
 }
 
-/* (E) 64 KiB per pread: the read-back costs size/65536 syscalls, which
- * the CRC over the same bytes dominates; off the input path, not a gate. */
+/* (E) 64 KiB per pread: the read-back costs size/65536 syscalls, which the CRC
+ * over the same bytes dominates. */
 #define VERIFY_CHUNK 65536u
 
 /* Verify an open fd against a whole witness on a stable observation:
@@ -992,10 +982,10 @@ int file_temp_recover(file_temp *t, const char *path,
     int rc = FILE_ERR_IO;
     if (e != OS_OK) {
         if (oserr != NULL) *oserr = e;
-        /* What the name is decides the class, never a retryable I/O error
-         * (review N-F, R3-C): a symlink or directory is not a regular file;
-         * an absent or unreadable name is not the installed candidate, and
-         * would refuse again on every restart. */
+        /* What the name is decides the class, never a retryable I/O error: a
+         * symlink or directory is not a regular file; an absent or unreadable
+         * name is not the installed candidate, and would refuse again on every
+         * restart. */
         if (e == OS_E_LOOP || e == OS_E_ISDIR) rc = FILE_ERR_NOTREG;
         if (e == OS_E_NOENT || e == OS_E_NOTDIR || e == OS_E_ACCESS) rc = FILE_ERR_CHANGED;
     } else {
@@ -1052,9 +1042,8 @@ int file_save_write(const char *dest_path, const piece_snapshot *snap,
     }
     if (witness != NULL) *witness = t.witness;
     rc = file_temp_publish(&t, out);
-    /* The one-shot form discards retained custody: the outcome carries
-     * any barrier or reconciliation obligation (callers needing the
-     * retry use the file_temp_* core). */
+    /* The outcome carries any barrier or reconciliation that is still owed; a
+     * caller that needs the retry uses the file_temp_* calls. */
     file_temp_discard(&t);
     return rc;
 }
@@ -1080,10 +1069,10 @@ static work_msg msg_of(const work_ctx *ctx, uint32_t kind, const file_msg_wire *
     return m;
 }
 
-/* Publish with backpressure: on a full mailbox (and not cancelled) the
- * job retains its immutable result and retries once per continuation
- * invocation (work_continue); it never sleeps (§1.5(c)). The job touches
- * the file object only before this call. */
+/* Publish with backpressure: on a full mailbox (and not cancelled) the job
+ * retains its immutable result and retries once per continuation invocation
+ * (work_continue); it never sleeps. The job touches the file object only before
+ * this call. */
 static void publish_or_continue(work_ctx *ctx, uint32_t kind, const file_msg_wire *wire)
 {
     work_msg m = msg_of(ctx, kind, wire);
@@ -1249,7 +1238,7 @@ static void acquire_work(file *f, file_job_slot *slot, struct file_acquired *r,
             r->status = rc;
             goto done;
         }
-        /* The copy keeps no descriptor: done closes the original (O2). */
+        /* The copy keeps no descriptor: done closes the original. */
         backing_set_stat(b, &first);
         r->backing = b;
         break;
@@ -1262,8 +1251,8 @@ static void acquire_work(file *f, file_job_slot *slot, struct file_acquired *r,
             r->oserr = e;
             goto done;
         }
-        /* Registered BEFORE publication; on refusal the unpublished
-         * map and fd are disposed and the open is refused (Q12). */
+        /* Registered BEFORE publication, so no reader touches unprotected
+         * pages; on refusal the unpublished map and fd are disposed. */
         os_fault_id fid;
         e = os_fault_register(&view, &fid);
         if (e != OS_OK) {
@@ -1300,9 +1289,8 @@ static void acquire_work(file *f, file_job_slot *slot, struct file_acquired *r,
         }
         if (r->status == FILE_OK && stopped(ctx)) r->status = FILE_ERR_CANCELLED;
     }
-    /* Only a mapped backing keeps the original's descriptor: its bytes
-     * are read from that inode for its whole life. A copy's are not, so
-     * its descriptor closes here (owner read O2, review R5-B). */
+    /* Only a mapped backing keeps the original's descriptor: its bytes are read
+     * from that inode for its whole life. A copy's are not. */
     if (r->status == FILE_OK) {
         switch (r->mode) {
         case FILE_MODE_MMAP:
@@ -1436,8 +1424,8 @@ int file_msg_decode(const work_msg *m, file_msg *out)
         slot = &f->reload_job;
         break;
     }
-    /* Only the job this slot names (review N8): its work slot, epoch and
-     * generation. A superseded job or reused storage is refused. */
+    /* Only the job this slot names: its work slot, epoch and generation. A
+     * superseded job or reused storage is refused. */
     if (slot->h.epoch == 0 || m->slot_ != slot->h.slot || m->epoch_ != slot->h.epoch ||
         m->generation != slot->generation)
         return 1;
@@ -1508,8 +1496,8 @@ void file_close_begin(file *f)
     ASSERT(f != NULL);
     if (f->pool == NULL) return;
     file_watch_stop(f);
-    /* Every handle, finished or not: a finished job's undrained message
-     * then becomes stale in the pool too (header MESSAGES). */
+    /* Every handle, finished or not: a finished job's undrained message then
+     * becomes stale in the pool too. */
     file_job_slot *slots[] = { &f->open_job, &f->reload_job };
     for (size_t i = 0; i < sizeof slots / sizeof slots[0]; i++)
         if (slots[i]->h.epoch != 0) work_cancel(f->pool, slots[i]->h);
@@ -1689,10 +1677,10 @@ bool file_check(file *f, uint32_t *reasons)
             bits |= file_expectation_diff(&f->baseline, &now);
         }
     }
-    /* The source leg: the original the text reads, which only a mapped
-     * backing holds (owner read O2: a copy closed its descriptor at
-     * acquisition, so it has nothing to observe; review MF-F). The path
-     * leg above sees every change at the path for both kinds. */
+    /* The source leg: the original the text reads, which only a mapped backing
+     * holds (a copy closed its descriptor at acquisition, so it has nothing to
+     * observe). The path leg above sees every change at the path for both
+     * kinds. */
     if (f->backing != NULL && os_file_is_open(&f->backing->fd)) {
         file_source *b = f->backing;
         if (backing_poll_changed(b)) bits |= FILE_CHG_FAULTED;
@@ -1700,10 +1688,10 @@ bool file_check(file *f, uint32_t *reasons)
         file_expectation got;
         os_err oe = OS_OK;
         if (file_expectation_observe_fd(&b->fd, &got, &oe) != FILE_OK) {
-            bits |= FILE_CHG_METADATA; /* review N3 */
+            bits |= FILE_CHG_METADATA; /* a failed observation is a change */
             f->oserr = oe;
         } else {
-            bits |= file_expectation_diff(&want, &got); /* ctime included (MF6) */
+            bits |= file_expectation_diff(&want, &got); /* ctime included */
             if (got.stat.size < b->backing.len) bits |= FILE_CHG_TRUNCATED;
         }
     }
@@ -1729,11 +1717,10 @@ int file_resolve_keep(file *f)
     if (now.presence == FILE_PRESENT && now.stat.kind != OS_KIND_FILE)
         return FILE_ERR_CHANGED;
     if (f->backing != NULL) {
-        /* A mapped inode must still validate in full: any ctime move, a
-         * dropped link included, is indistinguishable from an in-place
-         * rewrite with mtime restored (MF6), so Keep refuses. A copy holds
-         * no original and validates by construction (O2): it can keep any
-         * disk state. */
+        /* A mapped inode must still validate in full: any ctime move, a dropped
+         * link included, is indistinguishable from an in-place rewrite with
+         * mtime restored, so Keep refuses. A copy holds no original and
+         * validates by construction: it can keep any disk state. */
         rc = file_source_validate(f->backing, &oe);
         if (rc == FILE_ERR_IO) f->oserr = oe;
         if (rc != FILE_OK) return rc;

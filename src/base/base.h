@@ -5,10 +5,10 @@
 #include <stdint.h>
 #include <stdbool.h>
 
-/* Arena and pool objects are single-owner. Init takes a handle with no
- * live reservation. Each reservation is writable and backed on first touch.
- * Preconditions below are ASSERTed (os.h, A15); a size the OS cannot reserve
- * is a return code. */
+/* Arena and pool objects are single-owner. Init takes a handle with no live
+ * reservation. Each reservation is writable and backed on first touch.
+ * Preconditions below are ASSERTed (os.h); a size the OS cannot reserve is a
+ * return code. */
 typedef struct base_arena {
     unsigned char *base;
     size_t         size;

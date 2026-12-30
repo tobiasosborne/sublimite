@@ -94,8 +94,8 @@ static bool keyboard_setup(x11_window *x)
     return ok;
 }
 
-/* The XI2 request layouts come from the donor; there is no local xcb-xinput
- * development library. The first two iovecs belong to xcb_send_request. */
+/* xcb-xinput has no development library here, so XI2 requests are sent as raw
+ * bytes. The first two iovecs belong to xcb_send_request. */
 static unsigned xi_send(xcb_connection_t *c, uint8_t *bytes, size_t len, bool reply)
 {
     struct iovec v[3] = {{0}, {0}, {bytes, len}};
@@ -275,7 +275,8 @@ static plat_result setup(x11_window *x, const plat_startup *cfg, plat_native_tar
     x->screen = *screens.data;
     visual(x->c, screens.data, target);
     display_setup(x);
-    /* E: donor defaults, applied independently to each delegated axis. */
+    /* (E) Default window size: a share of the work area, applied independently
+     * to each axis the caller left at zero. */
     uint32_t w = cfg->width ? cfg->width : x->surface.work_w_px * 60u / 100u;
     uint32_t h = cfg->height ? cfg->height : x->surface.work_h_px * 70u / 100u;
     if (!w) w = 1;
@@ -433,8 +434,8 @@ static void display_changed(x11_window *x, uint64_t now)
     plat_surface s = x->surface;
     x11_display_probe(&x->display, x->c, &x->screen, &s);
     if (xcb_connection_has_error(x->c)) return;
-    /* PE1: a notification orders the full value observed now, including
-     * when the server already returned to the previous value. */
+    /* Report the full value observed now, even when the server already returned
+     * to the previous one. */
     x->surface = s;
     plat_owner_event(x->p, (plat_event){.kind = PLAT_EV_SURFACE, .t0_ns = now, .u.surface = s});
 }

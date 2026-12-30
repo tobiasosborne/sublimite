@@ -1,4 +1,5 @@
-/* xi2.c - XI2 wire format by hand (P2.2). Offsets are from the XInput 2 protocol spec (DeviceEvent). */
+/* xi2.c - XI2 wire format by hand. Offsets are from the XInput 2 protocol spec
+ * (DeviceEvent). */
 #include "xi2.h"
 #include <string.h>
 

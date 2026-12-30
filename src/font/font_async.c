@@ -124,9 +124,9 @@ static font_async_rc measure(const font_async_caps *c, font_async_size *out, siz
     if (!c || !out || !c->font.faces || !c->font.scratch_bytes || !c->font.max_outlines ||
         !c->font.max_edges || !c->font.max_shape_visits ||
         !c->font.max_cell_width || !c->font.max_cell_height) return FONT_ASYNC_INVALID;
-    /* The largest trial tile doubles both dimensions of the 30 px bake.
-     * Keep the landed 512-edge and 32 Ki-visit grants. A stream-safe text
-     * key needs at most one starter and thirty marks/possible faces. */
+    /* (G) The largest tile doubles both dimensions of the 30 px bake, and a
+     * tile gets at most 512 edges and 32 Ki visits. A stream-safe text key
+     * needs at most one starter and thirty marks, so 31 faces and outlines. */
     if (c->font.max_cell_width > 32u || c->font.max_cell_height > 60u ||
         c->font.faces > 31u || c->font.max_outlines > 31u ||
         c->font.max_edges > 512u || c->font.max_shape_visits > 32768u)

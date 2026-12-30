@@ -20,11 +20,11 @@
 #define RENDER_ATTR_MASK      UINT16_C(0x0ff)
 #define RENDER_ATTR_WIDTH (RENDER_ATTR_WIDE_LEFT | RENDER_ATTR_WIDE_RIGHT)
 
-/* Pin ABI: four words and two halfwords (20 bytes). RGB is opaque
- * 0x00RRGGBB. A nonzero glyph_index is the image version of atlas_slot.
- * The inkless pair is {0, RENDER_NO_SLOT}. Wide halves are adjacent within
- * one row and match in color and non-width attrs. The right half is inkless.
- * Reserved is zero. Selection/cursor colors are resolved by the producer. */
+/* 20 bytes: four words and two halfwords. RGB is opaque 0x00RRGGBB. A nonzero
+ * glyph_index is the image version of atlas_slot. The inkless pair is {0,
+ * RENDER_NO_SLOT}. Wide halves are adjacent within one row and match in color
+ * and non-width attrs. The right half is inkless. Reserved is zero. The
+ * producer resolves selection and cursor colors. */
 typedef struct render_cell {
     uint32_t glyph_index, atlas_slot, fg, bg;
     uint16_t attrs, reserved;
@@ -78,11 +78,11 @@ typedef struct render_region_view {
     render_region_mode mode;
 } render_region_view;
 
-/* One coherent READY publication and its ancestor, including saved top.
- * input_first/input_last are both zero on an input-free repair. Submit
- * refuses a stamp as STALE unless base equals render_stats().accepted, FULL
- * included (zeros before the first frame), composition exceeds the last
- * accepted one, and buffer, layout_owner, layout_serial and paint are nonzero. */
+/* Names what an offer was made from and the frame it builds on.
+ * input_first/input_last are both zero on an input-free repair. Submit refuses
+ * a stamp as STALE unless base equals render_stats().accepted, FULL included
+ * (zeros before the first frame), composition exceeds the last accepted one,
+ * and buffer, layout_owner, layout_serial and paint are nonzero. */
 typedef struct render_stamp {
     uint64_t surface, geometry;
     render_generation font;

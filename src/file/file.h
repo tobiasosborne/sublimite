@@ -1,85 +1,45 @@
-/* L2 file: acquisition, fault registration, change detection, the save
- * transaction's file half, and reload (bead L2-1;
- * docs/decisions/L2-1-file.md; signed errata 3-5 of
- * docs/decisions/wave1-app-spec.md).
+/* L2 file: opening, change detection, the file half of a save, and reload.
  *
- * ACQUISITION. file_open_begin captures the path and submits one bulk job.
- * The job canonicalizes, opens, validates descriptor against path, reads
- * the prefix, then either reads the whole file (copy mode) or maps it and
- * registers the mapping with the fault service BEFORE anything is
- * published (wave1-os-fault-lease.md, L2 row). On registration refusal
- * (OS_E_NOSPC) the unpublished map and fd are released and the open fails
- * with FILE_ERR_NOSPC: refused visibly, never a silent copy fallback (Q12).
- * The job posts FILE_MSG_PREFIX_READY, then FILE_MSG_OPEN_READY or
- * FILE_MSG_OPEN_FAILED. The prefix the UI sees at PREFIX_READY stays in
- * the job's record, which only the UI frees: a failed open withdraws it
- * at OPEN_FAILED (file_prefix then returns NULL), so no reader outlives
- * its bytes. Reload is the same acquisition into a separate slot
- * (file_reload_begin / file_reload_tree): it builds a new registration
- * and leaves the old tree, registration and baseline intact until the UI
- * adopts the new tree.
+ * OPEN. file_open_begin submits one job that opens the file, reads the prefix,
+ * then either reads the whole file (copy mode) or maps it and registers the
+ * mapping with the fault service before anything is published. When no fault
+ * slot is free the open fails with FILE_ERR_NOSPC; it never falls back to a
+ * copy. The job posts FILE_MSG_PREFIX_READY, then FILE_MSG_OPEN_READY or
+ * FILE_MSG_OPEN_FAILED. A failed open withdraws the prefix (file_prefix then
+ * returns NULL). Reload acquires into a separate slot and leaves the old tree,
+ * registration and baseline intact until the UI takes the new tree.
  *
- * IDENTITY. One comparison type, file_expectation: ABSENT or
- * PRESENT(os_stat) (Q14). A failed observation is a separate result
- * (FILE_ERR_IO), never an absent or a zero-filled stat. One classifier,
- * file_expectation_diff, serves path checks and fd checks. Change
- * detection (file_check) combines the path observation, the held fd's
- * observation against the backing's baseline (ctime included: a
- * same-size in-place overwrite with mtime restored raises no SIGBUS and
- * moves only ctime), and one closing fault poll (os_fault_poll != OS_OK
- * or epoch != 0 means changed). Poll zeroes are never adopted as text.
- * A backing's baseline moves at exactly one point: our own rename over
- * that inode (file_temp_publish; the before/after fstat pair differs in
- * ctime and a falling link count only). Nothing else re-baselines.
+ * IDENTITY. file_expectation is the one comparison type: ABSENT or
+ * PRESENT(os_stat). A failed observation is a separate result (FILE_ERR_IO),
+ * never an absent or a zero-filled stat. ctime is always compared: an in-place
+ * overwrite of the same size with mtime restored raises no SIGBUS and moves
+ * only ctime. A mapped backing's baseline moves at one point only: our own
+ * rename over that inode (file_temp_publish).
  *
- * SAVE, FILE HALF. One controller owns saves: savectl (ruling O4). File
- * supplies the synchronous custody core, file_temp_*, and the one-shot
- * file_save_write over it; it has no save job, phase or message. The
- * caller owns the cutoff: a piece_snapshot, never the live tree.
- * Preparation writes a temp in the destination directory,
- * computes the new-file witness while writing (volume + inode + size +
- * CRC32C over all of S, journal.h SAVE(PREPARED)), gives the temp the
- * expected destination's metadata (or, for a new name, 0666 & ~the
- * startup creation mask), and syncs it. Custody (file_temp) then moves
- * through EMPTY, SYNCED, INSTALLED_UNSYNCED, HELD and DONE; each state
- * says what it owns (file_temp_state). The caller writes the journal's
- * PREPARED between prepare and publish. Publish renames at most once
- * (OS_RENAME_NOREPLACE when the expected destination is absent;
- * OS_E_EXIST is FILE_ERR_CHANGED; OS_E_NOTSUP refuses, never a racy
- * replace), syncs the directory, and verifies the path against the
- * written fd. The outcome is classified (file_pub). No retention, clone
- * or link of the replaced file (A23 rule 1). Cancellation reaches
- * the one long step through file_temp_prepare_job.
+ * SAVE. The caller owns the save and its cutoff: a piece_snapshot, never the
+ * live tree. file_temp_prepare writes and syncs a temp beside the destination
+ * and computes its witness; file_temp_publish renames it at most once, syncs
+ * the directory and verifies the path against the written fd. The replaced file
+ * is not kept, cloned or linked. file_temp_prepare_job is the form that a job
+ * can cancel.
  *
- * STATE. Every lifecycle is one enum under -Wswitch-enum with no
- * coordinating booleans: file_open_state, file_reload_state,
- * file_temp_state, file_watch_state. Close is two-phase
- * and non-blocking: file_close_begin cancels every job this file ever
- * submitted, file_close_ready reports their physical completion
- * (work_handle_finished per handle), file_close_finish releases. No
- * UI-thread sleep or spin exists in this module, and no const query
- * performs I/O. A worker whose work_publish meets a full mailbox retains
- * its immutable result and retries through work_continue.
+ * CLOSE is two-phase and does not block: file_close_begin, file_close_ready,
+ * file_close_finish. No call here sleeps or spins on the UI thread, and no
+ * const query performs I/O.
  *
- * MESSAGES. file_msg_decode accepts a message only from the job its
- * slot currently names (work slot, epoch and generation), so a message
- * of a superseded job or of reused storage is refused. After
- * file_close_begin every message of this file is stale in the pool
- * (each handle was cancelled), so storage may be freed once
- * file_close_finish returns even with messages still undrained.
+ * MESSAGES. file_msg_decode accepts a message only from the job its slot
+ * currently names, so a message of a superseded job or of reused storage is
+ * refused. After file_close_begin every message of this file is stale, so
+ * storage may be freed once file_close_finish returns even with messages still
+ * undrained.
  *
- * STORAGE. The file object is caller storage, zeroed before
- * file_open_begin (the work_pool pattern). Backings and buffers come
- * from src/base arenas (one reservation per backing, released by its
- * final owner on that thread); this module calls no malloc at all, so
- * the Law-2 window (snapshot retain, validator, foreground queries) is
- * allocation-free by construction.
+ * STORAGE. The file object is caller storage, zeroed before file_open_begin.
+ * Backings and buffers come from src/base arenas; this module calls no malloc.
  *
- * THREADS. file_* calls are UI-thread only except the file_temp_*
- * synchronous core and file_save_write (any one thread at a time per
- * temp), file_source_* (any thread), file_backing_validate with a null
- * ctx (any thread holding the backing), and the backing acquire/release
- * behind piece_backing. Errors are return codes. */
+ * THREADS. file_* calls are UI-thread only except: file_temp_* and
+ * file_save_write (any one thread at a time per temp), file_source_* (any
+ * thread), file_backing_validate with a null ctx (any thread holding the
+ * backing), and the backing's acquire and release behind piece_backing. */
 #ifndef FILE_FILE_H
 #define FILE_FILE_H
 
@@ -107,40 +67,36 @@ typedef enum file_err {
                         * or a mapped snapshot file did not create */
     FILE_ERR_POOL,     /* work_submit refused */
     FILE_ERR_DIRSYNC,  /* installed, but the directory barrier failed */
-    FILE_ERR_NOSPC,    /* fault-registry slots exhausted (Q12) */
+    FILE_ERR_NOSPC,    /* fault-registry slots exhausted */
     FILE_ERR_NOTSUP,   /* atomic NOREPLACE unavailable for an absent target */
     FILE_ERR_CONFLICT, /* the DESTINATION is foreign or unverifiable after
                         * the rename */
-    FILE_ERR_SOURCE    /* the SOURCE changed: the mapped original the
-                        * snapshot reads moved before or around the rename
-                        * (savectl takes another road than for the
-                        * destination; review N-C) */
+    FILE_ERR_SOURCE    /* the SOURCE changed: the mapped original the snapshot
+                        * reads moved before or around the rename; the
+                        * destination is not at fault */
 } file_err;
 
-/* Path diagnosis (A15: a name never reaches an ASSERT). An empty path is
- * FILE_ERR_IO with OS_E_INVAL; one ending in '/' (the root included)
- * names a directory: OS_E_ISDIR (FILE_ERR_NOTREG on open); a path of
- * OS_PATH_MAX bytes or more, or a leaf longer than NAME_MAX, is
- * OS_E_NAMETOOLONG. A relative path resolves against the working
- * directory (a bare leaf names "."); targets are canonical. */
+/* A bad path is a result, never an ASSERT. An empty path is FILE_ERR_IO with
+ * OS_E_INVAL; one ending in '/' (the root included) names a directory:
+ * OS_E_ISDIR (FILE_ERR_NOTREG on open); a path of OS_PATH_MAX bytes or more, or
+ * a leaf longer than NAME_MAX, is OS_E_NAMETOOLONG. A relative path resolves
+ * against the working directory (a bare leaf names "."); targets are
+ * canonical. */
 
-/* (G) v1's prefix bound (v1 file.h FILE_PREFIX_MAX): the first viewport
- * source and the EOL/BOM scan window, 1 MiB (P: 2^20). */
+/* (G) The first viewport's source and the EOL/BOM scan window: 1 MiB (P:
+ * 2^20). */
 #define FILE_PREFIX_MAX (1u << 20)
 
-/* (G) The journal's GENERATION prefix witness length (journal.h
- * JOURNAL_PREFIX_BYTES, 4096: one block capture already reads). File is
- * below journal, so the value is restated here; file_temp_verify
- * returns the CRC32C over the first min(size, FILE_WIRE_PREFIX_BYTES). */
+/* (G) The length of the prefix that file_temp_verify returns a CRC32C over.
+ * Must equal JOURNAL_PREFIX_BYTES (4096) of journal.h, a module above this one
+ * that file may not include. */
 #define FILE_WIRE_PREFIX_BYTES 4096u
 
-/* Copy below the threshold, map at or above it (a zero-length file is a
- * copy: there is nothing to map). (G) v1 policy carried (v1 file.c:10,
- * :137-142): min(256 MiB, phys/32), so a mapped open never holds more
- * than a thirty-second of RAM in page cache commitment terms and small
- * files never take a fault-registry slot. OS_FAULT_SLOTS is derived
- * from this constant (os.h): only files at or above it register, so
- * whoever lowers this threshold re-derives the slot count (A22/Q12). */
+/* Copy below the threshold, map at or above it (a zero-length file is a copy:
+ * there is nothing to map). (G) min(256 MiB, phys/32): a copy never takes more
+ * than a thirty-second of RAM, and small files never take a fault slot.
+ * OS_FAULT_SLOTS (os.h) is derived from this value: whoever lowers it
+ * re-derives the slot count. */
 uint64_t file_default_copy_threshold(void);
 
 typedef enum file_mode { FILE_MODE_COPY = 1, FILE_MODE_MMAP = 2 } file_mode;
@@ -164,7 +120,7 @@ typedef struct file_prefix_info {
 /* Pure scan; any bytes. Counts are exact over [p, p+n). */
 void file_prefix_scan(const uint8_t *p, size_t n, file_prefix_info *out);
 
-/* ---- expectation: ABSENT or PRESENT(os_stat) (Q14) ------------------- */
+/* ---- expectation: ABSENT or PRESENT(os_stat) -------------------------- */
 
 typedef enum file_presence { FILE_ABSENT = 0, FILE_PRESENT = 1 } file_presence;
 
@@ -175,9 +131,8 @@ typedef struct file_expectation {
     os_stat stat;
 } file_expectation;
 
-/* A borrowed path/expectation value (erratum 3): the canonical,
- * NUL-terminated name and what it is expected to be. A named absent
- * target carries its name and FILE_ABSENT. Copy it to retain it. */
+/* A path and what it is expected to be. A named absent target carries its name
+ * and FILE_ABSENT. Copy it to retain it. */
 typedef struct file_target {
     char path[OS_PATH_MAX];          /* canonical, NUL-terminated */
     file_expectation expectation;
@@ -214,11 +169,10 @@ int file_expectation_observe_at(const os_dir *dir, const char *name,
 int file_expectation_observe_fd(const os_file *fd, file_expectation *out,
                                 os_err *oserr);
 
-/* The new-file witness of SAVE(PREPARED) (journal.h: volume u64, inode
- * low/high u64, size u64, content CRC32C u32 over all of S, from the
- * written temp's fd; no times, because the rename changes ctime). File
- * computes it while writing the temp and never calls the journal: the
- * caller copies these fields into its PREPARED record. */
+/* Identifies the new file a save wrote, from the written temp's fd: volume,
+ * inode, size and the CRC32C of the whole text. No times, because the rename
+ * changes ctime. The caller keeps it to recognize the file after a crash
+ * (file_temp_recover). */
 typedef struct file_witness {
     uint64_t volume;
     uint64_t index_low;
@@ -227,19 +181,15 @@ typedef struct file_witness {
     uint32_t content_crc32c;
 } file_witness;
 
-/* CRC-32/ISCSI over [data, data+len), seeded with crc (pass 0 first).
- * File-local because file < journal: the journal's codec is above this
- * module. Agrees bit for bit with journal_crc32c. */
+/* CRC-32/ISCSI over [data, data+len), seeded with crc (pass 0 first). */
 uint32_t file_crc32c(uint32_t crc, const uint8_t *data, size_t len);
 
 /* ---- backing source lease --------------------------------------------- */
 
-/* The nullable owned-backing type (erratum 3): a reference to one
- * acquisition. A mapped backing holds the original's descriptor, mapping
- * and fault registration. A copy backing holds only its private bytes:
- * it closes the original's descriptor at the end of acquisition, since
- * nothing reads it afterwards, and it would pin a displaced original's
- * blocks (review R5-B; owner read O2). */
+/* A reference to one acquisition; may be NULL. A mapped backing holds the
+ * original's descriptor, mapping and fault registration. A copy backing holds
+ * only its private bytes: an open descriptor would pin a displaced original's
+ * blocks for nothing. */
 typedef struct file_backing_impl file_source;
 
 /* Retain the file's actual opened original independently of the file
@@ -249,8 +199,8 @@ typedef struct file_backing_impl file_source;
 int file_source_acquire(struct file *f, file_source **out);
 file_source *file_source_retain(file_source *source);
 void file_source_release(file_source *source);
-/* The backing's current baseline: the fd-captured acquisition stat with
- * the ctime our own rename moved it to (the one re-baselining point). */
+/* The backing's current baseline: the stat of the fd at acquisition, with the
+ * ctime our own rename moved it to. */
 os_stat file_source_stat(const file_source *source);
 file_mode file_source_mode(const file_source *source);
 /* Off-path full check (any thread): a mapped backing's held fd still
@@ -260,29 +210,23 @@ file_mode file_source_mode(const file_source *source);
  * FILE_ERR_IO. */
 int file_source_validate(file_source *source, os_err *oserr);
 
-/* The live backing-identity validator undo requires for a mutable
- * mapped document (piece.h piece_validate_fn; this exact signature). A
- * non-null ctx is the struct file, whose installed backing must be the
- * supplied one. A null ctx selects the source of the supplied
- * file-created mapped backing: its piece_backing.ctx is the file_source
- * for that mapping, and the backing is validated against its own
- * acquisition (erratum 5); a backing file did not create is refused. The
- * tree or snapshot reference pins that context through the last read
- * and physical retirement. It neither edits nor blocks and allocates
- * nothing: one fault poll and one fd stat, so a same-size in-place
- * overwrite (pristine epoch) still fails. Runs inside the Law-2 window. */
+/* The live backing-identity validator undo requires for a mutable mapped
+ * document (piece_validate_fn). A non-null ctx is the struct file, whose
+ * installed backing must be the supplied one. A null ctx validates the supplied
+ * backing against its own acquisition; a backing file did not create is
+ * refused. The caller's tree or snapshot reference keeps the backing alive. It
+ * neither edits nor blocks and allocates nothing: one fault poll and one fd
+ * stat, so it may run on the typing path. */
 bool file_backing_validate(void *ctx, const piece_backing *backing);
 
 /* ---- the save file half: temp custody ---------------------------------- */
 
-/* Custody (erratum 4). EMPTY owns nothing. Prepare hands off a synced,
- * unpublished temp in SYNCED. Publish may rename only from SYNCED and at
- * most once. PRE_RENAME may clean up a definitely unpublished temp and
- * finish DONE. INSTALLED_UNSYNCED retains the written fd and original
- * directory for barrier-only retry. VERIFIED, RENAME_UNCERTAIN and
- * CONFLICT retain both descriptors in HELD for verification,
- * reconciliation or discard. DONE owns nothing again. A temp in any
- * owning state also holds its retained file_source, if prepared with
+/* Custody. EMPTY owns nothing. SYNCED: a synced, unpublished temp; only this
+ * state may rename. INSTALLED_UNSYNCED: renamed, but the directory sync failed;
+ * keeps the written fd and the directory for a retry of the sync alone. HELD:
+ * keeps both descriptors after a verified, uncertain or conflicting rename, for
+ * verification, reconciliation or discard. DONE owns nothing again. A temp in
+ * any owning state also holds its retained file_source, if prepared with
  * one. */
 typedef enum file_temp_state {
     FILE_TEMP_EMPTY = 0,
@@ -292,7 +236,7 @@ typedef enum file_temp_state {
     FILE_TEMP_DONE
 } file_temp_state;
 
-/* Classified publication evidence (savectl seam table, file row 3). */
+/* What a publication did. */
 typedef enum file_pub {
     FILE_PUB_NONE = 0,       /* no publication attempted */
     FILE_PUB_PRE_RENAME,     /* definitely before rename: nothing installed */
@@ -311,10 +255,10 @@ typedef struct file_save_outcome {
     os_err oserr;
 } file_save_outcome;
 
-/* The displaced source's rename pair (file_temp_publish): NONE when no
- * displaced source was lent or nothing was renamed yet; OURS when the
- * pair showed our own rename only; FOREIGN when it showed more. A
- * FOREIGN pair makes every later verification of this custody CONFLICT,
+/* What the stats of the displaced source's fd around our rename showed
+ * (file_temp_publish): NONE when the custody has no displaced source or nothing
+ * was renamed yet; OURS when only our own rename showed; FOREIGN when more did.
+ * A FOREIGN pair makes every later verification of this custody CONFLICT,
  * retries included. */
 typedef enum file_source_pair {
     FILE_PAIR_NONE = 0,
@@ -347,53 +291,44 @@ typedef struct file_temp {
 #define FILE_SAVE_FORCE 1u /* publish even if the destination changed */
 
 /* Prepare: refuse a PRESENT expectation that is not a regular file
- * (FILE_ERR_NOTREG, before any open), create the temp beside dest_path,
- * write the snapshot's whole text (computing the witness), give it the
- * destination's metadata when the destination still is the expected
- * regular file (identity-checked through a non-blocking open; a
- * mismatch is FILE_ERR_CHANGED unless FORCE), else the new-file mode
- * 0666 & ~os_creation_mask(), sync, and capture the fd stat. The temp is
- * created 0600 & ~mask, so it is never wider than a new file's result
- * (P: (0600 & ~m) is a subset of (0666 & ~m)) and grants group and other
- * nothing an existing destination's mode lacks. The source is the
- * snapshot's own: when S reads a mapped backing, its piece_backing.ctx
- * is the file_source of that file-created mapping (erratum 5); custody
- * retains it for publish, and it is validated after the write. A mapped
- * backing file did not create is refused (FILE_ERR_STATE) before any
- * temp exists. A copy or private text has no source: its bytes are
- * private. Source validation protects bytes read from the source;
- * destination expectation protects what is overwritten. A changed source
- * is FILE_ERR_SOURCE, a changed destination FILE_ERR_CHANGED. On
- * FILE_OK the temp is SYNCED and nothing has been renamed. A fault, a
- * changed source or a cancel discards the temp. Any thread, one at a
- * time per temp. snap is borrowed for the call. */
+ * (FILE_ERR_NOTREG, before any open), create the temp beside dest_path, write
+ * the snapshot's whole text (computing the witness), give it the destination's
+ * metadata when the destination still is the expected regular file (a mismatch
+ * is FILE_ERR_CHANGED unless FORCE), else the new-file mode 0666 &
+ * ~os_creation_mask(), sync, and capture the fd stat. The temp is created 0600
+ * & ~mask, so it is never readable by more than the result will be.
+ * The source is the snapshot's own mapped backing: custody retains it for
+ * publish, and it is validated after the write. A mapped backing file did not
+ * create is refused (FILE_ERR_STATE) before any temp exists. A copy or private
+ * text has no source. A changed source is FILE_ERR_SOURCE, a changed
+ * destination FILE_ERR_CHANGED. On FILE_OK the temp is SYNCED and nothing has
+ * been renamed; on any error the temp is discarded. Any thread, one at a time
+ * per temp. snap is borrowed for the call. */
 int file_temp_prepare(file_temp *t, const char *dest_path,
                       const piece_snapshot *snap,
                       const file_expectation *expect, unsigned flags,
                       os_err *oserr);
-/* The same, run inside a work job: stop (NULL: never) is polled between
- * runs of the snapshot, and a cancelled job discards the temp and
- * reports FILE_ERR_CANCELLED. work.h asks a job to poll; without this a
- * close would wait for the whole write. */
+/* The same, run inside a work job: stop (NULL: never) is polled between runs of
+ * the snapshot, and a cancelled job discards the temp and reports
+ * FILE_ERR_CANCELLED, so a close need not wait for the whole write. */
 int file_temp_prepare_job(file_temp *t, const char *dest_path,
                           const piece_snapshot *snap,
                           const file_expectation *expect, unsigned flags,
                           const work_ctx *stop, os_err *oserr);
 /* Publish a SYNCED temp: re-observe the destination against the stored
- * expectation (unless FORCE), rename once (NOREPLACE when the
- * expectation is ABSENT and not FORCE), sync the directory, verify the
- * path against the written fd. When the custody's source (only a MAPPED
- * snapshot has one: its own backing) is the displaced inode, its fd is
- * stat'ed immediately before and after the rename. A copy has no source,
- * so a foreign write into the destination during our own rename is not
- * reported for it (review R5-A, a sub-window of N1). A pair differing in
- * ctime and a falling link count only
- * re-baselines that backing (so it keeps validating its intact bytes);
- * any other difference is FILE_PUB_CONFLICT with FILE_ERR_SOURCE. A
- * foreign or unverifiable destination is FILE_PUB_CONFLICT with
- * FILE_ERR_CONFLICT; a changed destination before the rename is
- * PRE_RENAME with FILE_ERR_CHANGED. Fills *out on every path after the
- * state check; the return is FILE_OK only for FILE_PUB_VERIFIED. Custody afterwards: DONE on PRE_RENAME,
+ * expectation (unless FORCE), rename once (NOREPLACE when the expectation is
+ * ABSENT and not FORCE; FILE_ERR_NOTSUP where the filesystem cannot), sync the
+ * directory, verify the path against the written fd.
+ * When the custody's source is the displaced inode, its fd is stat'ed
+ * immediately before and after the rename. A pair differing in ctime and a
+ * falling link count only re-baselines that backing, so it keeps validating its
+ * intact bytes; any other difference is FILE_PUB_CONFLICT with FILE_ERR_SOURCE.
+ * A copy has no source, so a foreign write into the destination during our own
+ * rename is not reported for it. A foreign or unverifiable destination is
+ * FILE_PUB_CONFLICT with FILE_ERR_CONFLICT; a changed destination before the
+ * rename is PRE_RENAME with FILE_ERR_CHANGED.
+ * Fills *out on every path after the state check; the return is FILE_OK only
+ * for FILE_PUB_VERIFIED. Custody afterwards: DONE on PRE_RENAME,
  * INSTALLED_UNSYNCED on a failed barrier, HELD otherwise. */
 int file_temp_publish(file_temp *t, file_save_outcome *out);
 /* Barrier-only retry: sync the original directory again and re-verify;
@@ -402,33 +337,25 @@ int file_temp_publish(file_temp *t, file_save_outcome *out);
  * the proof is checked first, and without it nothing is synced. Same
  * outcome contract; VERIFIED and CONFLICT leave custody HELD. */
 int file_temp_retry_barrier(file_temp *t, file_save_outcome *out);
-/* Compare the named destination to the held fd and verify the full
- * prepared witness (identity, size and content CRC32C, read back from
- * the fd) on a stable observation: the fd stat and the path's identity
- * are re-taken after the read and must be unchanged. On success return
- * the post-rename fd expectation and the CRC32C over the first
- * min(size, FILE_WIRE_PREFIX_BYTES) bytes. A destination mismatch
- * reports FILE_ERR_CHANGED, an observation failure its actual error. A
- * verified destination whose custody's displaced source moved beyond our
- * own rename (a FOREIGN pair) reports FILE_ERR_SOURCE, with the outputs
- * filled: the destination side is fine, the source side is not. Failure
- * preserves custody. INSTALLED_UNSYNCED or HELD only (FILE_ERR_STATE);
- * off the input path (it reads the whole file). */
+/* Compare the named destination to the held fd and verify the full prepared
+ * witness (identity, size and content CRC32C, read back from the fd); the file
+ * must not change while it is read. On success return the post-rename fd
+ * expectation and the CRC32C over the first min(size, FILE_WIRE_PREFIX_BYTES)
+ * bytes. A destination mismatch reports FILE_ERR_CHANGED, an observation
+ * failure its actual error. FILE_ERR_SOURCE means that the destination is
+ * verified and the outputs are filled, but the displaced source moved beyond
+ * our own rename. Failure preserves custody. INSTALLED_UNSYNCED or HELD only
+ * (FILE_ERR_STATE); off the input path (it reads the whole file). */
 int file_temp_verify(const file_temp *t, file_expectation *installed,
                      uint32_t *prefix_crc32c, os_err *oserr);
-/* Take an EMPTY (or DONE) temp and a selected open PREPARED's path and
- * witness. Open the named candidate (non-blocking, leaf symlinks not
- * followed) and its parent; on a stable fd/path match to the whole
- * witness, transfer the descriptors, destination name and witness to
- * the temp in INSTALLED_UNSYNCED. Finish with file_temp_retry_barrier.
- * On mismatch or I/O failure release every partial acquisition and
- * leave the temp EMPTY. The class is decided by the os_err the open
- * reports, nothing finer: OS_E_NOENT, OS_E_NOTDIR and OS_E_ACCESS mean the
- * named file is gone or unreadable (FILE_ERR_CHANGED); OS_E_LOOP and
- * OS_E_ISDIR mean it is not a regular file (FILE_ERR_NOTREG); every other
- * os_err (OS_E_IO, which also carries EMFILE and ENFILE, OS_E_NOMEM,
- * OS_E_AGAIN, OS_E_BUSY, OS_E_NOSPC, ...) is FILE_ERR_IO, which keeps the
- * recovery obligation. */
+/* After a crash: take an EMPTY (or DONE) temp and the path and witness of a
+ * save that was prepared. Open the named file (non-blocking, leaf symlinks not
+ * followed) and its parent; when it matches the whole witness, the temp holds
+ * it in INSTALLED_UNSYNCED. Finish with file_temp_retry_barrier. On mismatch or
+ * I/O failure the temp is left EMPTY. FILE_ERR_CHANGED: the named file is gone,
+ * unreadable or another one. FILE_ERR_NOTREG: it is not a regular file.
+ * FILE_ERR_IO: any other error of the open (EMFILE, ENOMEM and the like); the
+ * caller must try again later. */
 int file_temp_recover(file_temp *t, const char *path,
                       const file_witness *prepared, os_err *oserr);
 /* Release custody and reach DONE. A SYNCED temp is still ours and
@@ -450,8 +377,8 @@ int file_save_write(const char *dest_path, const piece_snapshot *snap,
 
 /* ---- the file object ---------------------------------------------------- */
 
-/* Worker-private progress of one job across continuation invocations:
- * the result record is complete and only its message is outstanding. */
+/* Worker-private progress of one job across work_continue: at RESULT_READY the
+ * result record is complete and only its message is outstanding. */
 typedef enum file_job_progress {
     FILE_JOB_WORKING = 0,
     FILE_JOB_RESULT_READY
@@ -486,8 +413,7 @@ typedef struct file_open_opts {
     uint32_t generation;     /* copied into every open message */
 } file_open_opts;
 
-/* Message kinds (work_msg.kind). Payload: file_msg_decode. 3 and 5 were
- * the removed save pipeline's. */
+/* Message kinds (work_msg.kind). Payload: file_msg_decode. */
 enum {
     FILE_MSG_OPEN_READY    = 0x46490001u,
     FILE_MSG_OPEN_FAILED   = 0x46490002u,
@@ -545,8 +471,8 @@ struct file {
     bool changed;          /* sticky, set by file_check / poll detection */
     uint32_t last_reasons; /* FILE_CHG_* of the latest check */
 
-    /* The owned watch object: one kernel queue and one slot per file,
-     * no process global (harvest §0.3). Borrow its fd for a waitset. */
+    /* The owned watch object: one kernel queue and one slot per file. Borrow
+     * its fd for a waitset. */
     os_watch watch;
     os_watch_slot watch_slot;
     os_watch_id watch_id;
@@ -592,9 +518,9 @@ file_mode file_open_mode(const file *f);
 const char *file_path(const file *f); /* canonical; "" while pending */
 os_err file_os_err(const file *f);
 bool file_open_ready(const file *f);
-/* The acquired baseline expectation (borrowed; copy to retain). Valid
- * from PREFIX_READY. This is the identity a one-buffer-per-identity
- * index keys on: stat.id of a PRESENT baseline (A23 rule 6). */
+/* The acquired baseline expectation (borrowed; copy to retain). Valid from
+ * PREFIX_READY. stat.id of a PRESENT baseline is the identity by which the
+ * caller finds a file that is already open. */
 const file_expectation *file_baseline(const file *f);
 
 /* Build the tree from the acquired content: piece_open_copy below the
@@ -614,31 +540,27 @@ void file_reload_discard(file *f);
 
 /* ---- change detection ---- */
 
-/* Observe the path against the path baseline and, for a mapped backing
- * only, the held fd and one closing fault poll against the backing's
- * baseline (a copy buffer's old inode backs nothing on screen). Returns
- * true when changed (sticky); *reasons (optional) receives this check's
- * FILE_CHG_* bits. A failed observation (path or fd) is a change:
- * FILE_CHG_METADATA, and file_os_err says why. UI thread; at most two
- * stats. */
+/* Observe the path against the path baseline and, for a mapped backing only,
+ * the held fd and one closing fault poll against the backing's baseline (a
+ * copy's old inode backs nothing on screen). Returns true when changed
+ * (sticky); *reasons (optional) receives this check's FILE_CHG_* bits. A failed
+ * observation (path or fd) is a change: FILE_CHG_METADATA, and file_os_err says
+ * why. UI thread; at most two stats. */
 bool file_check(file *f, uint32_t *reasons);
 bool file_changed(const file *f);
-/* "Keep mine": adopt the observed disk state as the new path baseline,
- * but only while the original's bytes provably remain the acquired
- * ones. A copy backing can keep anything. A mapped backing can keep a
- * changed path only while it still validates in full (fd stat with
- * ctime, pristine poll): any move of the mapped inode's ctime, a dropped
- * link included, is indistinguishable from an in-place rewrite with
- * mtime restored through another link or a held descriptor, so Keep
- * refuses (FILE_ERR_CHANGED, baseline preserved) and the caller
- * reloads (A23 rule 7). */
+/* "Keep mine": adopt the observed disk state as the new path baseline. A copy
+ * backing can keep anything. A mapped backing can keep a changed path only
+ * while it still validates in full: any move of the mapped inode's ctime, a
+ * dropped link included, may be an in-place rewrite of the bytes on screen, so
+ * Keep refuses (FILE_ERR_CHANGED, baseline preserved) and the caller
+ * reloads. */
 int file_resolve_keep(file *f);
-/* Watch the file's parent directory on the owned watch object.
- * file_watch_poll drains its queue (never waits); an event naming this
- * file (or the directory itself, or a queue overflow) runs file_check
- * and returns the sticky state. The baseline is the acquisition's:
- * a save through savectl never moves it, so savectl's host takes only
- * the wake from here and asks savectl_file_event for the verdict. */
+/* Watch the file's parent directory on the owned watch object. file_watch_poll
+ * drains its queue (never waits); an event naming this file (or the directory
+ * itself, or a queue overflow) runs file_check and returns the sticky state.
+ * The baseline is the acquisition's: a save through file_temp_* does not move
+ * it, so after a save the event is only a wake and the caller compares the path
+ * with the saved stat itself. */
 int file_watch_start(file *f);
 void file_watch_stop(file *f);
 int file_watch_fd(const file *f); /* borrowed: os_waitset_add, -1 if none */

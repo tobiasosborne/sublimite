@@ -1,4 +1,5 @@
-/* CFF INDEX, DICT and FDSelect validation adapted from the v1 font donor. */
+/* CFF INDEX, DICT and FDSelect validation, before stb reads the tables
+ * unchecked. */
 typedef struct cff_view {
     const unsigned char *d;
     uint64_t n, remaining;

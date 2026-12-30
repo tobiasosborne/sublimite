@@ -4,8 +4,9 @@
 
 #include <limits.h>
 
-/* (G) Signed inline capacity, and v1's per-call trim/reclaim work bound.
- * (P) Each external entry is one 16 B pair plus one 8 B count record. */
+/* (G) Spans a record holds inline, and records one call may retire, which
+ * bounds the work of a call on a large history. (P) Each external entry is one
+ * 16 B pair plus one 8 B count record. */
 enum {
     UNDO_INLINE = 8,
     UNDO_RECLAIM_RECORDS = 16,
@@ -75,10 +76,9 @@ typedef struct undo_slot {
     } value;
 } undo_slot;
 
-/* (G) v1 cfg.history_keys = 32,768 at oracle pin 6fec2e8, src/editor/buffers.c:256.
- * (P) A one-byte group charges two slots and the input byte. On LP64 the
- * slot is 264 B: 8 B owner + 48 B record prefix + 16 B inverse prefix +
- * eight 24 B entries. The resulting 529 B charge gives 17,334,272 B. */
+/* (G) 32,768 one-byte groups. (P) Each charges two slots and the input byte. On
+ * LP64 the slot is 264 B: 8 B owner + 48 B record prefix + 16 B inverse prefix
+ * + eight 24 B entries. The resulting 529 B charge gives 17,334,272 B. */
 #define UNDO_DEFAULT_CAP_BYTES (32768u * (2u * sizeof(undo_slot) + 1u))
 
 size_t undo_default_cap_bytes(void)
@@ -93,9 +93,10 @@ struct undo_slab {
     size_t live;
 };
 
-/* FAILED and REPLAY_FAILED: a call failed with the checkpoint open; only
- * the owner's undo_abort may follow (D1'). Each keeps the cleanup state of
- * its kind: pending forward records, or the replay views. */
+/* FAILED and REPLAY_FAILED: a call failed with the checkpoint open; only the
+ * owner's undo_abort may follow, because the owner must first release its
+ * provisional snapshots. Each keeps the cleanup state of its kind: pending
+ * forward records, or the replay views. */
 typedef enum undo_phase {
     UNDO_IDLE, UNDO_OPEN, UNDO_FAILED, UNDO_REPLAYING, UNDO_PREPARED, UNDO_REPLAY_FAILED
 } undo_phase;
@@ -361,7 +362,8 @@ static void trim(undo_log *u)
         evict_prefix(u, g, 1, g->records, g->bytes);
         visits++;
     }
-    /* The v1 bulk fallback bounds boundary visits on a large reduction. */
+    /* Still over the cap after the bounded loop: drop all undo groups in one
+     * step, so that a large reduction costs no visit per group. */
     if (u->bytes > u->cap && u->applied)
         evict_prefix(u, u->applied, u->applied_groups, u->applied_records, u->applied_bytes);
     if (u->bytes > u->cap) clear_redo(u);
