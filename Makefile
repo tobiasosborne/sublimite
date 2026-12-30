@@ -252,7 +252,7 @@ $(B)/rel/bench/edit_bench: $(B)/rel/bench/edit_bench.o $(call libs_of,rel,L2 L1 
 # tests/support/app_script.h. No archive holds any of them.
 APP_TEST_SUITES := app_test law2_app_test
 APP_TEST_OBJS := tests/support/app_faults.o
-APP_TEST_WRAPS := app_step os_path_canonical file_open_begin file_save_write
+APP_TEST_WRAPS := app_step os_path_canonical file_open_begin file_save_write os_rename_at os_dir_sync
 APP_TEST_LDFLAGS = $(foreach o,$(APP_TEST_OBJS),$(filter %/$(o),$^)) $(foreach s,$(APP_TEST_WRAPS),-Wl,--wrap=$(s))
 $(foreach t,$(APP_TEST_SUITES),$(eval LDFLAGS_$(t) = $$(APP_TEST_LDFLAGS)))
 $(foreach c,rel san tsan,$(foreach t,$(APP_TEST_SUITES),$(eval $(B)/$(c)/tests/$(t): $(addprefix $(B)/$(c)/,$(APP_TEST_OBJS)))))

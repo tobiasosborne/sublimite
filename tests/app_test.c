@@ -383,6 +383,37 @@ static void leaving(void)
     CHECK(client_wait(&c) == 0 && file_is(b, "last b", 6));
 }
 
+/* A save that fails: the text from before it counts as saved only while the file still holds it. */
+static void failed_saves(void)
+{
+    static const struct { app_script_fault fault; const char *file; uint64_t dirty; } cases[] = {
+        { RENAME_REFUSED, "precious", 0 }, { RENAME_OVERTAKEN, "theirs", 1 }, { DIR_SYNC_FAILS, "", 1 },
+    };
+    client c;
+    client_paths(&c, "failed-saves");
+    const char *a = client_file(&c, "a.txt");
+    client_start(&c);
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        file_put(a, "precious", 8);
+        uint64_t o = open_path(&c, a);
+        (void)hear(&c, ask(&c, "DELETE %u %u", (uint64_t)0, (uint64_t)8), "APPLY");
+        atomic_store(&script->fault, cases[i].fault);
+        (void)hear(&c, ask(&c, "SAVE"), "REFUSED");
+        atomic_store(&script->fault, SAVE_WORKS);
+        CHECK(file_is(a, cases[i].file, strlen(cases[i].file)));
+        CHECK(num(status(&c, o), ST_DIRTY) == 1);
+        (void)hear(&c, ask(&c, "UNDO"), "APPLY");
+        text_is(&c, o, "precious");
+        CHECK(num(status(&c, o), ST_DIRTY) == cases[i].dirty);
+        if (cases[i].fault == DIR_SYNC_FAILS) {     /* the file is ours: the next save asks nothing */
+            (void)hear(&c, ask(&c, "SAVE"), "SAVED");
+            CHECK(num(status(&c, o), ST_DIRTY) == 0 && file_is(a, "precious", 8));
+        }
+        CHECK(num(hear(&c, ask(&c, "CLOSE_DISCARD"), "CLOSED"), 2) == o);
+    }
+    client_quit(&c);
+}
+
 /* A session that ends while a file is being read answers for it. */
 static void quit_during_open(void)
 {
@@ -464,7 +495,7 @@ int main(int argc, char **argv)
         { "edits", edits }, { "membership", membership }, { "slow_open", slow_open },
         { "twin_opens", twin_opens }, { "caret", caret }, { "bad_requests", bad_requests },
         { "mapped", mapped }, { "full_fifo", full_fifo }, { "sleeping", sleeping }, { "leaving", leaving },
-        { "quit_during_open", quit_during_open },
+        { "quit_during_open", quit_during_open }, { "failed_saves", failed_saves },
     };
     app_script_map();
     for (size_t i = 0; i < sizeof tests / sizeof *tests; i++) {

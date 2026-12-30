@@ -8,7 +8,16 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+/* How a save goes wrong at the file's name. */
+typedef enum app_script_fault {
+    SAVE_WORKS = 0,
+    RENAME_REFUSED,     /* the name keeps the old file */
+    RENAME_OVERTAKEN,   /* another program's file takes the name right after ours */
+    DIR_SYNC_FAILS      /* the name holds our file, unconfirmed */
+} app_script_fault;
+
 typedef struct app_script {
+    _Atomic int fault;          /* an app_script_fault */
     _Atomic int hold_save;      /* the write of a save waits while set */
     _Atomic int hold_canonical; /* file acquisition waits while set */
     _Atomic uint64_t map_from;  /* smallest mapped original, 0 for the policy's */

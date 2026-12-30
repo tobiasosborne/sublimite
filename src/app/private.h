@@ -45,7 +45,7 @@ struct app_buffer {
     piece_tree *tree;           /* owned until edit exists, then borrowed */
     file_source *source;
     edit_buffer *edit;
-    uint64_t saved_id;          /* content of the file as last read or saved */
+    uint64_t saved_id;          /* content of the file as last read or saved; 0: of no text known */
     app_save_state save;        /* the last request's */
     uint64_t saves_ended;       /* two in a row can end alike */
     app_diagnosis save_why;     /* of any end but APP_SAVE_SAVED */

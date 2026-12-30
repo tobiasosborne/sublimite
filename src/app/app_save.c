@@ -62,6 +62,20 @@ app_result app_save_request(app_buffer *b, unsigned consent)
     return app_ok();
 }
 
+/* Whether the file can still be the one from before the save. */
+static bool file_kept(file_pub pub)
+{
+    switch (pub) {
+    case FILE_PUB_NONE:
+    case FILE_PUB_PRE_RENAME: return true;
+    case FILE_PUB_RENAME_UNCERTAIN:
+    case FILE_PUB_INSTALLED_UNSYNCED:
+    case FILE_PUB_VERIFIED:
+    case FILE_PUB_CONFLICT: return false;
+    }
+    return false;
+}
+
 static app_save_state settle(app_buffer *b, const app_save_job *j)
 {
     if (j->held) {
@@ -73,6 +87,7 @@ static app_save_state settle(app_buffer *b, const app_save_job *j)
     }
     b->save_why = app_why(APP_ORIGIN_FILE, j->err);
     b->save_why.native = (int)j->out.oserr;
+    if (!file_kept(j->out.pub)) b->saved_id = 0;    /* undo must not take an old text for the file's */
     switch ((file_err)j->err) {
     case FILE_OK:
         b->binding.expectation = j->out.installed;
