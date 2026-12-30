@@ -1,21 +1,19 @@
-/* src/font/gsub.c - bounded GSUB subset for emoji clusters (edit-v16).
- * docs/decisions/edit-v16.md. Every read is proven against the table length
- * twice: once by the validator (font_gsub_parse, which disables GSUB for the
- * face on any failure) and again at apply time, so a validator gap degrades
- * to "no substitution", never to an out-of-bounds read. */
+/* Bounded GSUB subset for emoji clusters. Every read is checked against the
+ * table length twice: once by the validator (font_gsub_parse, which disables
+ * GSUB for the face on any failure) and again at apply time, so a validator gap
+ * degrades to "no substitution", never to an out-of-bounds read. */
 #include "font/gsub.h"
 #include <string.h>
 
 /* (E) Validator budget: a table whose subtables are not shared is walked once,
- * about one step per 16-bit word (len / 2). 4x that admits legitimate sharing
- * (NotoEmoji-wght measured in the decision doc); a table needing more is
- * treated as malformed. Bounds parse time by the table length on hostile
- * input (offset aliasing). */
+ * about one step per 16-bit word (len / 2). 4x that admits legitimate sharing;
+ * a table needing more is treated as malformed. Bounds parse time by the table
+ * length on hostile input (offset aliasing). */
 #define FONT_GSUB_PARSE_FACTOR 4u
 /* (E) Per-cluster apply budget: 4x the worst work measured on the fixture's
- * heaviest 10-glyph arrays, 5990 ops (M, font_gsub_test 2026-10-16: ten
- * woman glyphs, 392 ligatures each): 4 * 5990 = 23960. Exhaustion means "no
- * substitution": the r8e projection is drawn. */
+ * heaviest 10-glyph arrays, 5990 ops (M, font_gsub_test: ten woman glyphs, 392
+ * ligatures each): 4 * 5990 = 23960. Exhaustion means "no substitution": the
+ * cluster's first emoji is drawn. */
 #define FONT_GSUB_APPLY_BUDGET 23960u
 
 enum { TAG_DFLT = 0x44464c54u, TAG_LATN = 0x6c61746eu, TAG_CCMP = 0x63636d70u,

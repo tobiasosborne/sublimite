@@ -1,4 +1,5 @@
-/* input.c - key/button translation, time mapping and repeat (P2.2). Pure: no X connection. */
+/* input.c - key/button translation, time mapping and repeat. Pure: no X
+ * connection. */
 #include "input.h"
 #include <string.h>
 
@@ -17,8 +18,8 @@ uint64_t x11_clock_map(x11_clock *c, uint32_t x_ms, uint64_t now_ns) {
             if (ns <= c->ref_ns && c->ref_ns - ns <= now_ns) stamp = c->ref_ns - ns;
         }
     }
-    /* The next sample unwraps against this sample. A mapping that would
-     * predict a future event tightens the estimate to local observation. */
+    /* The next sample unwraps against this one. A stamp that would lie in the
+     * future became now_ns, so the mapping follows the smallest delay seen. */
     *c = (x11_clock){true, x_ms, stamp};
     return stamp;
 }

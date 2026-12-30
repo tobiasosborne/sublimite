@@ -1,12 +1,10 @@
-/* Every kernel call goes through os (v2-0fv.13): local streams, the wait
- * set and its alarm, the pinned directory and the lock file. */
 #include "ipc.h"
 #include <string.h>
 
 /* EDIP codec. Decoded strings and stdin borrow wire storage. Byte 5's
  * activation flag enables a trailing block sized by header bytes 6 and 7. */
 /* Input ranges may not overlap the output buffer: writing the header would
- * rewrite the strings being measured and copied (edit-457.21 review §1). */
+ * rewrite the strings being measured and copied. */
 static bool overlaps(const void *a, size_t an, const uint8_t *wire, size_t capacity)
 {
     uintptr_t x=(uintptr_t)a, w=(uintptr_t)wire;
@@ -26,7 +24,7 @@ static bool string_ok(const uint8_t *p, size_t n)
     return n>=2 && n<=IPC_PATH_CAP && p[n-1]==0 && memchr(p,0,n-1)==NULL &&
         (p[0]=='/' || os_path_is_absolute((const char *)p));
 }
-/* edit-b6ai.8: opaque ids; printable, no space, no NUL inside. */
+/* Opaque ids; printable, no space, no NUL inside. */
 static bool activation_ok(const uint8_t *p, size_t n)
 {
     if(n<2 || n>IPC_ACTIVATION_CAP || p[n-1]!=0) return false;
@@ -74,7 +72,7 @@ static ipc_result ipc_wire_encode(const ipc_request *r, uint8_t *wire, size_t ca
 {
     /* A request comes from ipc_parse_args or ipc_wire_decode, which yield only
      * what this encoder accepts; anything else, or input aliasing the output,
-     * is a caller bug (A15). Only size limits are return codes. */
+     * is a caller bug. Only size limits are return codes. */
     ASSERT(r != NULL && wire != NULL && size != NULL);
     *size=0;
     ASSERT(r->cwd != NULL && r->count <= IPC_MAX_PATHS);
@@ -144,7 +142,7 @@ struct ipc_peer {
     uint64_t accepted_ms, active_ms;
 };
 /* Shared receive pool: IPC_RX_SMALL_COUNT slabs of IPC_RX_SMALL_SIZE and
- * IPC_RX_BIG_COUNT slabs of IPC_MAX_WIRE (edit-457.21 review §14). */
+ * IPC_RX_BIG_COUNT slabs of IPC_MAX_WIRE. */
 struct ipc_rx {
     uint8_t *small[IPC_RX_SMALL_COUNT], *big[IPC_RX_BIG_COUNT];
     size_t nsmall, nbig;
@@ -152,12 +150,13 @@ struct ipc_rx {
 struct budget { size_t bytes, callbacks, accepts; uint64_t now; };
 
 /* (P) sun_path holds 108 bytes; an abstract name gives one to the leading
- * NUL. A leaf keeps v1's 64-byte buffer (docs/decisions/v2-0fv.6.md). */
+ * NUL. */
 #define ABSTRACT_CAP 107u
 #define LEAF_CAP 64u
 typedef struct endpoint {
     bool abstract;
-    os_dir dir;                /* pinned, verified runtime directory; closed for abstract */
+    os_dir dir;                /* pinned, verified runtime directory, so replacing its path later
+                                * cannot redirect lock, bind or unlink; closed for abstract */
     char name[ABSTRACT_CAP];   /* leaf inside dir, or the abstract name */
 } endpoint;
 static const os_dir *ep_dir(const endpoint *ep) { return ep->abstract?NULL:&ep->dir; }
@@ -181,9 +180,7 @@ static uint64_t milliseconds(void)
 {
     return os_now_ns()/NS_PER_MS;
 }
-/* Peer credentials: a peer must run as our uid, on every endpoint. Tests
- * model a foreign peer by wrapping os_stream_peer_uid in their own link
- * (tests/ipc_seam.h); the shipped code has no override. */
+/* A peer must run as our uid, on every endpoint. */
 static bool own_peer(const os_stream *s)
 {
     uint32_t uid=0;
@@ -193,13 +190,12 @@ static void ep_close(endpoint *ep)
 {
     os_dir_close(&ep->dir);
 }
-/* Open and verify the runtime directory once; every later operation goes
- * through this descriptor, so renaming or replacing the path afterwards
- * cannot redirect lock, bind, chmod or unlink (edit-457.21 review §2). */
+/* Hex-encodes the display string, so that different displays never share an
+ * endpoint and any byte is legal in a file name. */
 static ipc_result display_suffix(const char *display, char *out, size_t cap)
 {
     out[0] = '\0';
-    if (display == NULL) return IPC_OK; /* legacy/general IPC callers */
+    if (display == NULL) return IPC_OK; /* no display: the general endpoint */
     size_t n = strlen(display);
     if (n == 0) return IPC_INVALID;
     if (cap < 3u || n > (cap - 3u) / 2u) return IPC_LIMIT;
@@ -246,9 +242,7 @@ static ipc_result resolve(const char *runtime, const char *display, endpoint *ep
     ep->abstract=true; return IPC_OK;
 }
 /* Private filesystem endpoint used when another uid has squatted the abstract
- * name (review §13): /run/user/<uid>. No environment variable moves it or the
- * abstract name; tests reach both through link-time seams (tests/ipc_seam.h,
- * v2-0fv.20). */
+ * name: /run/user/<uid>. No environment variable moves it. */
 static ipc_result resolve_fallback(const char *display, endpoint *ep)
 {
     ep_reset(ep);
@@ -327,8 +321,8 @@ ipc_result ipc_client_send_display(const char *runtime, const char *display, con
     uint64_t deadline=timeout_ms<0?OS_DEADLINE_NEVER:os_now_ns()+(uint64_t)timeout_ms*NS_PER_MS;
     if(rc==IPC_OK) rc=deliver(&ep,wire,n,r->wait,deadline);
     if(rc==IPC_PROTOCOL && (r->activation_token!=NULL || r->startup_id!=NULL)) {
-        /* edit-b6ai.8: a server of an earlier release refuses the activation
-         * block. Resend in the previous format: the files still open. */
+        /* A server of an earlier release refuses the activation block. Resend
+         * in the previous format: the files still open. */
         ipc_request plain=*r; plain.activation_token=plain.startup_id=NULL;
         if(ipc_wire_encode(&plain,wire,IPC_MAX_WIRE,&n)==IPC_OK) rc=deliver(&ep,wire,n,r->wait,deadline);
     }
@@ -406,9 +400,9 @@ static void process_peer(ipc_server *s, struct ipc_peer *p, ipc_open_callback ca
         flush_peer(s,p); return;
     }
     for(;;) {
-        /* Work budget (review §10): unread bytes stay in the kernel and the
-         * level-triggered wait set keeps the loop awake. A callback is only
-         * ever reached through a recv, so it always has budget. */
+        /* Work budget: unread bytes stay in the kernel and the level-triggered
+         * wait set keeps the loop awake. A callback is only ever reached
+         * through a recv, so it always has budget. */
         if(b->bytes==0 || b->callbacks==0) return;
         size_t target=p->expected?p->expected:24u;
         uint8_t *dst=p->wire!=NULL?p->wire:p->head;
@@ -462,9 +456,8 @@ bool ipc_server_token_live(const ipc_server *s, ipc_token token)
     }
     return false;
 }
-/* Request deadlines (review §11): the wait set's alarm, armed only while an
- * incomplete request exists, wakes the loop; expiry closes the peer without a
- * reply. */
+/* Request deadlines: the wait set's alarm, armed only while an incomplete
+ * request exists, wakes the loop; expiry closes the peer without a reply. */
 static void expire_peers(ipc_server *s, uint64_t now)
 {
     for(size_t i=0;i<IPC_MAX_CLIENTS;i++) {
@@ -686,7 +679,7 @@ ipc_result ipc_launcher_pair(int fds[2])
 ipc_result ipc_server_adopt_wait(ipc_server *s, int fd, ipc_token *token)
 {
     ASSERT(s != NULL && s->peers != NULL && fd >= 0 && token != NULL);
-    /* (P) 2^64 issued tokens: exhaustion stays a return code (A15). */
+    /* (P) 2^64 issued tokens: exhaustion stays a return code. */
     if(s->next_token==UINT64_MAX) return IPC_LIMIT;
     struct ipc_peer *p=NULL;
     for(size_t i=0;i<IPC_MAX_CLIENTS;i++) if(!peer_live(&s->peers[i])) { p=&s->peers[i]; break; }

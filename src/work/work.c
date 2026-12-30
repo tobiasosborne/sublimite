@@ -28,8 +28,8 @@ static uint32_t mailbox_count(const work_pool *p)
     return p->n_workers + (p->foreground_enabled ? 1u : 0u);
 }
 
-/* UI cursors enumerate the foreground mailbox immediately after the legacy
- * mailboxes; the worker has a fixed identity outside the legacy array. */
+/* Drain cursors number the foreground mailbox right after the bulk and raster
+ * ones; the worker itself has a fixed index outside that array. */
 static work_mailbox *mailbox_at(work_pool *p, uint32_t pos)
 {
     return pos == p->n_workers ? &p->foreground_mb : &p->mb[pos];

@@ -1,18 +1,21 @@
-/* L1 piece: the persistent piece tree behind src/piece/piece.h (v2-0fv.17;
- * design, invariants and evidence in docs/decisions/v2-0fv.17.md; geometry
- * and admission in docs/decisions/wave1-piece-pool.md).
+/* L1 piece: the persistent piece tree behind src/piece/piece.h.
  *
  * Ownership. Only the UI changes node and directory reference counts. A
  * snapshot's last release, on any thread, pushes the header onto its core's
- * retirement inbox (one compare-and-swap) and then drops its core owner; the
- * UI drains the inbox. The core's last owner, on whatever thread, frees the
- * ADD mappings and hands every extent to the reserve's inbox as one chain:
- * nodes and headers need no walk, they leave with their pages.
+ * retirement inbox (one compare-and-swap) and then drops its core owner; the UI
+ * drains the inbox. The core's last owner, on whatever thread, frees the ADD
+ * mappings and hands every extent to the reserve's inbox as one chain: nodes
+ * and headers need no walk, they leave with their pages.
  *
- * Storage. Leaves, branches and snapshot headers share one 400 B slot class
- * in core-owned page extents; ADD chunks, ADD directory nodes and the private
+ * Storage. Leaves, branches and snapshot headers share one 400 B slot class in
+ * core-owned page extents; ADD chunks, ADD directory nodes and the private
  * ORIGINAL copy are separate base mappings. Every call that can need slots
- * claims them from the current shape before it changes anything. */
+ * claims them from the current shape before it changes anything.
+ *
+ * Counts. A leaf entry carries (bytes, newlines), a branch entry its subtree's
+ * sums. A newline count is at most the bytes it covers, so PIECE_MAX_LENGTH
+ * keeps bit 63 of a branch sum free for the unknown flag and UINT32_MAX free as
+ * a leaf's unknown mark. */
 #include "piece/piece.h"
 
 #include <stdatomic.h>
@@ -39,10 +42,9 @@
 #define PIECE_DIR_BITS 6u
 #define PIECE_DIR_FAN (1u << PIECE_DIR_BITS)
 
-/* Owners of a core (its tree, one per live snapshot header) and of a
- * snapshot header (each retain). 64 bits cannot wrap: every owner occupies
- * storage of its own, so 2^64 owners cannot exist in a 2^47- or 2^56-byte
- * address space (P); the ASSERTs at each increment state that bound. */
+/* Owners of a core (its tree, one per live snapshot header) and of a snapshot
+ * header (each retain). 64 bits cannot wrap: every owner occupies at least one
+ * byte of an address space smaller than 2^64 bytes (P). */
 typedef uint64_t piece_owners;
 
 typedef struct piece_node piece_node;
@@ -63,8 +65,8 @@ typedef struct piece_leaf_entry {
     uint32_t bytes, nl;
 } piece_leaf_entry;
 
-/* The 16 B prefix (x86-64: offset 0 refs, 4 count, 6 height, 7 padding,
- * 8 the retirement link) is signed with the 400 B slot. refs saturates
+/* The prefix must stay 16 B (offset 0 refs, 4 count, 6 height, 7 padding, 8 the
+ * retirement link) for the node to fit its 400 B slot. refs saturates
  * (PIECE_REFS_STUCK). */
 struct piece_node {
     uint32_t refs;
@@ -114,25 +116,25 @@ struct piece_view {
     uint64_t length, revision;
 };
 
-/* Provisional lifetimes (piece.h Snapshots, D1'). A take while a
- * checkpoint is open names that checkpoint's restore header as its cell;
- * the cell's `inside` counts the live headers naming it, and each one's last
- * release drops its count. While the checkpoint is open those headers are
- * exactly its provisional snapshots, so abort checks inside == 0. After
- * commit they are ordinary and their releases count against a cell no open
- * checkpoint names: a header is the restore view of a checkpoint with inside
- * takes at most once (an inside take replaces the cache, and the cache never
- * returns to an older header). A cell's slot outlives its own release until
- * its count is zero, so the identity a release compares never names a reused
- * slot: the retiring UI sets PIECE_CELL_RETIRED, and the release that finds
- * it with the last count requeues the cell for its slot. */
+/* Provisional lifetimes. A take while a checkpoint is open names that
+ * checkpoint's restore header as its cell; the cell's `inside` counts the live
+ * headers naming it, and each one's last release drops its count. While the
+ * checkpoint is open those headers are exactly its provisional snapshots, so
+ * abort checks inside == 0. After commit they are ordinary and their releases
+ * count against a cell no open checkpoint names: a header is the restore view
+ * of a checkpoint with inside takes at most once (an inside take replaces the
+ * cache, and the cache never returns to an older header). A cell's slot
+ * outlives its own release until its count is zero, so the identity a release
+ * compares never names a reused slot: the retiring UI sets PIECE_CELL_RETIRED,
+ * and the release that finds it with the last count requeues the cell for its
+ * slot. */
 #define PIECE_CELL_RETIRED (UINT64_C(1) << 63)
 
 struct piece_snapshot {
     piece_view view;
     _Atomic(piece_owners) owners;
     piece_snapshot *retired;
-    uint64_t add_length; /* the readable ADD prefix pinned at take (erratum (i)) */
+    uint64_t add_length; /* the readable ADD prefix pinned at take */
     piece_snapshot *cell; /* the checkpoint's restore header, or NULL: taken outside */
     _Atomic(uint64_t) inside; /* as a cell: headers naming it, PIECE_CELL_RETIRED once retired */
 };
@@ -179,8 +181,8 @@ struct piece_tree {
     uint32_t mark_count;
 };
 
-/* Storage a command needs beside slots, admitted with them as one
- * requirement (A24): ADD chunks and directory nodes for appended bytes. */
+/* Storage a command needs beside slots, admitted with them as one requirement:
+ * ADD chunks and directory nodes for appended bytes. */
 typedef enum piece_extra {
     PIECE_EXTRA_NONE,
     PIECE_EXTRA_ADD
@@ -208,7 +210,7 @@ void piece_test_set_height_limit(unsigned levels)
     ASSERT(levels <= PIECE_MAX_HEIGHT);
     piece_height_limit = levels;
 }
-/* ADD directory levels walked or copied, process-wide (A7's begin check). */
+/* ADD directory levels walked or copied, process-wide. */
 static atomic_size_t piece_dir_steps;
 #define PIECE_DIR_STEP() atomic_fetch_add_explicit(&piece_dir_steps, 1, memory_order_relaxed)
 #else
@@ -367,17 +369,12 @@ static piece_node *piece_node_new(piece_core *c, unsigned height)
     return n;
 }
 
-/* A node's references saturate (A24, node reference counts). The bound on
- * them is installed memory, not structure or address space: 2^32 references
- * need about 2^32 x 400 B = 1.7 TB of live slots (P), well inside a 2^47-byte
- * space, so an ASSERT would be wrong (A15). A 64-bit count does not fit the
- * signed 16 B prefix beside count (2 B), height (1 B) and the 8 B retirement
- * link: 8 + 2 + 1 + 8 = 19 B > 16 B (P). So the count
- * sticks at UINT32_MAX: a stuck node is never freed while its core lives
- * (its slot returns with the core's extents at the last release), a leak
- * of one node when about 1.7 TB is in use, never an early free and never an
- * abort. A stuck node reads as shared everywhere (refs > 1), so it is
- * copied, never written in place. */
+/* A node's references saturate. 2^32 references need about 2^32 x 400 B = 1.7
+ * TB of live slots (P): a large machine can hold that, so an ASSERT would be
+ * wrong, and a 64-bit count does not fit the 16 B prefix. A stuck node is never
+ * freed while its core lives (its slot returns with the core's extents): a leak
+ * of one node, never an early free. It reads as shared everywhere (refs > 1),
+ * so it is copied, never written in place. */
 #define PIECE_REFS_STUCK UINT32_MAX
 
 static void piece_node_get(piece_node *n)
@@ -466,9 +463,10 @@ static void piece_add_drop(piece_core *c, piece_add *a)
 }
 
 /* The UI drains the retirement queue (piece_reclaim, admission of edits and
- * companion storage, close; never resolve, A24). One step drops one
- * reference: a branch keeps its remaining children as the continuation, so
- * a large revision retires in bounded increments. Returns the steps done. */
+ * companion storage, close; never resolve, whose work per call is bounded by
+ * its budget). One step drops one reference: a branch keeps its remaining
+ * children as the continuation, so a large revision retires in bounded
+ * increments. Returns the steps done. */
 static size_t piece_retire(piece_core *c, size_t budget)
 {
     size_t done = 0;
@@ -616,9 +614,8 @@ static void piece_claim_note(piece_core *c, size_t slots)
 #endif
 }
 
-/* A26 step 1's slot half: true when the core's free slots and the reserve's
- * whole extents (its inbox taken first) cover `slots`. Neither drains
- * retirement nor asks base. */
+/* True when the core's free slots and the reserve's whole extents (its inbox
+ * taken first) cover `slots`. Neither drains retirement nor asks base. */
 static bool piece_local(piece_core *c, size_t slots)
 {
     if (slots <= c->free_slots) return true;
@@ -626,8 +623,8 @@ static bool piece_local(piece_core *c, size_t slots)
     return slots <= piece_available(c);
 }
 
-/* Resolve's claim: never walks the retirement queue (A24), so one call
- * visits at most its budget in nodes. */
+/* Resolve's claim: never walks the retirement queue, so one call visits at most
+ * its budget in nodes. */
 static bool piece_claim_unretired(piece_core *c, size_t slots)
 {
     piece_claim_note(c, slots);
@@ -827,14 +824,14 @@ static size_t piece_original_chunk(const piece_core *c, uint64_t start)
     return (size_t)piece_min(PIECE_CHUNK, c->length - start);
 }
 
-/* Newlines in [0, at) of the private chunk that starts at coordinate
- * start: its 512 B block prefix plus at most 511 bytes read. A chunk total
- * is read only where it is final: at the end of a private ORIGINAL chunk
- * (immutable), or at the end of a full ADD chunk (no append reaches a full
- * chunk again; an abort rewrites only past an unaligned mark, and every view
- * that saw past it was provisional and released before the abort, D1').
- * Every other field read was written before any byte the view can name, so
- * any view on any thread may call this while the UI appends. */
+/* Newlines in [0, at) of the private chunk that starts at coordinate start: its
+ * 512 B block prefix plus at most 511 bytes read. A chunk total is read only
+ * where it is final: at the end of a private ORIGINAL chunk (immutable), or at
+ * the end of a full ADD chunk (no append reaches a full chunk again; an abort
+ * rewrites only past an unaligned mark, and every view that saw past it was
+ * provisional and released before the abort). Every other field read was
+ * written before any byte the view can name, so any view on any thread may call
+ * this while the UI appends. */
 static uint32_t piece_private_prefix(const piece_view *v, uint64_t start, size_t at)
 {
     uint64_t off = start & ~PIECE_SPAN_ADD;
@@ -1136,8 +1133,8 @@ piece_err piece_snapshot_take(piece_tree *t, piece_snapshot **out)
         return PIECE_OK;
     }
     piece_core *c = t->view.core;
-    /* One header, exact (A26): the fast path when the slot is local, else
-     * steps 2-4. */
+    /* One header: the fast path when the slot is local, else the full
+     * admission. */
     if (piece_local(c, 1)) {
         piece_claim_note(c, 1);
     } else {
@@ -1180,7 +1177,8 @@ piece_read_result piece_snapshot_read_span(const piece_snapshot *s, piece_span s
     bool add = (span.src & PIECE_SPAN_ADD) != 0;
     uint64_t a = span.src & ~PIECE_SPAN_ADD;
     uint64_t store = add ? s->add_length : c->length;
-    /* The whole span, in the signed order, before a + skip is formed. */
+    /* The whole span is checked before a + skip is formed, so the sum cannot
+     * wrap. */
     if (!span.len || a > store || span.len > store - a || skip > span.len) return PIECE_READ_RANGE;
     if (skip == span.len) return PIECE_READ_OK;
     if (!capacity) return PIECE_READ_RANGE;
@@ -1267,7 +1265,7 @@ piece_err piece_replenish(piece_tree *t)
     size_t target = 1u + piece_delete_claim(height) + piece_insert_claim(next) + 1u;
     /* Extents of a core whose last owner let go after its close wait in the
      * inbox; take them even with no slot deficit, so the trim below returns
-     * them to base (Astra 7b-G). */
+     * them to base. */
     piece_reserve_inbox(r);
     if (!piece_fund(c, target, true)) return PIECE_ERR_NOMEM;
     size_t shortfall = target > c->free_slots ? target - c->free_slots : 0;
@@ -1314,12 +1312,12 @@ const piece_backing *piece_view_backing(const piece_view *v)
     return piece_mapped(v->core) ? &v->core->backing : NULL;
 }
 
-/* Cuts e at `at`. A counted entry counts one part and derives the other
- * by subtraction: a private one counts its left part from block prefixes
- * (at most 2 x 511 B read); a mapped one scans its shorter half (at most
- * PIECE_CHUNK / 2 = 32,768 B, piece.h Lines) and keeps the result only if
- * the closing poll reports epoch 0 and the count fits. An unknown entry's
- * halves stay unknown and nothing is read. */
+/* Cuts e at `at`. A counted entry counts one part and derives the other by
+ * subtraction: a private one counts its left part from block prefixes (at most
+ * 2 x 511 B read); a mapped one scans its shorter half (at most PIECE_CHUNK / 2
+ * = 32,768 B) and keeps the result only if the closing poll reports epoch 0 and
+ * the count fits. An unknown entry's halves stay unknown and nothing is
+ * read. */
 static void piece_cut(const piece_view *v, piece_entry e, uint64_t at,
                       piece_entry *left, piece_entry *right)
 {
@@ -1583,7 +1581,8 @@ bool piece_lines_start(const piece_view *v, uint64_t line, uint64_t *off, uint64
                 /* One pass to the line-th LF of this entry (1 <= line <= its
                  * count). If the bytes hold fewer (a fault or an unsignalled
                  * overwrite), the entry blocks: *off stays at its start,
-                 * *before the exact count before it (FAULTS decides). */
+                 * *before the exact count before it, and the closing poll
+                 * decides. */
                 const uint8_t *bytes = piece_data(v, e.as.src);
                 const uint8_t *lf = scan_find_nth_newline(bytes, (size_t)e.bytes, line - 1u);
                 piece_note_read(v, e.as.src, lf ? (size_t)(lf - bytes) + 1u : (size_t)e.bytes);
@@ -1639,10 +1638,10 @@ bool piece_lines_adopt(piece_tree *t, os_fault_id source, uint64_t first,
     return true;
 }
 
-/* Run the deletion geometry against bounded shadow nodes only after the
- * scalar upper bound was refused. The shadow uses the same splices and
- * merges and never reads source bytes. The signed bound counts every
- * possible copy even when the live node is exclusive. */
+/* Run the deletion geometry against bounded shadow nodes only after the scalar
+ * upper bound was refused. The shadow uses the same splices and merges and
+ * never reads source bytes. The scratch bound counts every possible copy even
+ * when the live node is exclusive. */
 #define PIECE_DELETE_SCRATCH (4u * PIECE_MAX_HEIGHT + 3u)
 
 typedef struct piece_shadow_node {
@@ -2247,23 +2246,23 @@ static piece_node *piece_insert_apply(piece_view v, uint64_t off, piece_input in
     return path.node[path.height];
 }
 
-/* ---- Admission (piece.h STORAGE; A26) ----------------------------------
+/* ---- Admission ----------------------------------------------------------
  *
- * Exact at quiescence; a sequence, not a loop: at most two plans and one
- * base request per call.
+ * Exact when no other thread is releasing; a sequence, not a loop: at most two
+ * plans and one base request per call.
  * 1. Fast path: the scalar claim (begin, a deletion, a one-chunk insertion of
- *    copied bytes, a take) and the companion storage (room in the ADD tail
- *    chunk) are both local: proceed, no plan, no base call. The typing path
- *    after a successful replenish.
+ * copied bytes, a take) and the companion storage (room in the ADD tail chunk)
+ * are both local: proceed, no plan, no base call. The typing path after a
+ * successful replenish.
  * 2. Otherwise the exact plan; nothing missing: proceed, no drain.
  * 3. Otherwise every local source once: drain this core's retirement queue,
- *    take the reserve and its inbox, plan again (the drain can remove the
- *    sharing that made copies necessary); nothing missing: proceed.
+ * take the reserve and its inbox, plan again (the drain can remove the sharing
+ * that made copies necessary); nothing missing: proceed.
  * 4. Return to base every whole free extent beyond the exact slot need, then
- *    ask base once for exactly the remainder: granted, proceed; refused,
- *    PIECE_ERR_NOMEM with nothing changed.
- * A release on another thread can land just after base refused: that call
- * may be refused where a retry would not be. Nothing latches. */
+ * ask base once for exactly the remainder: granted, proceed; refused,
+ * PIECE_ERR_NOMEM with nothing changed.
+ * A release on another thread can land just after base refused: that call may
+ * be refused where a retry would not be. Nothing latches. */
 
 typedef enum piece_plan_kind {
     PIECE_PLAN_FIXED,   /* a given slot count (takes, captures) */
@@ -2359,7 +2358,7 @@ static bool piece_plan_covered(const piece_tree *t, const piece_plan *plan, piec
     return plan->slots <= piece_available(t->view.core) && piece_extra_local(t, extra, add_bytes);
 }
 
-/* A26 steps 2-4 (step 1 is each caller's fast path). */
+/* Steps 2-4 of the admission (step 1 is each caller's fast path). */
 static piece_err piece_admit(piece_tree *t, piece_plan *plan, piece_extra extra, uint64_t add_bytes,
                              piece_add **dir)
 {
@@ -2410,15 +2409,15 @@ static piece_err piece_edit(piece_tree *t, uint64_t off, uint64_t del, piece_inp
     unsigned height = view.root->height;
     if (del && height >= piece_height_limit && piece_delete_grows(view.root, off, del))
         return PIECE_ERR_RANGE;
-    /* Companion storage from what is inserted, not from the pointer: a
-     * deletion may pass bytes with n == 0 and must prepare (and so hold) no
-     * ADD reference (Astra's admission read, step 1). */
+    /* Companion storage from what is inserted, not from the pointer: a deletion
+     * may pass bytes with n == 0 and must prepare (and so hold) no ADD
+     * reference. */
     bool copies = input.bytes && input.length;
     piece_extra extra = copies ? PIECE_EXTRA_ADD : PIECE_EXTRA_NONE;
     piece_add *dir = view.add;
 
-    /* 1. The scalar claims: 4h + 3 to delete; 2h' + 3 to insert one chunk of
-     * copied bytes, h' the height the deletion can leave (piece.h Editing). */
+    /* Step 1. The scalar claims: 4h + 3 to delete; 2h' + 3 to insert one chunk
+     * of copied bytes, h' the height the deletion can leave. */
     bool scalar = !input.length || (input.bytes && input.segments == 1);
     unsigned grown = del && height < PIECE_MAX_HEIGHT ? height + 1u : height;
     size_t claim = (del ? piece_delete_claim(height) : 0) + (input.length ? piece_insert_claim(grown) : 0);
@@ -2522,23 +2521,22 @@ piece_err piece_capture(piece_tree *t, uint64_t off, uint64_t len, piece_span *o
         written += n;
     }
     piece_add_publish(t, add, len);
-    /* The readable ADD prefix grew: a cached take keeps its old one
-     * (erratum (i)). The text and the live revision are unchanged. */
+    /* The readable ADD prefix grew, and a cached snapshot shows the old one.
+     * The text and the live revision are unchanged. */
     piece_uncache(t);
     *out = (piece_span){ PIECE_SPAN_ADD | start, len };
     return PIECE_OK;
 }
 
-/* One resolve call (piece.h Lines; A24 on Astra 7b-D and -E). The sweep
- * walks the live tree in document order from the cursor, one budget unit
- * per node entered. Ownership is decided on the visited path: a node is
- * shared when it or an ancestor on that path has another owner (a copied
- * parent shares its children). An entry under exclusive nodes only is
- * rewritten in place and needs no slot; a shared path is copied up to the
- * first exclusive ancestor, one claimed slot per copy, funded from free
- * slots, the reserve and base, never from the retirement queue. When a copy
- * cannot be funded the sweep stops there and keeps what it attached before;
- * the cursor stays at or before the first entry it could not publish. */
+/* One resolve call. The sweep walks the live tree in document order from the
+ * cursor, one budget unit per node entered. Ownership is decided on the visited
+ * path: a node is shared when it or an ancestor on that path has another owner
+ * (a copied parent shares its children). An entry under exclusive nodes only is
+ * rewritten in place and needs no slot; a shared path is copied up to the first
+ * exclusive ancestor, one claimed slot per copy, funded from free slots, the
+ * reserve and base, never from the retirement queue. When a copy cannot be
+ * funded the sweep stops there and keeps what it attached before; the cursor
+ * stays at or before the first entry it could not publish. */
 typedef struct piece_sweep {
     const piece_view *view;
     size_t budget;
@@ -2606,7 +2604,7 @@ static piece_node *piece_resolve_node(piece_sweep *sweep, piece_node *n, uint64_
             } else {
                 if (!sweep->budget || sweep->stopped) break;
                 /* The whole sweep state before the child: a discarded copy
-                 * restores all of it at once (Astra 7b re-read H). */
+                 * restores all of it at once. */
                 piece_sweep before = *sweep;
                 size_t rewrites = sweep->rewrites;
                 piece_node *child = e.as.child;

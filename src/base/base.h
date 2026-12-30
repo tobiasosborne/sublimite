@@ -5,10 +5,10 @@
 #include <stdint.h>
 #include <stdbool.h>
 
-/* Arena and pool objects are single-owner. Init takes a handle with no
- * live reservation. Each reservation is writable and backed on first touch.
- * Preconditions below are ASSERTed (os.h, A15); a size the OS cannot reserve
- * is a return code. */
+/* Arena and pool objects are single-owner. Init takes a handle with no live
+ * reservation. Each reservation is writable and backed on first touch.
+ * Preconditions below are ASSERTed (os.h); a size the OS cannot reserve is a
+ * return code. */
 typedef struct base_arena {
     unsigned char *base;
     size_t         size;
@@ -52,9 +52,6 @@ void  base_pool_put(base_pool *p, void *ptr);
  * Blocks still held become invalid; O(1), touches no block. */
 void  base_pool_reset(base_pool *p);
 void  base_pool_free(base_pool *p);
-
-/* ---- SIMD dispatch: cached after first call ---------------------------- */
-bool base_cpu_has_avx2(void);
 
 /* Release builds interpose malloc, calloc and realloc. The guard is inert
  * in sanitizer builds, whose runtime owns those entry points. The thread

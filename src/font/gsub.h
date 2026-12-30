@@ -2,8 +2,8 @@
 #define FONT_GSUB_H
 #include "font/font.h"
 
-/* Unicode 15.1's longest RGI emoji ZWJ sequence has ten scalars. The
- * enabled-lookup limit is the donor's four times Noto's four lookups. */
+/* Unicode 15.1's longest RGI emoji ZWJ sequence has ten scalars. (G) Four times
+ * the four lookups that Noto enables. */
 enum { FONT_GSUB_MAX_GLYPHS = 10, FONT_GSUB_MAX_LOOKUPS = 16 };
 
 typedef struct font_gsub {

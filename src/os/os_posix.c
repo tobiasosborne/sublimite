@@ -367,15 +367,12 @@ os_err os_file_set_perm(os_file *f, uint32_t perm)
     return rc == 0 ? OS_OK : fail();
 }
 
-/* The creation mask, read once from the "Umask:" line of
- * /proc/self/status (Linux >= 4.7, fs/proc/array.c). Reading it there
- * changes nothing, so no window exists in which another thread creates a
- * file under an altered mask, and no assumption about threads is needed;
- * umask(2) is never called. Unreadable or unparsable: 077, the private
- * side. (P) The line follows "Name:" and a task name of at most 15
- * bytes, each escaped to at most 4 ("\ooo"), so it ends within
- * 6 + 60 + 1 + 7 + 4 + 1 = 79 bytes; 256 B holds it. The once guard is
- * one of the process globals os keeps (docs/decisions/L2-1-file.md §8). */
+/* The creation mask, read once from the "Umask:" line of /proc/self/status
+ * (Linux >= 4.7). umask(2) is never called: it reads the mask by changing it,
+ * and another thread could create a file in that window. Unreadable or
+ * unparsable: 077, the private side. (P) The line follows "Name:" and a task
+ * name of at most 15 bytes, each escaped to at most 4 ("\ooo"), so it ends
+ * within 6 + 60 + 1 + 7 + 4 + 1 = 79 bytes; 256 B holds it. */
 static os_once creation_once = OS_ONCE_INIT;
 static uint32_t creation_mask;
 static void read_creation_mask(void)
@@ -696,8 +693,8 @@ static os_err capture_wait(pid_t pid, int *input, uint64_t deadline, os_run_step
             if (rc < 0) return fail();
             if (status.si_pid) return OS_OK;
         }
-        /* 50 ms is one quarter of W2's observed 200 ms cancellation
-         * envelope. Readiness wakes immediately and the deadline wins. */
+        /* Looks for a cancellation every 50 ms. Readiness wakes immediately and
+         * the deadline wins. */
         const uint64_t cancel_ms = 50;
         uint64_t left = deadline - now;
         uint64_t ms = left / NS_PER_MS + (left % NS_PER_MS != 0);
@@ -707,7 +704,7 @@ static os_err capture_wait(pid_t pid, int *input, uint64_t deadline, os_run_step
         if (ready < 0 && errno == EINTR) continue;
         if (ready < 0) return fail();
         if (!ready) continue;
-        char bytes[512]; /* The v1 helper's bounded chunk size. */
+        char bytes[512];
         ssize_t n = read(*input, bytes, sizeof bytes);
         if (n < 0 && (errno == EAGAIN || errno == EINTR)) continue;
         if (n < 0) return fail();
@@ -845,18 +842,17 @@ void os_vm_release(void *addr, size_t len)
 }
 
 /* ---- mapped-file fault service ------------------------------------------ */
-/* docs/decisions/wave1-os-fault-lease.md. The signal ABI gives the handler no
- * context, so the registry is the one PLAN-named global, os_fault_service.
- * Audited target: Linux x86-64 with glibc, whose mmap is async-signal-safe;
- * the build compiles no other backend.
+/* The signal ABI gives the handler no context, so the registry is a global,
+ * os_fault_service. Target: Linux x86-64 with glibc, whose mmap is
+ * async-signal-safe.
  *
- * Every atomic operation is seq_cst, written without _explicit forms. A
- * weaker order needs a proof and a measured need; the default needs neither.
+ * Every atomic operation is seq_cst, written without _explicit forms: a weaker
+ * order would need a proof and a measured need.
  *
  * The handler takes no lock, waits for nothing, allocates nothing and logs
- * nothing. It calls mmap, sem_post, sigemptyset, sigaction and raise (and,
- * on a broken invariant, ASSERT's write and abort), uses only lock-free
- * atomics, and restores errno. */
+ * nothing. It calls mmap, sem_post, sigemptyset, sigaction and raise (and, on a
+ * broken invariant, ASSERT's write and abort), uses only lock-free atomics, and
+ * restores errno. */
 
 /* The control word: a phase in its low two bits plus FAULT_HANDLER per
  * admitted handler. */
@@ -972,9 +968,9 @@ static bool fault_recover(uintptr_t a)
         }
         /* Overlap is excluded at registration, so this is the only match.
          * Taint, then fence, so no zero page is readable before the count. */
-        /* The epoch does not saturate; overflow is impossible on the audited
-         * target (pages x threads <= 2^57 with 4-level paging, spec) and an
-         * ASSERT elsewhere (5-level paging allows 2^66). */
+        /* The epoch does not saturate; overflow is impossible with 4-level
+         * paging (P: pages x threads <= 2^57) and an ASSERT elsewhere (5-level
+         * paging allows 2^66). */
         uint64_t before = atomic_fetch_add(&slot->epoch, 1u);
         ASSERT(before != UINT64_MAX);
         atomic_thread_fence(memory_order_seq_cst);
@@ -1001,14 +997,14 @@ static void fault_handler(int sig, siginfo_t *si, void *uc)
         return;
     }
     /* Unrepaired. With no prior handler (PRIOR_NONE) the process dies by
-     * SIGBUS: never back to the faulting instruction with nothing changed.
-     * With a prior callable handler the outcome is that handler's, as it would
-     * be without the service (a handler that returns re-executes the
-     * instruction). The prior handler runs in signal context under its own
-     * async-signal-safety obligation; its SA_RESETHAND is not emulated.
-     * prior_kind's load reads the store fault_install made after writing the
-     * prior cell and before the sigaction that installed this handler: that
-     * atomic is the happens-before edge to the cell on every thread. */
+     * SIGBUS: never back to the faulting instruction with nothing changed. With
+     * a prior callable handler the outcome is that handler's, as it would be
+     * without the service (a handler that returns re-executes the instruction).
+     * The prior handler must be async-signal-safe itself; its SA_RESETHAND is
+     * not emulated. prior_kind's load reads the store fault_install made after
+     * writing the prior cell and before the sigaction that installed this
+     * handler: that atomic is the happens-before edge to the cell on every
+     * thread. */
     switch (atomic_load(&os_fault_service.prior_kind)) {
     case PRIOR_HANDLER:
         errno = saved;
@@ -1034,11 +1030,11 @@ static void fault_handler(int sig, siginfo_t *si, void *uc)
     errno = saved;
 }
 
-/* None of these calls can fail on the audited target (v2-0fv.16.md): the
- * kernel ABI supplies a power-of-two page size; glibc's process-private
- * sem_init has no failure path; sigaction on SIGBUS with valid pointers fails
- * only under a seccomp filter refusing rt_sigaction, where glibc's
- * posix_spawn child (os_proc_spawn) cannot work either. */
+/* None of these calls can fail on Linux x86-64 with glibc: the kernel ABI
+ * supplies a power-of-two page size; glibc's process-private sem_init has no
+ * failure path; sigaction on SIGBUS with valid pointers fails only under a
+ * seccomp filter refusing rt_sigaction, where glibc's posix_spawn
+ * (os_run_capture) cannot work either. */
 static void fault_install(void)
 {
     fault_service *s = &os_fault_service;
@@ -1161,8 +1157,8 @@ void os_fault_retire(os_fault_id id)
 }
 
 #ifdef OS_TEST_HOOKS
-/* Test-hooks variant only (A15): register next issues generation `next`,
- * nonzero and forward only. Neither os.h nor libcore.a carries it. */
+/* Test-hooks variant only: register next issues generation `next`, nonzero and
+ * forward only. Neither os.h nor libcore.a carries it. */
 void os_fault_test_next_gen(uint64_t next);
 void os_fault_test_next_gen(uint64_t next)
 {
@@ -1175,7 +1171,7 @@ void os_fault_test_next_gen(uint64_t next)
 #endif
 
 
-/* ---- local streams (v2-0fv.13) ----------------------------------------- */
+/* ---- local streams ---------------------------------------------------- */
 uint32_t os_user_id(void) { return (uint32_t)getuid(); }
 
 static void close_quiet(int fd)
@@ -1415,10 +1411,10 @@ void os_stream_close(os_stream *s)
 }
 int os_stream_fd(const os_stream *s) { return s->fd; }
 
-/* ---- wait set (v2-0fv.13) ---------------------------------------------- */
-/* (E) Stack batch of 64 x 12 B = 768 B, the harvested ipc drain batch
- * (v2-0fv.6). Correctness does not depend on it: epoll is level-triggered, so
- * members past the batch stay ready for the next call. */
+/* ---- wait set --------------------------------------------------------- */
+/* (E) Stack batch of 64 x 12 B = 768 B. Correctness does not depend on it:
+ * epoll is level-triggered, so members past the batch stay ready for the next
+ * call. */
 #define WAIT_BATCH 64
 
 os_err os_waitset_init(os_waitset *ws)
@@ -1564,10 +1560,10 @@ os_err os_waitset_wait(os_waitset *ws, uint64_t deadline_ns, os_wait_event *ev,
 }
 int os_waitset_fd(const os_waitset *ws) { return ws->fd; }
 
-/* ---- directory-change watch (L2-0a, docs/decisions/L2-0a.md) ----------- */
-/* v1's mask (v1 file_posix.c:64-65): an entry's contents, metadata and name,
- * and the directory's own end. A writer's close counts as a modification
- * because a write through a shared mapping raises no IN_MODIFY. */
+/* ---- directory-change watch ------------------------------------------- */
+/* An entry's contents, metadata and name, and the directory's own end. A
+ * writer's close counts as a modification because a write through a shared
+ * mapping raises no IN_MODIFY. */
 #define WATCH_MASK (IN_MODIFY | IN_ATTRIB | IN_CLOSE_WRITE | IN_CREATE | IN_DELETE | \
                     IN_MOVED_FROM | IN_MOVED_TO | IN_DELETE_SELF | IN_MOVE_SELF)
 _Static_assert(OS_WATCH_BUF >= sizeof(struct inotify_event) + NAME_MAX + 1,
@@ -1599,9 +1595,8 @@ void os_watch_close(os_watch *w)
 }
 int os_watch_fd(const os_watch *w) { return w->fd; }
 
-/* The held slot whose live kernel watch is wd, or cap. An ended slot's -1
- * is no wd: a record carrying -1 is no live watch's (found by
- * fuzz/os_watch_fuzz.c, seed ended_then_wd_minus_one). */
+/* The held slot whose live kernel watch is wd, or cap. An ended slot's -1 is no
+ * wd: a record carrying -1 must not match it. */
 static uint32_t watch_slot(const os_watch *w, int wd)
 {
     if (wd < 0) return w->cap;
@@ -1709,7 +1704,7 @@ os_err os_watch_read(os_watch *w, os_watch_event *ev, size_t cap, size_t *n)
     return OS_OK;
 }
 
-/* ---- metadata copy (L2-0a, docs/decisions/L2-0a.md) ----------------------- */
+/* ---- metadata copy ---------------------------------------------------- */
 _Static_assert(OS_XATTR_MAX == XATTR_LIST_MAX && OS_XATTR_MAX == XATTR_SIZE_MAX,
                "the scratch buffers are the kernel's xattr list and value limits");
 _Static_assert(sizeof(os_xattr_scratch) == 3u * OS_XATTR_MAX, "three buffers, no padding");
@@ -1761,8 +1756,8 @@ os_err os_file_copy_metadata(os_file *dst, const os_file *src, os_xattr_scratch 
         if (vn < 0) return fail();
         RETRY(rc, fsetxattr(dst->fd, name, x->a, (size_t)vn, 0));
         if (rc == 0) continue;
-        /* A label this process may not set but dst already holds exactly
-         * (v1 file_posix.c:244-252): copied without a write. */
+        /* A label this process may not set but dst already holds exactly:
+         * copied without a write. */
         int set_errno = errno;
         RETRY(cn, fgetxattr(dst->fd, name, x->b, OS_XATTR_MAX));
         if (cn == vn && memcmp(x->a, x->b, (size_t)vn) == 0) continue;

@@ -8,7 +8,8 @@
 #include <xcb/sync.h>
 #include <xcb/xcbext.h>
 
-/* G: the signed native completion watchdog (wave2-plat-spec, from GL). */
+/* (G) 3 s without device or display evidence after an issue counts as a lost
+ * display. */
 #define RASTER_WATCHDOG_NS UINT64_C(3000000000)
 
 typedef enum raster_control {

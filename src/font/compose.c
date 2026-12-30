@@ -154,8 +154,8 @@ font_rc font_compose(base_arena *scratch, const font_family *family, font_key ke
     if (stride < width || (c.height > 1 && stride > (SIZE_MAX - width) / (c.height - 1u)) ||
         (c.height - 1u) * stride + width > extent)
         return FONT_CAPACITY;
-    /* The ASCII question mark may be synthesized during sheet preparation
-     * so literal text and the settled marker share exactly the S7 art. */
+    /* A literal '?' shows the marker's picture: sheet preparation may have
+     * synthesized both. */
     if (key.cluster.data && key.cluster.len == 1 && key.cluster.data[0] == '?' &&
         key.presentation == FONT_TEXT) {
         font_bytes marker = family->sheet.marker_r8[key.span - 1];

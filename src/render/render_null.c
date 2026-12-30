@@ -4,7 +4,7 @@
 #endif
 
 typedef enum render_null_phase { NULL_READY, NULL_ISSUE, NULL_FENCE, NULL_DISPLAY } render_null_phase;
-/* Exactly issue, fence and display for the sole flight, or one LOST. */
+/* Exactly issue, fence and display for the one frame in flight, or one LOST. */
 enum { NULL_FEEDBACK_CAP = 3 };
 typedef struct render_null {
     render_driver_port *port;
@@ -169,8 +169,8 @@ render_driver render_driver_null(void)
 }
 
 #ifdef RENDER_TEST_HOOKS
-/* The model tests schedule owner actions explicitly to inject evidence in
- * both orders. Use the same backing, consume, poll and quiesce functions. */
+/* A null driver without its own thread: the tests run each owner step
+ * themselves, to deliver the evidence in either order. */
 static render_rc null_manual_open(void **state, base_arena *a, const render_setup *s, render_driver_port *port)
 {
     *state = null_reserve(a, s, port);

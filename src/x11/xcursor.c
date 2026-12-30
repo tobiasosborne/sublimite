@@ -33,8 +33,8 @@ bool x11_xcursor_decode(const uint8_t *b, size_t n, uint32_t wanted, xcursor_ima
         (size_t)w>(n-chosen-chunk)/4u/h) return false;
     *out=(xcursor_image){nominal,w,h,x,y,p+chunk}; return true;
 }
-/* (G) Reuse the donor's 512 KiB resource stage for one cursor file or
- * inheritance walk. A theme that cannot fit falls back to X core cursors. */
+/* (G) 512 KiB for one cursor file or inheritance walk. A theme that cannot fit
+ * falls back to X core cursors. */
 #define X11_CURSOR_STAGE (512u * 1024u)
 
 static const uint8_t *read_file(const char *dir, const char *leaf, size_t *length, base_arena *storage)

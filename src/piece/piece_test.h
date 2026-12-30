@@ -1,9 +1,7 @@
 /* White-box interface of the real tree, compiled only into piece.c's
- * PIECE_TEST_HOOKS variant build/<cfg>/src/piece/piece_test_hooks.o, which
- * the Makefile links into piece_test, piece_shape_test and piece_fuzz only;
- * never into an archive or the shipped binary (CLAUDE.md, v2-0fv.16).
- * The hooks build also ASSERTs that every slot an operation draws fits the
- * claim it admitted (docs/decisions/v2-0fv.17.md, "Claim check"). */
+ * PIECE_TEST_HOOKS variant build/<cfg>/src/piece/piece_test_hooks.o, never into
+ * an archive or the shipped binary. The hooks build also ASSERTs that every
+ * slot an operation draws fits the claim it admitted. */
 #ifndef PIECE_TEST_H
 #define PIECE_TEST_H
 
@@ -28,7 +26,7 @@ typedef struct piece_test_stats {
      * provenance recount), bytes read from private stores, query node
      * visits, resolve node visits (the last call). */
     size_t mapped_reads, private_reads, query_visits, resolve_visits;
-    /* ADD directory levels walked or copied, process-wide (A7). */
+    /* ADD directory levels walked or copied, process-wide. */
     size_t dir_steps;
     /* Free slots in this core's own extents; retirement steps since
      * piece_test_reset_reads; extents waiting in the reserve's inbox;
@@ -53,8 +51,8 @@ void piece_test_hold_slot(piece_tree *t);
 void piece_test_release_slot(piece_tree *t);
 /* Owners of a snapshot header. */
 uint64_t piece_test_snapshot_owners(const piece_snapshot *s);
-/* Adds delta to the owner count of s, or of t's core when s is NULL, as if
- * that many owners came or went (Astra 7b-F); the test restores it. */
+/* Adds delta to the owner count of s, or of t's core when s is NULL, as if that
+ * many owners came or went; the test restores it. */
 void piece_test_shift_owners(piece_tree *t, piece_snapshot *s, int64_t delta);
 /* The reference count of the live leaf holding offset off, and a setter that
  * stands in for references no test can build (2^32 of them). */

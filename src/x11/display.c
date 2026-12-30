@@ -4,7 +4,7 @@
 #include <string.h>
 #include <xcb/randr.h>
 
-/* (G) Bounded X property stage from the donor's display probe. */
+/* (G) Most words read of one X property. */
 enum { X11_PROPERTY_WORDS = 512u * 1024u / sizeof(uint32_t) };
 
 static xcb_get_property_reply_t *property(xcb_connection_t *c, xcb_window_t root,

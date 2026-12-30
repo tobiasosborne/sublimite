@@ -4,13 +4,6 @@
 #include <math.h>
 #include <float.h>
 
-/* Harvested from v1 src/config/parser.c (LF-2). Changes from v1, each in
- * docs/decisions/LF-2-toml.md: capacities and storage come from the caller
- * instead of CONFIG_*_CAP constants; the work_ctx cancellation poll (which
- * imported VIEW_SCAN_BOUND from view.h) is cut; delivery is a second pass
- * over the same bytes so a parser error reaches no visitor. Everything
- * else — grammar, first-error-wins offsets, numeric conversion — is v1's. */
-
 typedef struct parser {
     const uint8_t *bytes;
     size_t len, at, entries, tables, used;
@@ -168,10 +161,9 @@ static int remember(parser *p, bool table)
         if (!table && prefix(declared_at(p, i), path) && strlen(declared_at(p, i)) > strlen(p->scratch->table))
             return fail(p, CONFIG_TOML_ERR_SYNTAX);
     }
-    /* key() and the table-prefix join already bound path to name_cap
-     * including its NUL; re-check at the copy so the bound, not the
-     * invariant, is what the memcpy trusts (A15: input-producible
-     * lengths are return codes). */
+    /* key() and the table-prefix join already bound path to name_cap including
+     * its NUL; re-check at the copy so the bound, not the invariant, is what
+     * the memcpy trusts. */
     size_t path_len = strlen(path);
     if (path_len >= p->scratch->caps.name_cap) return fail(p, CONFIG_TOML_ERR_LIMIT);
     if (table) {
@@ -196,9 +188,8 @@ static int digits(parser *p, char *buf, size_t *used)
 }
 static int number(parser *p, config_toml_value *v)
 {
-    /* The token buffer is the decoded-text scratch: a numeric value
-     * produces no decoded strings, and v1 bounded the token by the same
-     * CONFIG_TEXT_CAP. */
+    /* The token buffer is the decoded-text scratch: a numeric value produces no
+     * decoded strings. */
     char *buf = p->scratch->text;
     size_t text_cap = p->scratch->caps.text_cap;
     size_t n = 0; bool negative = false;

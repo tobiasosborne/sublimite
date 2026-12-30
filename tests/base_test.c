@@ -4,39 +4,6 @@
 
 #include <stdio.h>
 
-typedef struct cpu_probe {
-    pthread_barrier_t *start;
-    bool avx2;
-} cpu_probe;
-
-static void probe_cpu(void *arg)
-{
-    cpu_probe *probe = arg;
-    int rc = pthread_barrier_wait(probe->start);
-    ASSERT(rc == 0 || rc == PTHREAD_BARRIER_SERIAL_THREAD);
-    probe->avx2 = base_cpu_has_avx2();
-}
-
-static void test_cpu(void)
-{
-    /* (P) Two unordered first callers are enough to expose a shared cache race. */
-    pthread_barrier_t start;
-    ASSERT(pthread_barrier_init(&start, NULL, 2) == 0);
-    cpu_probe left = {.start = &start}, right = {.start = &start};
-    os_thread a, b;
-    ASSERT(os_thread_start(&a, probe_cpu, &left) == OS_OK);
-    ASSERT(os_thread_start(&b, probe_cpu, &right) == OS_OK);
-    ASSERT(os_thread_join(&a) == OS_OK);
-    ASSERT(os_thread_join(&b) == OS_OK);
-    ASSERT(pthread_barrier_destroy(&start) == 0);
-
-    ASSERT(left.avx2 == right.avx2 && left.avx2 == base_cpu_has_avx2());
-    /* The predicate reports the compiler runtime's own answer verbatim. */
-    __builtin_cpu_init();
-    ASSERT(left.avx2 == (__builtin_cpu_supports("avx2") != 0));
-    printf("cpu: avx2=%d\n", (int)left.avx2);
-}
-
 static void test_arena(void)
 {
     const size_t page = os_page_size();
@@ -122,7 +89,6 @@ int main(void)
     /* Before any thread exists: the death child forks a one-thread process. */
     ASSERT(assert_death(put_foreign, "src/base/base.c",
                              "p->live != 0 && offset < p->fresh * p->stride && offset % p->stride == 0"));
-    test_cpu();
     test_arena();
     test_pool();
     puts("base_test: PASS");

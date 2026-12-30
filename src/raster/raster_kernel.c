@@ -17,8 +17,8 @@ static uint32_t blend(uint32_t fg, uint32_t bg, uint32_t a)
     return rgb;
 }
 
-/* v1's four-pixel coverage blend. fg*a + bg*(255-a) fits u16 even
- * with a modular signed difference. Round exactly via t=n+128 and
+/* Four pixels at once: (fg*a + bg*(255-a) + 127) / 255. The numerator fits u16
+ * even with a modular signed difference. Round exactly via t=n+128 and
  * (t+(t>>8))>>8 for every numerator in [0, 255*255]. */
 static inline __m128i divide255(__m128i n)
 {

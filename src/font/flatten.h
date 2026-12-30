@@ -21,7 +21,7 @@ static void font_curve(stbtt__point *points, int *num_points, float x0, float y0
    // versus directly drawn line
    float dx = (x0+x2)/2 - mx;
    float dy = (y0+y2)/2 - my;
-   if (n > 16) /* Donor subdivision depth. */
+   if (n > 16) /* (G) subdivision depth */
       font_stb_fail(FONT_LIMIT);
    if (dx*dx+dy*dy > objspace_flatness_squared) { // half-pixel error allowed... need to be smaller if AA
       font_curve(points, num_points, x0,y0, (x0+x1)/2.0f,(y0+y1)/2.0f, mx,my, objspace_flatness_squared,n+1);
@@ -48,7 +48,7 @@ static void font_cubic(stbtt__point *points, int *num_points, float x0, float y0
    float shortlen = (float) STBTT_sqrt(dx*dx+dy*dy);
    float flatness_squared = longlen*longlen-shortlen*shortlen;
 
-   if (n > 16) /* Donor subdivision depth. */
+   if (n > 16) /* (G) subdivision depth */
       font_stb_fail(FONT_LIMIT);
 
    if (flatness_squared > objspace_flatness_squared) {
