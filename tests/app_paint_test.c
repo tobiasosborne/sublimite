@@ -359,6 +359,106 @@ static void seen_picture(void)
     }
 }
 
+static uint32_t any(uint32_t below)
+{
+    static uint32_t seed = 11;
+    seed = seed * 1664525u + 1013904223u;
+    return (seed >> 8) % below;
+}
+
+/* Some change of the text, the place in it, the window or the gutter. */
+static void change_view(ap_fixture *f)
+{
+    static const char *const put[] = { "", "x", "ab\n", "\t", "\r\n", "\n\n", "wide \xe7\x95\x8c", "e\xcc\x81",
+        "\xff", "a line that is too long for the window, whatever its width, in both modes\n" };
+    viewport_intent *in = &f->frame.intent;
+    uint64_t length = piece_length(piece_snapshot_view(f->snapshot));
+    in->action = VIEWPORT_RESTORE;
+    switch (any(6)) {
+    case 0: case 1: {
+        uint64_t off = any((uint32_t)length + 1), most = length - off < 9 ? length - off : 9;
+        const char *s = put[any(sizeof put / sizeof *put)];
+        uint64_t del = any((uint32_t)most + 1);
+        in->origin.top.byte = viewport_rebase(in->origin.top.byte, off, del, strlen(s), false);
+        ap_replace(f, off, del, s, off + strlen(s));
+        if (any(2)) in->action = VIEWPORT_FOLLOW;
+        return;
+    }
+    case 2:
+        in->action = VIEWPORT_SCROLL_Q8;
+        in->pixels_q8 = (int64_t)any(6 * f->binding.cell_height * RENDER_Q8_ONE) -
+                        3 * (int64_t)f->binding.cell_height * RENDER_Q8_ONE;
+        break;
+    case 3:
+        in->action = VIEWPORT_SEEK_BYTE;
+        in->target = any((uint32_t)length + 1);
+        in->origin.top.hscroll_cols = in->origin.wrap ? 0 : any(9);
+        break;
+    case 4:
+        in->action = VIEWPORT_FOLLOW;
+        in->selection.caret = any((uint32_t)length + 1);
+        break;
+    case 5: {
+        render_binding *b = &f->binding;
+        ++b->geometry;
+        b->cols = 12 + any(COLS - 11);
+        b->rows = 3 + any(ROWS - 2);
+        b->client_width = b->cols * b->cell_width;
+        b->client_height = b->rows * b->cell_height;
+        b->target_stride = (size_t)b->client_width * sizeof(uint32_t);
+        ap_bind(f);
+        in->key.geometry = b->geometry;
+        in->action = VIEWPORT_REFLOW;
+        in->origin.wrap = any(2) != 0;
+        f->frame.gutter_cols = any(4);
+        break;
+    }
+    default: assert(false);
+    }
+    ++in->serial;
+}
+
+/* The same over any sequence of edits, scrolls, wraps and sizes, with other
+ * frames laid out and dropped between the picture and the point. */
+static void seen_any_picture(void)
+{
+    static seen before, now;
+    for (int round = 0; round < 12; ++round) {
+        ap_fixture f;
+        ap_open(&f, COLS, ROWS, 8, "one\n\ttwo \xe7\x95\x8c two\n\nthree and four and five and six\n\xc3\xa9\n");
+        f.frame.intent.origin.wrap = round % 2 != 0;
+        ap_submit(&f);
+        see(&f, &before);
+        for (int i = 0; i < 60; ++i) {
+            change_view(&f);
+            assert(app_paint_begin(f.paint, &f.frame) == LAYOUT_READY);
+            app_paint_result r = ap_step(&f);
+            assert(r.layout == LAYOUT_READY && r.render == RENDER_OK);
+            f.frame.intent.origin.top = r.answer.top;
+            f.frame.intent.selection = r.answer.selection;
+            see(&f, &now);
+            assert(unlike(&before, &now) == 0);
+            app_paint_frame next = f.frame;
+            for (uint32_t more = any(3); more; --more) {
+                next.intent.serial += 100;
+                next.intent.action = VIEWPORT_SEEK_BYTE;
+                next.intent.target = any(200);
+                assert(app_paint_begin(f.paint, &next) == LAYOUT_READY);
+                viewport_answer answer;
+                (void)app_paint_layout(f.paint, 1 + any(UTF8_GRAPHEME_BUDGET), &answer);
+                see(&f, &now);
+                assert(unlike(&before, &now) == 0);
+            }
+            app_paint_cancel(f.paint);
+            ap_retire(&f);
+            see(&f, &now);
+            assert(now.at[1][COLS / 8][0].key.text == f.frame.intent.key.text);
+            before = now;
+        }
+        ap_close(&f);
+    }
+}
+
 static bool status_has(const char *text)
 {
     char status[COLS + 1] = {0};
@@ -821,6 +921,7 @@ int main(int argc, char **argv)
     if (argc == 1 || !strcmp(argv[1], "unpainted-moves")) unpainted_moves();
     if (argc == 1 || !strcmp(argv[1], "chrome-scroll")) chrome_scroll();
     if (argc == 1 || !strcmp(argv[1], "seen-picture")) seen_picture();
+    if (argc == 1 || !strcmp(argv[1], "seen-any-picture")) seen_any_picture();
     if (argc == 1 || !strcmp(argv[1], "status-fields")) status_fields();
     if (argc == 1 || !strcmp(argv[1], "wrap-relabel")) wrap_and_relabel();
     if (argc == 1 || !strcmp(argv[1], "markers")) markers_stand_out();

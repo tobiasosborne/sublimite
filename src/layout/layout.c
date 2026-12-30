@@ -33,9 +33,9 @@ static void *prepay(base_arena *a, size_t count, size_t width, size_t align)
 
 layout_result layout_open(base_arena *arena, layout_limits limits, work_pool *reader, layout **out)
 {
-    /* Two directories and two surfaces. Slot indices fit uint32_t. */
-    if (!limits.rows || !limits.cols || !limits.quantum || limits.rows >= UINT32_MAX / 2 ||
-        (size_t)limits.rows * 2 > SIZE_MAX / limits.cols || !reader || !out)
+    /* Slot indices fit uint32_t. */
+    if (!limits.rows || !limits.cols || !limits.quantum || limits.rows >= UINT32_MAX / PICTURES ||
+        (size_t)limits.rows * PICTURES > SIZE_MAX / limits.cols || !reader || !out)
         return LAYOUT_CAPACITY;
     base_arena_mark_t mark = base_arena_mark(arena);
     layout *l = PREPAY(arena, 1, layout);
@@ -48,12 +48,12 @@ layout_result layout_open(base_arena *arena, layout_limits limits, work_pool *re
     l->entries = PREPAY(arena, VIEWPORT_DISPLAY_MAX + 1, entry);
     l->seam_slots = (size_t)2 * limits.rows + 2;
     l->seams = PREPAY(arena, l->seam_slots, grid_seam);
-    size_t cells = (size_t)2 * limits.rows * limits.cols;
+    size_t cells = (size_t)PICTURES * limits.rows * limits.cols;
     l->cells = PREPAY(arena, cells, render_cell);
     l->hits = PREPAY(arena, cells, layout_hit);
     if (!l->motion || !l->entries || !l->seams || !l->band || !l->cells || !l->hits)
         goto shortage;
-    for (size_t i = 0; i < 2; ++i) {
+    for (size_t i = 0; i < PICTURES; ++i) {
         l->pictures[i].directory = PREPAY(arena, limits.rows, row_slot);
         if (!l->pictures[i].directory)
             goto shortage;
@@ -93,13 +93,16 @@ static layout_result configure(layout *l, const layout_input *in)
     return LAYOUT_READY;
 }
 
-static picture *candidate(layout *l) { return &l->pictures[1 - l->active]; }
-
-static void release_picture(picture *p)
+static void release_text(picture *p)
 {
     if (p->source.snapshot)
         piece_snapshot_release(p->source.snapshot);
     p->source = (layout_source){0};
+}
+
+static void release_picture(picture *p)
+{
+    release_text(p);
     p->view.serial = 0;
 }
 
@@ -363,34 +366,40 @@ static bool view_equal(const picture *p, const layout_view *v)
            p->view.rows == v->rows && p->view.cols == v->cols;
 }
 
+/* The picture v names, or NULL when layout no longer has it. A candidate
+ * has a serial once it is READY. */
+static const picture *find_picture(const layout_view *v)
+{
+    if (!v || !v->owner)
+        return NULL;
+    for (size_t i = 0; i < PICTURES; ++i)
+        if (view_equal(&v->owner->pictures[i], v))
+            return &v->owner->pictures[i];
+    return NULL;
+}
+
 bool layout_row_at(const layout_view *v, uint32_t row, layout_row *out)
 {
-    if (!v || !v->owner || !out)
+    const picture *p = find_picture(v);
+    if (!p || !out || row >= p->real)
         return false;
     const layout *l = v->owner;
-    const picture *p = &l->pictures[l->active];
-    if (!view_equal(p, v)) {
-        p = &l->pictures[1 - l->active];
-        if (l->phase != PH_CANDIDATE || !view_equal(p, v))
-            return false;
-    }
-    if (row >= p->real)
-        return false;
     row_slot s = p->directory[row];
     size_t off = (size_t)s.slot * l->limits.cols;
     *out = (layout_row){s.cert, l->cells + off, l->hits + off};
     return true;
 }
 
-bool layout_hit_at(const layout_view *v, viewport_key current, int64_t x_q8, int64_t y_q8,
+bool layout_hit_at(const layout_view *v, viewport_key expected, int64_t x_q8, int64_t y_q8,
                    uint64_t *byte, bool *trailing)
 {
-    if (!v || !v->owner || !byte || !trailing || !key_equal(v->key, current))
+    const picture *p = find_picture(v);
+    if (!p || !byte || !trailing || !key_equal(v->key, expected))
         return false;
     const layout *l = v->owner;
-    const picture *p = &l->pictures[l->active];
     uint32_t y, within;
-    if (!view_equal(p, v) || x_q8 < 0 || x_q8 >= (int64_t)v->frame.width_px * RENDER_Q8_ONE ||
+    bool displayed = p->view.serial <= l->pictures[l->active].view.serial;
+    if (!displayed || x_q8 < 0 || x_q8 >= (int64_t)v->frame.width_px * RENDER_Q8_ONE ||
         !viewport_pixel_row(&p->view.frame, y_q8, &y, &within) || y >= p->real)
         return false;
     uint64_t cell_q8 = (uint64_t)p->geometry.cell_px * RENDER_Q8_ONE;
@@ -427,7 +436,8 @@ bool layout_present(layout *l, const layout_view *accepted)
     const piece_view *source = piece_snapshot_view(candidate(l)->source.snapshot);
     if (!fault_clear(piece_view_backing(source)))
         return false;
-    l->active = 1 - l->active;
+    release_text(&l->pictures[l->active]); /* the hits of a past picture need no text */
+    l->active = (l->active + 1) % PICTURES;
     layout_cancel(l);
     return true;
 }
@@ -437,7 +447,8 @@ layout_result layout_close(layout *l)
     if (!l || l->closed)
         return LAYOUT_READY;
     layout_cancel(l);
-    release_picture(&l->pictures[l->active]);
+    for (size_t i = 0; i < PICTURES; ++i)
+        release_picture(&l->pictures[i]);
     if (l->io == IO_ABANDONED)
         return LAYOUT_WAIT;
     l->closed = true;

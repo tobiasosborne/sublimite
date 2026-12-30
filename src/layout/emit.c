@@ -18,13 +18,18 @@ static bool same_marks(const layout *l, const picture *p, viewport_row_cert r)
     return (a_lo >= a_hi && b_lo >= b_hi) || (a_lo == b_lo && a_hi == b_hi);
 }
 
+static bool in_slot(const picture *p, uint32_t i, uint32_t slot)
+{
+    return i < p->real && p->directory[i].slot == slot;
+}
+
+/* Two pictures can hold two of a row's slots, so one is free. */
 static uint32_t writable_slot(const layout *l, uint32_t i)
 {
-    const picture *p = &l->pictures[l->active];
-    if (i < p->real)
-        return p->directory[i].slot < l->limits.rows
-            ? p->directory[i].slot + l->limits.rows : p->directory[i].slot - l->limits.rows;
-    return (1 - l->active) * l->limits.rows + i;
+    uint32_t slot = i;
+    while (in_slot(&l->pictures[l->active], i, slot) || in_slot(past(l), i, slot))
+        slot += l->limits.rows;
+    return slot;
 }
 
 static render_cell blank_cell(void)

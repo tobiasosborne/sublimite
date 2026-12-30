@@ -19,7 +19,7 @@
 #define METER(l, field, n) ((void)0)
 #endif
 
-enum { LINE_BANKS = 2, HALO = 3, READER_BYTES = UTF8_GRAPHEME_BUDGET };
+enum { PICTURES = 3, LINE_BANKS = 2, HALO = 3, READER_BYTES = UTF8_GRAPHEME_BUDGET };
 
 typedef enum { READ_BYTES, READ_RANK, READ_START, READ_VALIDATE } read_kind;
 typedef enum { IO_IDLE, IO_ACTIVE, IO_ABANDONED, IO_COMPLETE } io_state;
@@ -163,8 +163,10 @@ struct layout {
     render_cell style, ink;
     bool exact, share_prefix, reuse_rows, row_started, ink_ready;
 
-    /* The pictures. */
-    picture pictures[2];
+    /* The displayed picture, the one displayed before it and the candidate,
+     * in turn. A row stands at the same index in one of PICTURES planes of
+     * cells and hits, and pictures share the rows they have in common. */
+    picture pictures[PICTURES];
     uint32_t active;
     render_cell *cells;
     layout_hit *hits;
@@ -176,6 +178,9 @@ static inline bool key_equal(viewport_key a, viewport_key b)
 {
     return a.buffer == b.buffer && a.text == b.text && a.geometry == b.geometry;
 }
+
+static inline picture *candidate(layout *l) { return &l->pictures[(l->active + 1) % PICTURES]; }
+static inline const picture *past(const layout *l) { return &l->pictures[(l->active + 2) % PICTURES]; }
 
 static inline bool fault_clear(const piece_backing *backing)
 {
