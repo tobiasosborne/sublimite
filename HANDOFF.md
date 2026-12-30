@@ -2,7 +2,7 @@
 
 Read order: this file → `CLAUDE.md` → `docs/PLAN_V2.md` section 6 → `docs/decisions/wave0-plan-amendments.md` from A22 on.
 
-## State (2026-12-30, afternoon)
+## State (2026-12-30, late afternoon, PAUSED: start nothing until Tobias resumes)
 
 - v2 replaces v1. v1 is in cold maintenance: no v1 work (A32).
 - Work goes in steps Tobias can try (law 10). **Step 1, the preview, runs**: `make all`, then
@@ -15,8 +15,11 @@ Read order: this file → `CLAUDE.md` → `docs/PLAN_V2.md` section 6 → `docs/
 
 ## Order
 
-1. `src/recover` (v2-0fv.44), `t3/v2-0fv-44-src-recover-part-1`: part 1 is the module with its unit, two-process, kill and fuzz tests,
-   then one review, one fix round, one re-check. The advisor accepts its size after one trimming pass.
+1. **Next: finish `src/recover` part 1** (v2-0fv.44), `t3/v2-0fv-44-src-recover-part-1` at 6add89b4: WIP, unreviewed, not to land. The
+   module, its unit, two-process and kill tests and a fuzzer are written. Missing: mutants that show each suite red, a kill test sized
+   for the lane, a test of `os_dir_list`, the fuzz corpus and ten minutes of it, one trimming pass (then the advisor accepts the size),
+   every lane, the record limit on a quiet machine. Not seen green: the last fix of the two-process test, and the full kill test
+   after the merge with main at 5a3fdd60. Then one review, one fix round, one re-check, and it lands on `main`.
 2. Part 2: the one save operation and the start in the application, and the kill tests over the running editor. Afterwards remove what
    `os`, `file` and `undo` no longer need, and bring CLAUDE.md and PLAN_V2.md up to date. **Then stop and report to the advisor**, before
    the tester's round on crash recovery (v2-0fv.40), and before anyone uses it on real files.
