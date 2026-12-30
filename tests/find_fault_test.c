@@ -1,7 +1,6 @@
 #include "find_fixture.h"
 
 #include <stdio.h>
-#include <string.h>
 
 #define CHECK(expr) do { if (!(expr)) { \
     fprintf(stderr, "find_fault_test:%d: %s\n", __LINE__, #expr); return 1; \
@@ -42,10 +41,10 @@ size_t __wrap_piece_iter_next(piece_iter *it, const uint8_t **bytes)
 static void acquire(void *ctx) { (*(unsigned *)ctx)++; }
 static void release(void *ctx) { (*(unsigned *)ctx)--; }
 
-static bool record(void *ctx, uint64_t ordinal, find_capture range)
+static bool record(void *ctx, uint64_t number, find_match match)
 {
-    (void)ordinal;
-    (void)range;
+    (void)number;
+    (void)match;
     (*(size_t *)ctx)++;
     return true;
 }
@@ -72,40 +71,27 @@ int main(void)
     find_source source = {.view = piece_snapshot_view(snapshot)};
     /* (P) One zero byte would match every byte of the recovered suffix. */
     const uint8_t zero = 0;
-    const find_literal_options literal = {0};
+    const find_options plain = {0};
     size_t emitted = 0;
-    find_visit visit = {.prefix_capacity = FIND_FIXTURE_OFFSETS, .wanted = FIND_UNSET,
-                        .emit = record, .user = &emitted};
-    find_code code = find_literal_visit(&source, &zero, sizeof zero, literal, NULL, &visit);
+    find_visit visit = {.window_end = UINT64_MAX, .wanted = FIND_NONE, .emit = record, .user = &emitted};
+    find_code code = find_all(&source, &zero, sizeof zero, plain, NULL, &visit);
     printf("mapped mid-find: recovered=%d pristine_polls=%zu polls=%zu code=%d emitted=%zu\n",
            recovered, before_recovery, polls, (int)code, emitted);
     CHECK(recovered && before_recovery && polls > before_recovery);
-    CHECK(code == FIND_CANCELLED && emitted == 0 && visit.total == 0 && visit.visible == 0);
+    CHECK(code == FIND_CANCELLED && emitted == 0 && visit.total == 0);
 
-    restore();
-    find_fixture_result result;
-    CHECK(find_fixture_literal(&source, &zero, sizeof zero, literal, NULL, &result) == FIND_CANCELLED);
-    CHECK(recovered && !result.total && !result.stored);
     restore();
     find_match match;
-    CHECK(find_literal_next(&source, &zero, sizeof zero, literal, 0, NULL, &match) == FIND_CANCELLED);
-    CHECK(recovered && !match.matched && match.whole.start == FIND_UNSET);
+    CHECK(find_next(&source, &zero, sizeof zero, plain, 0, NULL, &match) == FIND_CANCELLED);
+    CHECK(recovered && match.start == FIND_NONE);
 
-    _Alignas(max_align_t) uint8_t program[FIND_MAX_PROGRAM_BYTES];
-    _Alignas(max_align_t) uint8_t memory[FIND_MAX_SCRATCH_BYTES];
-    find_regex *regex;
-    CHECK(find_fixture_compile(program, sizeof program, &zero, sizeof zero, &regex, NULL) == FIND_OK);
+    /* Nothing is handed out here, but the count would miss the lost bytes. */
     restore();
-    CHECK(find_regex_visit(&source, regex, memory, sizeof memory, NULL, &visit) == FIND_CANCELLED);
-    CHECK(recovered && !emitted && !visit.total && !visit.visible);
-    restore();
-    CHECK(find_regex_stream_begin(&source, regex, memory, sizeof memory, false) == FIND_OK);
-    bool done;
-    CHECK(find_regex_stream_step(memory, NULL, &visit, &done) == FIND_CANCELLED);
-    CHECK(recovered && !done && !emitted && !visit.total && !visit.visible);
+    CHECK(find_all(&source, (const uint8_t *)"fix", 3, plain, NULL, &visit) == FIND_CANCELLED);
+    CHECK(recovered && emitted == 0 && visit.total == 0);
 
-    /* (P) Once tainted, even a search which reads no input cannot succeed. */
-    CHECK(find_fixture_literal(&source, NULL, 0, literal, NULL, &result) == FIND_CANCELLED);
+    /* (P) Once the file has changed, even a search that reads nothing fails. */
+    CHECK(find_all(&source, NULL, 0, plain, NULL, &visit) == FIND_CANCELLED);
     piece_snapshot_release(snapshot);
     piece_reserve_destroy(reserve);
     CHECK(owners == 0);

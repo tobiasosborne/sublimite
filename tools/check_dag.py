@@ -50,11 +50,11 @@ def fail_config(msg):
     sys.exit(2)
 
 
-def read_layers(root, assignments):
+def read_layers(assignments):
     if assignments is None:
         try:
             result = subprocess.run(['make', '--no-print-directory', '-s', 'print-layer-map'],
-                                    cwd=root, capture_output=True, text=True, check=True)
+                                    cwd=ROOT, capture_output=True, text=True, check=True)
         except subprocess.CalledProcessError as err:
             fail_config('make print-layer-map failed: %s' % err.stderr.strip())
         except OSError as err:
@@ -113,8 +113,8 @@ def build_order(layer_of, rules=INTRA_RULES):
     return lt
 
 
-def translation_units(root, directory):
-    return sorted(path.relative_to(root) for path in (root / directory).rglob('*.c')
+def translation_units(directory):
+    return sorted(path.relative_to(ROOT) for path in (ROOT / directory).rglob('*.c')
                   if path.is_file())
 
 
@@ -123,27 +123,27 @@ def make_paths(words):
             for word in MAKE_WORD.findall(words)]
 
 
-def read_dependencies(root, obj, source):
+def read_dependencies(obj, source):
     """Return prerequisites as (compiler path, resolved path) pairs."""
     dep = obj.with_suffix('.d')
     try:
-        stamp = (root / dep).stat().st_mtime_ns
+        stamp = (ROOT / dep).stat().st_mtime_ns
         # -MP adds empty rules after the first logical line.
-        data = (root / dep).read_text(encoding='utf-8', errors='surrogateescape')
+        data = (ROOT / dep).read_text(encoding='utf-8', errors='surrogateescape')
     except FileNotFoundError:
         raise ValueError(f'missing dependency file {dep}') from None
 
     rule = data.replace('\\\n', ' ').partition('\n')[0]
     targets, _, prerequisites = rule.partition(':')
     paths = make_paths(prerequisites)
-    full_source = root / source
-    if [root / target for target in make_paths(targets)] != [root / obj] or not any(
-            root / path == full_source for path in paths):
+    full_source = ROOT / source
+    if [ROOT / target for target in make_paths(targets)] != [ROOT / obj] or not any(
+            ROOT / path == full_source for path in paths):
         raise ValueError(f'invalid dependency file {dep} for {source}')
 
     dependencies = []
     for path in paths:
-        full_path = root / path
+        full_path = ROOT / path
         try:
             if full_path.stat().st_mtime_ns > stamp:
                 raise ValueError(f'stale dependency file {dep} (older than {path})')
@@ -162,13 +162,11 @@ def module_of(path):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument('--root', type=Path, default=ROOT)
     ap.add_argument('--build-dir', type=Path, default=Path('build'))
     ap.add_argument('--layers', nargs='*', metavar='LAYER:MODULE')
     args = ap.parse_args()
-    root = args.root.resolve()
-    src = root / 'src'
-    layer_of = read_layers(root, args.layers)
+    src = ROOT / 'src'
+    layer_of = read_layers(args.layers)
     try:
         lt = build_order(layer_of)
     except ValueError as err:
@@ -185,7 +183,7 @@ def main():
             errors.append(f'src/{entry.name}: error: stray file in src/ (only main belongs outside a module)')
 
     src = src.resolve()
-    for source in translation_units(root, 'src'):
+    for source in translation_units('src'):
         me = module_of(source.relative_to('src'))
         if me not in layer_of:
             continue  # already reported as unassigned
@@ -193,7 +191,7 @@ def main():
         where = f'{source}: error:'
         obj = args.build_dir / 'rel' / source.with_suffix('.o')
         try:
-            dependencies = read_dependencies(root, obj, source)
+            dependencies = read_dependencies(obj, source)
         except (OSError, ValueError) as err:
             errors.append(f'{where} {err}')
             continue

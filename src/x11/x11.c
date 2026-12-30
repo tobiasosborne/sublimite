@@ -689,7 +689,7 @@ static bool run(x11_window *x, os_waitset *ws, int fd)
 static void x11_owner(plat *p, const plat_startup *cfg)
 {
     x11_window x = {.p = p};
-    plat_native_target target = {.backend = PLAT_X11};
+    plat_native_target target = {.backend = PLAT_X11, .u.x11.display_name = cfg->display};
     os_waitset ws = OS_WAITSET_INIT;
     const os_wake *wake = plat_owner_wake(p);
     plat_result result = setup(&x, cfg, &target);
