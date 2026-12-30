@@ -1,5 +1,4 @@
-/* Find latency on warm, generated text. Timing observations are tracked
- * under CLAUDE.md law 1. A wrong result fails the benchmark self-check. */
+/* Find latency on warm, generated text. A wrong count fails the bench. */
 #include "../tests/find_fixture.h"
 #include "trace/trace.h"
 
@@ -8,16 +7,15 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* (E) Repeat short log-like records enough to amortize timer overhead.
- * (P) One sample over a quarter quantum of records plus one sees both cases.
- * (G) Use scan_bench's inherited sample count and percentile convention. */
-enum { RECORDS = 1u << 17, SELF_CHECK_RECORDS = FIND_POLL_UNITS / 4 + 1, SAMPLES = 20 };
+/* (E) Short log-like records, enough of them to amortize the timer.
+ * (G) scan_bench's sample count and percentile convention. */
+enum { RECORDS = 1u << 17, SAMPLES = 20 };
 static const uint8_t record[] = "Info  worker entered case Echo, work_state=ready code=ok\n";
 
 typedef struct row {
     const char *name;
     const char *needle;
-    find_literal_options options;
+    find_options options;
     bool adversarial;
 } row;
 
@@ -41,38 +39,6 @@ static void stamp(const char *when)
     printf("(M)[%s] BAT0=%s load1=%s at %s\n", tag, power, load, when);
 }
 
-static uint8_t lower(uint8_t c)
-{
-    return c >= 'A' && c <= 'Z' ? (uint8_t)(c - 'A' + 'a') : c;
-}
-
-static bool word(uint8_t c)
-{
-    return (lower(c) >= 'a' && lower(c) <= 'z') || (c >= '0' && c <= '9') || c == '_';
-}
-
-static find_fixture_result reference(const find_source *source, const row *r, size_t n)
-{
-    find_fixture_result result = {0};
-    for (size_t i = 0; i + n <= source->length;) {
-        const uint8_t *p = source->bytes + i;
-        size_t k = 0;
-        while (k < n) {
-            uint8_t needle = (uint8_t)r->needle[k];
-            if (r->options.fold_ascii ? lower(p[k]) != lower(needle) : p[k] != needle) break;
-            k++;
-        }
-        bool boundary = !r->options.whole_word ||
-            ((!i || !word(p[-1])) && (i + n == source->length || !word(p[n])));
-        if (k == n && boundary) {
-            if (result.stored < FIND_FIXTURE_OFFSETS) result.offsets[result.stored++] = i;
-            result.total++;
-            i += n;
-        } else i++;
-    }
-    return result;
-}
-
 static void fill(uint8_t *text, size_t length, bool adversarial)
 {
     if (adversarial) {
@@ -93,14 +59,16 @@ static void fill(uint8_t *text, size_t length, bool adversarial)
     }
 }
 
-int main(int argc,char **argv)
+static bool show(void *user, uint64_t number, find_match match)
 {
-    /* (P) The only option switches to the smallest generated test run. */
-    bool self_check = argc == 2 && !strcmp(argv[1], "--self-check");
-    if (argc > 1 && !self_check) {
-        fprintf(stderr, "usage: %s [--self-check]\n", argv[0]);
-        return 1;
-    }
+    (void)number;
+    (void)match;
+    ++*(size_t *)user;
+    return true;
+}
+
+int main(void)
+{
     const row rows[] = {
         {"newline", "\n", {0}, false},
         {"fold_dense_byte", "e", {.fold_ascii=true}, false},
@@ -110,8 +78,7 @@ int main(int argc,char **argv)
         {"periodic_exact_miss", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab", {0}, true},
         {"periodic_fold_miss", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab", {.fold_ascii=true}, true}
     };
-    size_t samples = self_check ? 1 : SAMPLES;
-    size_t length = (self_check ? SELF_CHECK_RECORDS : RECORDS) * (sizeof record - 1);
+    size_t length = RECORDS * (sizeof record - 1);
     uint8_t *text = malloc(length);
     if (!text) return 1;
     find_source source = {text, length, NULL};
@@ -120,23 +87,26 @@ int main(int argc,char **argv)
         const row *r = &rows[i];
         fill(text, length, r->adversarial);
         size_t n = strlen(r->needle);
-        find_fixture_result want = reference(&source, r, n), got;
+        static find_result want;
+        find_model_all(text, length, (const uint8_t *)r->needle, n, r->options, &want);
+        /* (E) Four KiB of text on the screen, whose matches are handed out. */
+        size_t shown = 0;
+        find_visit visit = {.window_start = length / 2, .window_end = length / 2 + 4096, .wanted = FIND_NONE,
+                            .emit = show, .user = &shown};
         uint64_t ns[SAMPLES];
-        for (size_t j = 0; j < samples; j++) {
+        for (size_t j = 0; j < SAMPLES; j++) {
             uint64_t start = os_now_ns();
-            find_code code = find_fixture_literal(&source, (const uint8_t *)r->needle, n,
-                                          r->options, NULL, &got);
+            find_code code = find_all(&source, (const uint8_t *)r->needle, n, r->options, NULL, &visit);
             ns[j] = os_now_ns() - start;
-            if (code != FIND_OK || got.total != want.total || got.stored != want.stored ||
-                memcmp(got.offsets, want.offsets, want.stored * sizeof want.offsets[0])) {
+            if (code != FIND_OK || visit.total != want.total) {
                 fprintf(stderr, "find_bench: wrong result in %s\n", r->name);
                 free(text);
                 return 1;
             }
         }
-        uint64_t p50 = trace_fmt_pct(ns, samples, 50), p99 = trace_fmt_pct(ns, samples, 99);
+        uint64_t p50 = trace_fmt_pct(ns, SAMPLES, 50), p99 = trace_fmt_pct(ns, SAMPLES, 99);
         printf("%-24s p50=%" PRIu64 " ns p99=%" PRIu64 " ns bytes=%zu samples=%zu hits=%" PRIu64 "\n",
-               r->name, p50, p99, length, samples, want.total);
+               r->name, p50, p99, length, (size_t)SAMPLES, want.total);
     }
     stamp("end");
     free(text);

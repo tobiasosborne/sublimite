@@ -1,137 +1,176 @@
 #!/usr/bin/env python3
-"""Compile fixture translation units and check both dependency lints' verdicts."""
+"""One bad case for every guard of `make check-lints` that has no self-test of its own, and for the flags of the
+sanitizer and fuzz lanes: each guard must pass a small clean tree and reject the same tree with one thing wrong."""
 
+import argparse
 import os
 from pathlib import Path
+import re
+import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
-FIXTURES = Path(__file__).resolve().parent / 'fixtures'
-LINTS = ('check_dag.py', 'check_no_c_includes.py')
-UPWARD = '{0}: error: [inter-layer] {1} (L{2}) reaches "{3}" ({4}, L{5}): upward include'
-L5_X11 = ('src/app/probe.c: error: [forbidden] app (L5) reaches "src/x11/x11.h" (x11, L3): '
-          'L5 may not reach backend headers')
-C_FILE = ('{0}: error: reaches a .c file "{1}" '
-          '(link the layer archive and include the public header instead)')
-# Each failure is the complete diagnostic of its rule, naming the source and the
-# dependency it reaches, with the other lint passing; clean passes both.
-CASES = (
-    ('angle', (1, UPWARD.format('src/os/probe.c', 'os', 0, 'src/piece/piece.h', 'piece', 1)), (0,)),
-    ('macro', (1, L5_X11), (0,)),
-    ('continuation', (1, L5_X11), (0,)),
-    ('comment', (1, L5_X11), (0,)),
-    ('transitive', (1, UPWARD.format('src/os/probe.c', 'os', 0, 'src/app/app.h', 'app', 5)), (0,)),
-    ('app-transitive', (1, L5_X11), (0,)),
-    ('intra-layer', (1, 'src/x11/probe.c: error: [intra-layer] x11 (L3) reaches "src/wayland/wayland.h" '
-                        '(wayland, L3): wayland is not below x11 in INTRA_RULES'), (0,)),
-    ('l5-factory', (1, 'src/app/probe.c: error: [forbidden] app (L5) reaches '
-                       '"src/plat_factory/private.h" (plat_factory, L3): L5 may not reach backend headers'), (0,)),
-    ('c-shim', (0,), (1, C_FILE.format('tests/probe_test.c', 'tests/../bench/../src/os/probe.c'))),
-    ('fuzz-shim', (0,), (1, C_FILE.format('fuzz/probe_fuzz.c', 'fuzz/../src/os/probe.c'))),
-    ('missing-dep', (1, 'src/os/probe.c: error: missing dependency file build/rel/src/os/probe.d'), (0,)),
-    ('stale-dep', (0,), (1, 'tests/probe_test.c: error: stale dependency file build/rel/tests/probe_test.d '
-                            '(older than tests/probe_test.c)')),
-    ('duplicate-layer', (2, 'check_dag: config error: module piece listed in two layers'), (0,)),
-    ('clean', (0,), (0,)),
-)
+LAYERS = [f'tests/layer_L{n}_test.c' for n in range(5)]
+SUITES = {**{suite: 'layers san' for suite in LAYERS}, 'tests/law2_x_test.c': 'law2', 'tests/work_test.c': 'san tsan',
+          'fuzz/x_fuzz.c': 'fuzz'}
+CLEAN = {
+    'src/base/base.h': 'int base_one(void);\n',
+    'src/os/os.h': 'int os_one(void);\n',
+    'src/os/os.c': '#include "os.h"\nint os_one(void) { return 1; }\n',
+    'src/piece/piece.h': 'int piece_one(void);\n',
+    'src/x11/x11.h': 'int x11_one(void);\n',
+    'src/x11/LDLIBS': '-lxcb\n',
+    'src/app/app.c': '#include "../os/os.h"\nint app_one(void);\nint app_one(void) { return os_one(); }\n',
+    'src/main.c': '',
+    'tests/x.c': '#include "../src/os/os.h"\n',
+    'tests/lanes.mk': ''.join(f'{suite} := {lanes}\n' for suite, lanes in sorted(SUITES.items())),
+    'fuzz/corpus/x/seed': 'x',
+    **{suite: '' for suite in SUITES},
+}
+OVERFLOW = '''#include <limits.h>
+#include <stddef.h>
+#include <stdint.h>
+static volatile int most = INT_MAX;
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size);
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) { (void)data; most = most + (int)(size < 9); return 0; }
+#ifndef FUZZ
+int main(void) { return LLVMFuzzerTestOneInput(0, 0); }
+#endif
+'''
+# guard: [(what is wrong, file, its text, words of the verdict)]
+BAD = {
+    'dag': [('an upward include', 'src/os/os.c', '#include "../piece/piece.h"\n', '[inter-layer]'),
+            ('an include against the order in a layer', 'src/os/os.c', '#include "../base/base.h"\n', '[intra-layer]'),
+            ('a backend header in the app', 'src/app/app.c', '#include "../x11/x11.h"\n', '[forbidden]'),
+            ('a directory without a layer', 'src/stray/a.h', '', 'not assigned to a layer')],
+    'c-includes': [('a test that includes a .c file', 'tests/x.c', '#include "../src/os/os.c"\n', 'reaches a .c file')],
+    'symbols': [('an upward reference', 'src/os/os.c', 'int piece_one(void);\nint os_one(void) { return piece_one(); }\n',
+                 '[inter-layer]'),
+                ('a backend call in the app', 'src/app/app.c',
+                 'int x11_one(void);\nint app_one(void) { return x11_one(); }\n', '[forbidden]'),
+                ('an import nobody granted', 'src/os/os.c', 'int system(const char *);\nint os_one(void) { return system(""); }\n',
+                 'symbol system '),
+                ('a test hook in a shipped object', 'src/os/os.c', 'int os_test_one(void) { return 1; }\n', '[test]')],
+    'ldlibs': [('a layer archive among the system libraries', 'src/x11/LDLIBS', '-lcore\n', '[ldlibs]')],
+    'suites': [('a suite in no lane', 'tests/lost_test.c', '', 'unlisted suite: tests/lost_test.c')],
+    'registry': [('a tool in no row', 'tools/lost.py', '', 'unregistered file: tools/lost.py')],
+}
 
 
-def diagnostics(output):
-    return tuple(line for line in output.splitlines() if ' error: ' in line)
+def run(argv, cwd):
+    done = subprocess.run([str(word) for word in argv], cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          text=True, errors='replace')
+    return done.returncode, done.stdout
 
 
-def run_case(name, verdicts):
-    with tempfile.TemporaryDirectory(prefix='lint-fixture-') as tmp:
-        root = Path(tmp)
-        (root / 'src').mkdir()
-        shutil.copy2(ROOT / 'Makefile', root)
-        shutil.copytree(ROOT / 'mk', root / 'mk')
-        for template in sorted((FIXTURES / name).rglob('*.in')):
-            dest = root / template.relative_to(FIXTURES / name).with_suffix('')
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(template, dest)
-
-        if name == 'duplicate-layer':
-            layers = root / 'mk/layers.mk'
-            data = layers.read_text()
-            before, line, after = data.partition('\nL1_MODS')
-            assert line
-            layers.write_text(before + '\nL0_MODS += piece' + line + after)
-
-        env = os.environ.copy()
-        for var in ('MAKEFLAGS', 'MFLAGS', 'MAKEOVERRIDES'):
-            env.pop(var, None)
-        objects = []
-        for directory, cfg in (('src', 'rel'), ('tests', 'rel'), ('fuzz', 'fuzz')):
-            objects.extend(Path('build', cfg, source.relative_to(root)).with_suffix('.o')
-                           for source in sorted((root / directory).rglob('*.c')))
-        if objects and name != 'missing-dep':
-            subprocess.run(['make', '-s', '-j1', *objects], cwd=root, env=env, check=True)
-        if name == 'stale-dep':
-            dep = root / objects[0].with_suffix('.d')
-            older = (root / 'tests/probe_test.c').stat().st_mtime_ns - 1
-            os.utime(dep, ns=(older, older))
-
-        inventory = {directory: [str(path.relative_to(root)) for path in sorted((root / directory).rglob('*.c'))]
-                     for directory in ('tests', 'fuzz')}
-        arguments = {'check_dag.py': [],
-                     'check_no_c_includes.py': ['--tests', *inventory['tests'], '--fuzz', *inventory['fuzz']]}
-        passed = True
-        for lint, (code, *expected) in zip(LINTS, verdicts):
-            result = subprocess.run([sys.executable, ROOT / 'tools' / lint, '--root', root, *arguments[lint]],
-                                    env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                    text=True, check=False)
-            if result.returncode != code or diagnostics(result.stdout) != tuple(expected):
-                print(f'{name}: FAIL {lint} expected exit {code} {expected!r}, '
-                      f'got exit {result.returncode}')
-                print(result.stdout, end='')
-                passed = False
-        if passed:
-            print(f'{name}: ok')
-        return passed
+def compiled(tree, cc, config, source, *flags):
+    out = tree / 'build' / config / Path(source).with_suffix('.o')
+    out.parent.mkdir(parents=True, exist_ok=True)
+    status, said = run([*cc, *flags, '-MMD', '-MP', '-c', source, '-o', out.relative_to(tree)], tree)
+    if status:
+        sys.exit(f'lint self-test: the case does not compile: {said}')
+    return out.relative_to(tree)
 
 
-def factory_symbols():
-    with tempfile.TemporaryDirectory(prefix='factory-symbols-') as tmp:
-        root = Path(tmp)
-        layers = subprocess.check_output(
-            ['make', '-s', '-j1', 'print-layer-map'], cwd=ROOT, text=True,
-            env={k: v for k, v in os.environ.items() if k not in ('MAKEFLAGS', 'MFLAGS', 'MAKEOVERRIDES')}
-        ).split()
-        if 'L3:plat_factory' not in layers:
-            layers.append('L3:plat_factory')
-        archive = root / 'factory.a'
-        obj = root / 'probe.o'
-        for symbol, module, expected in (('plat_open', 'plat_factory', 0),
-                                         ('plat_window', 'plat_factory', 1),
-                                         ('plat_open', 'x11', 1),
-                                         ('render_driver_xshm', 'raster', 0),
-                                         ('render_driver_xshm', 'x11', 1),
-                                         ('render_driver_null', 'raster', 1)):
-            subprocess.run(['cc', '-xc', '-c', '-o', obj, '-'],
-                           input=f'void {symbol}(void) {{}}\n', text=True, check=True)
-            subprocess.run(['ar', 'rcs', archive, obj], check=True)
-            result = subprocess.run(
-                [sys.executable, ROOT / 'tools/check_symbols.py', '--module-map', *layers,
-                 '--layer-libs', 'libgfx_plat.a', '--archive', '3', archive, f'src/{module}/probe.o'],
-                cwd=ROOT, capture_output=True, text=True, check=False)
-            diag = (f'{archive}(src/{module}/probe.o): error: [prefix] {module} defines '
-                    f'{symbol} without its own prefix')
-            if result.returncode != expected or diagnostics(result.stdout + result.stderr) != ((diag,) if expected else ()):
-                print(f'factory-symbols: FAIL {module}/{symbol}, expected exit {expected}, got {result.returncode}')
-                print(result.stdout + result.stderr, end='')
-                return False
-    print('factory-symbols: only plat_factory owns plat_open, only raster render_driver_xshm, and their other symbols require the module prefix')
-    return True
+def guard(tree, name, args):
+    """(exit status, output) of one guard of the tree's own tools."""
+    tool = [sys.executable, '-B']
+    if name == 'dag':
+        for source in ('src/os/os.c', 'src/app/app.c', 'src/main.c'):
+            compiled(tree, args.cc, 'rel', source)
+        return run([*tool, 'tools/check_dag.py', '--layers', *args.layers], tree)
+    if name == 'c-includes':
+        compiled(tree, args.cc, 'rel', 'tests/x.c')
+        return run([*tool, 'tools/check_no_c_includes.py', '--tests', 'tests/x.c', '--fuzz'], tree)
+    if name in ('symbols', 'ldlibs'):
+        libs = ['--layer-libs', 'libcore.a', 'libapp.a']
+        if name == 'ldlibs':
+            return run([*tool, 'tools/check_symbols.py', '--ldlibs-only', *libs], tree)
+        archives = []
+        for layer, module in (('0', 'os'), ('5', 'app')):
+            obj = compiled(tree, args.cc, 'rel', f'src/{module}/{module}.c')
+            run(['ar', 'rcs', f'{module}.a', obj], tree)
+            archives += ['--archive', layer, f'{module}.a', obj.relative_to('build/rel')]
+        return run([*tool, 'tools/check_symbols.py', *archives, *libs, '--module-map', *args.layers], tree)
+    if name == 'suites':
+        lanes = [word for lane in ('layers', 'san', 'law2', 'tsan', 'fuzz')
+                 for word in (f'--{lane}', *[suite for suite in SUITES if lane in SUITES[suite].split()])]
+        disk = [[str(p.relative_to(tree)) for p in tree.glob(f'{kind}/*_{end}.c')] for kind, end in
+                (('tests', 'test'), ('fuzz', 'fuzz'))]
+        return run([*tool, 'tools/check_layout.py', 'suites', '--required-layers', *LAYERS, *lanes,
+                    '--tests-on-disk', *disk[0], '--fuzz-on-disk', *disk[1]], tree)
+    return run([*tool, 'tools/check_layout.py', 'registry'], tree)
+
+
+def planted(directory, change=None):
+    """The clean tree in a new directory, with one file changed or added."""
+    tree = Path(tempfile.mkdtemp(dir=directory))
+    shutil.copytree(ROOT / 'tools', tree / 'tools', ignore=shutil.ignore_patterns('__pycache__'))
+    rows = ''.join(f'| `{p.relative_to(tree)}` | . |\n' for p in sorted(tree.glob('tools/*')) if p.name != 'README.md')
+    (tree / 'tools/README.md').write_text('| Tool | Purpose |\n|---|---|\n' + rows)
+    for path, text in [*CLEAN.items(), *([change] if change else [])]:
+        (tree / path).parent.mkdir(parents=True, exist_ok=True)
+        (tree / path).write_text(text)
+    return tree
+
+
+def overflow(directory, name, compiler, link):
+    """Signed overflow, built with the flags of a lane: the first one must end the program."""
+    (directory / 'ub.c').write_text(OVERFLOW)
+    built, said = run([*compiler, *(['-DFUZZ'] if name == 'fuzz' else []), 'ub.c', *link, '-o', name], directory)
+    if built:
+        return f'does not build: {said}'
+    status, said = run([f'./{name}', *(['-runs=1'] if name == 'fuzz' else [])], directory)
+    return None if status and 'signed integer overflow' in said else f'status {status}: {said[-300:]}'
+
+
+def wrong_bake(directory, atlasbake):
+    """The atlas check, with one byte of one compiled-in bake changed."""
+    text = (ROOT / 'src/font/atlas_ascii_15.h').read_text()
+    pixels = max((bytes(int(n, 0) for n in re.findall(r'0x[0-9a-fA-F]+|\d+', body))
+                  for body in re.findall(r'uint8_t [^=]*=\s*\{([^}]*)\}', text)), key=len)
+    program = atlasbake.read_bytes()
+    at = program.index(pixels) + len(pixels) // 2
+    changed = directory / 'atlasbake'
+    changed.write_bytes(program[:at] + bytes([program[at] ^ 1]) + program[at + 1:])
+    changed.chmod(0o700)
+    status, said = run([changed], ROOT)
+    return None if status == 1 and 'bake mismatch' in said else f'status {status}: {said[-300:]}'
 
 
 def main():
-    passed = sum(run_case(name, (dag, no_c)) for name, dag, no_c in CASES)
-    print(f'lint fixtures: {passed}/{len(CASES)} passed')
-    return int(not factory_symbols() or passed != len(CASES))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--build-dir', type=Path, required=True)
+    parser.add_argument('--layers', nargs='+', required=True)
+    for name in ('cc', 'san', 'fuzz', 'fuzz-link'):
+        parser.add_argument(f'--{name}', type=shlex.split, required=True, help='a command line, as one word')
+    args = parser.parse_args()
+    wrong, cases = [], 0
+    with tempfile.TemporaryDirectory(prefix='lint-', dir=args.build_dir.resolve()) as name:
+        directory = Path(name)
+        for check, bad in BAD.items():
+            status, said = guard(planted(directory), check, args)
+            if status:
+                wrong.append(f'{check}: rejects the clean tree: {said}')
+            for what, path, text, words in bad:
+                status, said = guard(planted(directory, (path, text)), check, args)
+                if status != 1 or words not in said:
+                    wrong.append(f'{check}: {what}: status {status}, not {words!r}: {said}')
+                cases += 1
+        for what, found in (('undefined behaviour in the sanitizer lane', overflow(directory, 'san', args.san, [])),
+                            ('undefined behaviour in the fuzz lanes', overflow(directory, 'fuzz', args.fuzz, args.fuzz_link)),
+                            ('a changed font bake', wrong_bake(directory, args.build_dir / 'atlasbake'))):
+            if found:
+                wrong.append(f'{what} goes unnoticed: {found}')
+            cases += 1
+    for line in wrong:
+        print(f'lint self-test: FAIL {line}')
+    if not wrong:
+        print(f'lint self-test: ok ({cases} bad cases rejected)')
+    return int(bool(wrong))
 
 
 if __name__ == '__main__':

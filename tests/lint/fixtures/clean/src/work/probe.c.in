@@ -1,3 +1,0 @@
-#include "base/base.h"
-#include <stddef.h>
-size_t work_probe(void) { return sizeof(struct os_probe); }

@@ -416,7 +416,7 @@ static void window_free(app_window *w)
     if (w->measured_from) (void)base_malloc_guard_end(NULL);
     if (w->plat) {
         os_waitset_remove(&a->wait, plat_ready_fd(w->plat, PLAT_ORDERED_READY));
-        os_waitset_remove(&a->wait, plat_ready_fd(w->plat, PLAT_REPLY_READY));
+        os_waitset_remove(&a->wait, plat_ready_fd(w->plat, PLAT_CLOSE_READY));
     }
     if (w->reader_up) {
         os_waitset_remove(&a->wait, os_wake_fd(work_pool_wake(&w->reader)));
@@ -465,7 +465,7 @@ app_result app_window_open(app *a, const app_window_options *options)
     os_waitset *wait = &a->wait;
     if (os_waitset_add(wait, os_wake_fd(&w->wake), OS_WAIT_IN, TAG_WINDOW) != OS_OK ||
         os_waitset_add(wait, plat_ready_fd(w->plat, PLAT_ORDERED_READY), OS_WAIT_IN, TAG_WINDOW) != OS_OK ||
-        os_waitset_add(wait, plat_ready_fd(w->plat, PLAT_REPLY_READY), OS_WAIT_IN, TAG_WINDOW) != OS_OK)
+        os_waitset_add(wait, plat_ready_fd(w->plat, PLAT_CLOSE_READY), OS_WAIT_IN, TAG_WINDOW) != OS_OK)
         return app_refuse(APP_ORIGIN_OS, OS_E_NOMEM);
     (void)plat_window(w->plat, &(plat_window_cmd){ .op = PLAT_CURSOR, .u.cursor = PLAT_CURSOR_TEXT });
     (void)plat_window(w->plat, &(plat_window_cmd){ .op = PLAT_KEY_REPEAT,
@@ -928,8 +928,7 @@ static window_run event(app_window *w, const plat_event *e, const app_paint_hit 
     case PLAT_EV_CLOSE: return leave(w);
     case PLAT_EV_SURFACE: case PLAT_EV_EXPOSE: case PLAT_EV_LOST: break;    /* receive's */
     case PLAT_EV_FOCUS: if (!e->u.focused) w->drag = false; break;
-    case PLAT_EV_WHEEL: case PLAT_EV_KEYMAP: case PLAT_EV_LEAVE: case PLAT_EV_BLINK:
-    case PLAT_EV_TRANSFER: break;
+    case PLAT_EV_WHEEL: case PLAT_EV_KEYMAP: case PLAT_EV_LEAVE: case PLAT_EV_BLINK: break;
     }
     return RUN_DONE;
 }
@@ -971,7 +970,7 @@ static void receive(app_window *w)
         case PLAT_EV_LOST: app_fail(a, app_why(APP_ORIGIN_PLAT, (int)e.u.loss.code)); break;
         case PLAT_EV_KEY: case PLAT_EV_BUTTON: case PLAT_EV_MOTION: case PLAT_EV_CLOSE:
         case PLAT_EV_FOCUS: case PLAT_EV_WHEEL: case PLAT_EV_KEYMAP: case PLAT_EV_LEAVE:
-        case PLAT_EV_BLINK: case PLAT_EV_TRANSFER: enqueue(w, &e); break;
+        case PLAT_EV_BLINK: enqueue(w, &e); break;
         }
     }
     /* What plat still has would wake every wait for the input before it. */
@@ -1447,7 +1446,7 @@ bool app_window_shut(app_window *w)
     }
         /* fall through */
     case WINDOW_SHUT_PLAT: {
-        int reply = plat_ready_fd(w->plat, PLAT_REPLY_READY);
+        int reply = plat_ready_fd(w->plat, PLAT_CLOSE_READY);
         os_waitset_remove(&w->a->wait, reply);
         if (plat_close(&w->plat).code == PLAT_OK) {
             w->plat = NULL;

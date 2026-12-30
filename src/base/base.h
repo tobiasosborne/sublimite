@@ -54,7 +54,6 @@ void  base_pool_reset(base_pool *p);
 void  base_pool_free(base_pool *p);
 
 /* ---- SIMD dispatch: cached after first call ---------------------------- */
-bool base_cpu_has_avx2(void);
 /* SSE4.2 (the CRC32 instruction), selected by journal's CRC32C. */
 bool base_cpu_has_sse42(void);
 

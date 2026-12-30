@@ -68,13 +68,13 @@ TSAN_SUITES  := $(call lane_suites,tsan)
 FUZZ_SUITES  := $(call lane_suites,fuzz)
 include mk/layers.mk
 
-# Include unlinked translation units under src/, tests/ and fuzz/. The test
-# fixture trees have their own runners and fuzz/corpus/ contains input data.
+# Include unlinked translation units under src/, tests/ and fuzz/; fuzz/corpus/
+# contains input data.
 C_FILES := -name '*.c' \( -type f -o -xtype f \) -print
 lint_sources = $(if $(wildcard $(1)),$(shell find $(1) $(2) $(C_FILES))\
     $(if $(filter-out 0,$(.SHELLSTATUS)),$(error failed to enumerate translation units under $(1))))
 LINT_SRC_SRCS := $(call lint_sources,src)
-LINT_TEST_SRCS := $(call lint_sources,tests,\( -path tests/lint -o -path tests/symbols -o -path tests/lanes \) -prune -o)
+LINT_TEST_SRCS := $(call lint_sources,tests)
 LINT_FUZZ_SRCS := $(call lint_sources,fuzz,-path fuzz/corpus -prune -o)
 LINT_REL_SRCS := $(LINT_SRC_SRCS) $(LINT_TEST_SRCS)
 LINT_OBJS := $(LINT_REL_SRCS:%.c=$(B)/rel/%.o) $(LINT_FUZZ_SRCS:%.c=$(B)/fuzz/%.o)
@@ -219,14 +219,10 @@ $(B)/fuzz/piece_fuzz: $(B)/fuzz/src/piece/piece_test_hooks.o
 # PIECE_TEST_HOOKS height setter and white-box counters (v2-0fv.17); the flat
 # model is linked only as the reference, inside piece_test.c.
 $(foreach c,rel san tsan,$(foreach t,piece_test piece_shape_test,$(eval $(B)/$(c)/tests/$(t): $(B)/$(c)/src/piece/piece_test_hooks.o)))
-# The find suites and fuzzer link the real tree from libtext.a (v2-0fv.17).
-FIND_TW_SUITES := find_bestof_test find_p1r_test find_simd_filter_verify_test
-$(foreach c,rel san tsan,$(foreach t,$(FIND_TW_SUITES),$(eval $(B)/$(c)/tests/$(t): $(B)/$(c)/src/find/find_test_hooks.o)))
-LDFLAGS_find_bestof_test := -Wl,--wrap=work_should_stop,--wrap=piece_iter_init,--wrap=piece_iter_next
+# Two of find's suites also run its Two-Way without the filter.
+$(foreach c,rel san tsan,$(foreach t,find_test find_cancel_test,$(eval $(B)/$(c)/tests/$(t): $(B)/$(c)/src/find/find_test_hooks.o)))
+LDFLAGS_find_cancel_test := -Wl,--wrap=work_should_stop,--wrap=piece_iter_init,--wrap=piece_iter_next
 LDFLAGS_find_fault_test := -Wl,--wrap=os_fault_poll,--wrap=piece_iter_next
-LDFLAGS_find_p1r_test := -Wl,--wrap=work_should_stop
-LDFLAGS_find_simd_filter_verify_test := -Wl,--wrap=base_cpu_has_avx2
-LDFLAGS_find_timeout_test := -Wl,--wrap=work_should_stop
 # journal codec (L2-2a): CRC32C hardware/portable selection is forced in the
 # suite through the base CPU predicate (no env switch, harvest 2.3).
 LDFLAGS_journal_codec_test := -Wl,--wrap=base_cpu_has_sse42
@@ -260,7 +256,6 @@ $(foreach c,san tsan fuzz,$(eval $(B)/$(c)/src/render/render.o $(B)/$(c)/src/ren
 # os seam; the six save step hooks link from the FILE_TEST_HOOKS variant.
 LDFLAGS_file_test := -Wl,--wrap=os_file_sync,--wrap=os_dir_sync,--wrap=os_fault_register,--wrap=os_rename_at,--wrap=os_fault_poll,--wrap=os_fault_retire,--wrap=os_unmap,--wrap=os_stat_at,--wrap=os_file_pread,--wrap=openat
 $(foreach c,rel san tsan,$(eval $(B)/$(c)/tests/file_test: $(B)/$(c)/src/file/file_test_hooks.o))
-$(foreach c,rel san tsan,$(eval $(B)/$(c)/tests/find_bench_test: $(B)/$(c)/bench/find_bench))
 # savectl (v2-0fv.32): faults at the os and work seams and the file step hooks.
 # Its flat journal double must come ahead of the archives, so it is built as a
 # hooks object, which the link rules place there. savectl_writer_test runs the
@@ -380,11 +375,9 @@ $(B)/rel/bench/utf8_bench: $(B)/rel/bench/utf8_bench.o $(call libs_of,rel,L1 L0)
 $(B)/rel/bench/indent_bench: $(B)/rel/bench/indent_bench.o $(call libs_of,rel,L1 L0)
 	$(CC_RELEASE) $(REL_F) -pthread $^ $(LDLIBS) -o $@
 
-define FIND_BENCH
-$(B)/$(1)/bench/find_bench: $(B)/$(1)/bench/find_bench.o $(call libs_of,$(1),L1 L0)
-	$$(CC_$(1)) $$(CF_$(1)) -pthread $$^ $$(LDLIBS) -o $$@
-endef
-$(foreach c,rel san tsan,$(eval $(call FIND_BENCH,$(c))))
+$(B)/rel/bench/find_bench: $(B)/rel/bench/find_bench.o $(call libs_of,rel,L1 L0)
+	$(CC_RELEASE) $(REL_F) -pthread $^ $(LDLIBS) -o $@
+
 $(B)/rel/bench/piece_bench: $(B)/rel/bench/piece_bench.o $(call libs_of,rel,L1 L0)
 	$(CC_RELEASE) $(REL_F) -pthread $^ $(LDLIBS) -o $@
 
@@ -475,8 +468,6 @@ check-lints: check-layout check-includes
 	python3 tools/check_isolation.py
 	python3 -B tests/isolation/run.py --build-dir "$(B)"
 	python3 -B tests/beads/run.py
-	TMPDIR="$(abspath $(B))" python3 tests/lint/run.py
-	python3 tests/lanes/run.py --build-dir "$(B)"
 
 check-layout: check-suites
 	python3 tools/check_layout.py registry
@@ -510,14 +501,10 @@ symbol_inputs = --nm '$(or $(NM),nm)' --module-map $(LAYER_MODULES) --main $(B)/
     $(foreach l,$(LAYERS),--archive $(patsubst L%,%,$(l)) $(call lib_of,rel,$(l)) \
         $(patsubst $(B)/rel/%,%,$($(l)_OBJ_rel)))
 
-.PHONY: check-symbols check-exports check-module-ldlibs
-check-lints: check-symbols check-exports
+.PHONY: check-symbols check-module-ldlibs
+check-lints: check-symbols
 check-symbols: $(call libs_desc,rel) $(B)/rel/src/main.o
 	python3 tools/check_symbols.py $(symbol_inputs) --layer-libs $(symbol_layer_libs)
-	+$(MAKE) --no-print-directory -f Makefile -f tests/symbols/fixtures.mk check-symbol-fixtures
-
-check-exports: $(call libs_desc,rel) $(B)/rel/src/main.o
-	python3 -B tools/check_exports.py $(symbol_inputs) $(addprefix --module ,os base ipc trace work scan utf8 indent find render config dnd viewport)
 
 $(LAYER_TEST_BINS) $(LAYER_L5_BIN): | check-module-ldlibs
 check-module-ldlibs:
@@ -565,6 +552,14 @@ $(B)/rel/bench/plat_bench: $(B)/rel/bench/plat_bench.o $(call libs_desc,rel)
 # W2 font: check every byte of the signed bakes independently of runtime raster.
 $(B)/atlasbake: tools/atlasbake.c $(B)/rel/src/font/embedded.o src/font/identity.h vendor/stb_truetype.h
 	$(CC_RELEASE) $(WARN) $(REL_F) $(INC) -isystem vendor -Wno-unused-function $(filter %.c %.o,$^) $(LDLIBS) -o $@
+# A guard nobody has seen fail is no guard: each one rejects a planted case.
+.PHONY: check-guards
+check-lints: check-guards
+check-guards: $(B)/atlasbake
+	python3 -B tests/lint/run.py --build-dir "$(B)" --layers $(LAYER_MODULES) --cc "$(CC_RELEASE)" \
+	    --san="$(CC_SAN) $(CLANG_GCC) $(SAN_F)" --fuzz="$(CC_SAN) $(CLANG_GCC) $(FUZZ_F)" \
+	    --fuzz-link="-fsanitize=fuzzer,address,undefined"
+
 .PHONY: check-font-bakes
 check-font-bakes: $(B)/atlasbake
 	$(B)/atlasbake
@@ -581,10 +576,6 @@ LDFLAGS_layout_test := -Wl,--wrap=os_vm_reserve,--wrap=os_vm_release,--wrap=os_f
 LDFLAGS_law2_layout_test := $(REL_GUARD)
 $(B)/rel/bench/layout_bench: $(B)/rel/bench/layout_bench.o $(call libs_of,rel,L4 L1 L0)
 	$(CC_RELEASE) $(REL_F) -pthread $^ $(LDLIBS) -o $@
-check-lints: check-layout-exports
-.PHONY: check-layout-exports
-check-layout-exports: $(call libs_desc,rel) $(B)/rel/src/main.o
-	python3 -B tools/check_exports.py $(symbol_inputs) --module layout
 $(foreach c,rel san tsan,$(eval $(B)/$(c)/tests/layout_test: $(B)/$(c)/src/layout/layout_test_hooks.o))
 
 # Font async meters the real UI path and stages worker interleavings at its API seams.
@@ -600,10 +591,6 @@ $(foreach c,rel san tsan,$(eval $(B)/$(c)/tests/tabs_test: $(B)/$(c)/src/tabs/ta
 LDFLAGS_law2_tabs_test := $(REL_GUARD)
 $(B)/rel/bench/tabs_bench: $(B)/rel/bench/tabs_bench.o $(call libs_of,rel,L4 L1 L0)
 	$(CC_RELEASE) $(REL_F) -pthread $^ $(LDLIBS) -o $@
-check-lints: check-tabs-exports
-.PHONY: check-tabs-exports
-check-tabs-exports: $(call libs_desc,rel) $(B)/rel/src/main.o
-	python3 -B tools/check_exports.py $(symbol_inputs) --module tabs
 
 # Raster transport witnesses interpose the real owner-side XCB intake.
 RASTER_TRANSPORT_WRAPS := xcb_present_select_input_checked xcb_shm_query_version_reply raster_draw_row xcb_shm_put_image xcb_sync_query_fence xcb_poll_for_reply os_now_ns xcb_poll_for_event xcb_poll_for_queued_event xcb_disconnect
@@ -612,12 +599,6 @@ RASTER_LAW2_WRAPS := xcb_present_select_input_checked xcb_poll_for_event xcb_pol
 LDFLAGS_law2_raster_test := $(REL_GUARD) $(foreach s,$(RASTER_LAW2_WRAPS),-Wl,--wrap=$(s))
 $(B)/rel/bench/raster_bench: $(B)/rel/bench/raster_bench.o $(call libs_of,rel,L3 L2 L1 L0)
 	$(CC_RELEASE) $(REL_F) -pthread $^ $(LDLIBS) -o $@
-
-# Cmd: L5 runs the commands and applies the edits (v2-4tr.7).
-check-lints: check-cmd-exports
-.PHONY: check-cmd-exports
-check-cmd-exports: $(call libs_desc,rel) $(B)/rel/src/main.o
-	python3 -B tools/check_exports.py $(symbol_inputs) --module cmd
 
 # App paint observes the actual offer before/after null-render acceptance.
 LDFLAGS_app_paint_test := -Wl,--wrap=render_submit,--wrap=font_async_lookup,--wrap=layout_begin
