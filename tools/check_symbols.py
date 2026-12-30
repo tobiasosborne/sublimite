@@ -218,20 +218,18 @@ def main():
     parser.add_argument('--module-map', nargs='+', default=[], metavar='LAYER:MODULE')
     parser.add_argument('--layer-libs', nargs='+', required=True)
     parser.add_argument('--nm', default='nm')
-    parser.add_argument('--ldlibs-dir', type=Path, default=Path('src'))
     parser.add_argument('--ldlibs-only', action='store_true')
-    parser.add_argument('--system-symbols', type=Path, default=ALLOWLIST)
     args = parser.parse_args()
     errors = []
     try:
-        errors.extend(ldlibs_errors(args.ldlibs_dir, args.layer_libs))
+        errors.extend(ldlibs_errors(Path('src'), args.layer_libs))
         if not args.ldlibs_only:
             nm = shlex.split(args.nm)
             if not nm or not args.archive:
                 raise ValueError('expected an nm command and at least one archive')
             layers = read_module_map(args.module_map)
             order = intra_order(layers)
-            allowlist = read_allowlist(args.system_symbols, layers)
+            allowlist = read_allowlist(ALLOWLIST, layers)
             for specification in args.archive:
                 layer_id, path, *objects = specification
                 layer, archive = int(layer_id), Path(path)

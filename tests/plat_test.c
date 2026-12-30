@@ -17,24 +17,6 @@ static void unsupported(void)
     REQUIRE(setenv("WAYLAND_DISPLAY", "v2-test-unsupported", 1) == 0);
     REQUIRE(plat_open(&p, &cfg).code == PLAT_UNSUPPORTED && !p);
     REQUIRE(unsetenv("WAYLAND_DISPLAY") == 0);
-    f_init();
-    p = f_open();
-    uint8_t *bytes = NULL;
-    plat_transfer_buf *buf = NULL;
-    uint64_t id = 0;
-    plat_transfer reply = {0};
-    REQUIRE(plat_buf_new(p, 8, &buf, &bytes).code == PLAT_UNSUPPORTED && !buf && !bytes);
-    REQUIRE(plat_clip_set(p, PLAT_PRIMARY, &buf, &id).code == PLAT_UNSUPPORTED && !buf && !id);
-    REQUIRE(plat_clip_request(p, PLAT_CLIPBOARD, &id).code == PLAT_UNSUPPORTED && !id);
-    unsigned char sentinel;
-    buf = (plat_transfer_buf *)&sentinel;
-    id = 7;
-    REQUIRE(plat_clip_set(p, PLAT_CLIPBOARD, &buf, &id).code == PLAT_UNSUPPORTED &&
-            buf == (plat_transfer_buf *)&sentinel && id == 7);
-    REQUIRE(plat_cancel(p, 1).code == PLAT_UNSUPPORTED);
-    REQUIRE(plat_poll_reply(p, &reply).code == PLAT_EMPTY);
-    f_close(&p);
-    f_fini();
 }
 
 static void surface(void)
@@ -52,10 +34,6 @@ static void surface(void)
     REQUIRE(plat_native_target_get(b, &target).code == PLAT_OK && target.u.x11.window == f_window);
     REQUIRE(target.backend == PLAT_X11 && !strcmp(target.u.x11.display_name, xvfb_display));
     REQUIRE(target.u.x11.visual != 0 && target.u.x11.screen == 0);
-    REQUIRE(plat_native_ready_fd(b) == -1);
-    plat_notice notice;
-    REQUIRE(plat_native_poll(b, &notice).code == PLAT_UNSUPPORTED);
-    REQUIRE(plat_native_arm(b, (plat_frame_key){1, 1}, s.id).code == PLAT_UNSUPPORTED);
     REQUIRE(plat_native_unbind(&b).code == PLAT_OK && !b);
 
     f_resources("Xft.dpi:\t144\n");
@@ -330,10 +308,10 @@ static void lost(bool full)
         f_xi_send(2); /* Motion takes the last credit. Wheel is prepaid and paused. */
         f_owner_idle(1);
     }
-    plat_transfer reply;
-    REQUIRE(plat_poll_reply(p, &reply).code == PLAT_EMPTY);
+    int retired = plat_ready_fd(p, PLAT_CLOSE_READY);
+    os_wake_drain(&(os_wake){.fd = retired}); /* The start may have left it signalled. */
     xvfb_stop();
-    f_wait(plat_ready_fd(p, PLAT_REPLY_READY), os_now_ns() + F_LIMIT);
+    f_wait(retired, os_now_ns() + F_LIMIT);
     if (full) {
         for (unsigned i = 0; i < F_CREDITS - 1; i++) {
             plat_event e = f_next(p);
