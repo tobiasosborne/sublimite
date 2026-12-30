@@ -1,5 +1,4 @@
-/* The application owner and its turn (docs/decisions/wave1-app-spec.md,
- * app_loop.h). One UI thread makes every call. */
+/* The application owner and its turn. One UI thread makes every call. */
 #ifndef APP_APP_LOOP_H
 #define APP_APP_LOOP_H
 

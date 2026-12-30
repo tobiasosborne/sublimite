@@ -1,7 +1,6 @@
 /* L5 app: the UI-thread owner of the ordered command FIFO, the buffer index,
- * saves and the session (docs/decisions/wave1-app-spec.md). This header holds
- * the declarations its clusters share. L5 reaches L3 only through plat and
- * render public headers. */
+ * saves and the session. This header holds the declarations its clusters
+ * share. L5 reaches L3 only through plat and render public headers. */
 #ifndef APP_APP_H
 #define APP_APP_H
 

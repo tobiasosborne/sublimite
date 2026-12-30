@@ -1,6 +1,5 @@
 /* One command connection: received bytes, the ordered command FIFO with
- * prepaid reply room, and the reply stream (docs/decisions/wave1-app-spec.md,
- * app_loop.h and Headless stream). It moves bytes and knows no command's
+ * prepaid reply room, and the reply stream. It moves bytes and knows no command's
  * meaning. UI thread only; no allocation after init. */
 #ifndef APP_APP_CONN_H
 #define APP_APP_CONN_H

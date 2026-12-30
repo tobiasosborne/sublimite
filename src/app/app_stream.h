@@ -1,6 +1,9 @@
 /* The headless stream's codec: netstrings of field netstrings, both ways
- * (docs/decisions/wave1-app-spec.md, Headless stream). Pure: it knows the
- * request table and no editing. No allocation. */
+ * on the connection of --headless-fd. A length counts raw bytes in canonical
+ * decimal. The fields of a request are its ID, positive and larger than the
+ * last one, the verb and the arguments; those of a reply are the ID it answers
+ * (0: a diagnosis at the start), its kind and its values, empty where there is
+ * none. Pure: it knows the request table and no editing. No allocation. */
 #ifndef APP_APP_STREAM_H
 #define APP_APP_STREAM_H
 

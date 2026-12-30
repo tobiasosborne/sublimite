@@ -29,7 +29,7 @@ import files
 # The key that answers a question on the status row. None ends a session at its first question, for
 # a preview without such a key.
 ANSWER = "ctrl+Return"
-READABLE = (900, 200)   # (E) shows the longest question, 71 columns (docs/decisions/v2-0fv.34.md), with room to spare
+READABLE = (900, 200)   # (E) shows the longest question, 71 columns, with room to spare
 HANG_S = 6.0        # (E) v1 only: no answer for this long is a hang; a person has given up by then
 SETTLED_S = 1.5     # (E) v1 only: a save that is still behind another one lands within this
 RESAVE_S = 0.5      # (E) v1 can take a save for a conflict; it is asked again after this
