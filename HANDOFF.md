@@ -50,13 +50,13 @@ text in place and list it in the next report.
 1. Review by risk, law 8. The reviewer did not write the code. On 2026-12-30 Tobias asked for Claude only, Opus 5.6 for work and
    review; ask the advisor whether that still holds. Sol writes no fault or kill tests and no forged replies in any case (the Codex
    filter stops those jobs).
-2. Merge onto current v2. On the merged tree `make check` (it includes `check-run`), `make check-tsan` and `make fuzz-smoke` exit 0,
+2. Merge onto current `main`. On the merged tree `make check` (it includes `check-run`), `make check-tsan` and `make fuzz-smoke` exit 0,
    seen without a pipe. The lanes may run side by side once the binaries are built; `check-run` runs alone, since it measures G1 and
    idle CPU.
 3. One commit `<wave>.<n>: <summary> (bd-xyz)` with its docs, the closed bead and the tracker export
-   (`python3 -B tools/export_beads.py` in the canonical checkout). Push `v2`.
+   (`python3 -B tools/export_beads.py` in the canonical checkout). Push `main`; branch `v2` is frozen.
    The repository is public. The export drops the `owner` field on purpose, because it holds an email address.
-4. Never force-push. Never touch `main`.
+4. Never force-push. Never touch branch `v1`, the archive of v1.
 
 **A BLOCKER or MAJOR after the last round: rejected.** Send the advisor the finding and one recommendation (repair, reassign,
 redesign or cut). The advisor decides once. If the answer is repair, the evidence is a test that failed first plus green lanes,

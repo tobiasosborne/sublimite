@@ -2,6 +2,8 @@
 
 A clean-slate C11 rebuild of the sublimité text editor: v1 feature parity minus v1's architectural debt. No GUI toolkit, no Windows MVP, AGPL-3.0-or-later. Full plan: [`docs/PLAN_V2.md`](docs/PLAN_V2.md).
 
+**v2 is not finished:** it has no crash recovery yet, so do not use it on files you care about. The complete v1 is on branch [`v1`](../../tree/v1).
+
 ## Scope
 
 - **Linux is first-class:** X11 (GL 3.3 + XShm CPU raster) and Wayland (EGL-only).

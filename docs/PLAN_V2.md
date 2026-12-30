@@ -7,7 +7,7 @@
 ## 1. Core Principles & Non-Negotiables
 
 - **Quality *and* speed — no tradeoff thinking:** Data-oriented elegance in C11 eliminates both bugs and overhead simultaneously: zero redundant state copies, zero reconciliation glue, prepaid arenas, single measured GL 3.3 path, straight-line hot paths.
-- **Clean-slate v2 alongside live v1:** Built on a clean branch/worktree while v1 `main` and `~/.local/bin/sublimite` remain untouched for daily use until v2 passes every cutover gate.
+- **Clean-slate v2 alongside live v1:** v2 is `main` since 2026-12-30 and v1 is archived on branch `v1`. The installed v1, `~/.local/bin/sublimite`, remains untouched for daily use until v2 passes every cutover gate.
 - **Hard runtime isolation for BOTH v2 and the Wave 0 v1 oracle:**
   - v2 uses a distinct app identity (`sublimite-v2`) across **every** path (`OS_APP_DATA`, `OS_APP_CONFIG`, `config/runtime.c`, and `ipc_posix.c` abstract + filesystem socket leaf names — audited by grep in Wave 0 so v2 can never read/write v1's `config.toml`, forward into v1, or retire live v1 hot-exit journals).
   - Wave 0 runs the **v1 baseline oracle itself** under disposable `XDG_DATA_HOME`, `XDG_CONFIG_HOME`, `XDG_RUNTIME_DIR`, and fixture files (`tests/ipc_isolation.h:56`) so v1 test launches never forward into Tobias's running daily editor.

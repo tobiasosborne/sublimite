@@ -2,7 +2,7 @@
 
 Read order, every session: `HANDOFF.md` → this file → `docs/PLAN_V2.md`. Workers read only their bead plus the headers it names.
 
-v2 is a clean-slate rebuild on branch `v2`. v1 (`main`, `~/.local/bin/sublimite`) is Tobias's daily editor: never touch it, never read or write its profile.
+v2 is a clean-slate rebuild and lives on `main` (Tobias, 2026-12-30). Land and push there; branch `v2` is frozen. v1 is archived on branch `v1`: never change it. Its installed program, `~/.local/bin/sublimite`, is Tobias's daily editor: never touch it, never read or write its profile.
 
 ## Laws (v1 laws, preserved)
 
