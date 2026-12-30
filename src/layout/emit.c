@@ -267,8 +267,8 @@ bool layout_emit_row(layout *l, picture *p, size_t *credit)
             return false;
         if (!l->wrap) {
             uint32_t n = d->count;
-            /* A private column query may have read zero-width clusters
-             * whose start is exactly at the canonical clip edge. */
+            /* A column query may have decoded beyond the edge. The row must
+             * not depend on that. */
             bool reached = d->full && (!n || d->units[n - 1].col < edge);
             r.cert.end_column = reached ? d->units[n].col : UINT64_MAX;
         }

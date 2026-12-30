@@ -7,8 +7,7 @@
 enum { SHEET_SLOTS = RENDER_ASCII_COUNT + RENDER_TILE_MAX_SPAN };
 enum { TAB_ROW = 0, TEXT_ROW = 1, CHROME_ROWS = 2 };
 
-/* Light tokens from v1 src/config/theme.c:46–63. v1's tab strip uses
- * editor.background (editor/paint.c:151–152). */
+/* v1's light theme. Its tab strip has the text's background. */
 static const struct {
     uint32_t fg, bg, gutter, caret_fg, caret_bg, select_fg, select_bg;
     uint32_t chrome, status, active_tab, error, warning;
@@ -254,9 +253,8 @@ render_rc app_paint_bind(app_paint *p, render *renderer, font_async *font,
     p->font = font;
     p->renderer = renderer;
     p->staged = true;
-    /* A new renderer epoch starts with an empty runtime atlas. Queue
-     * resident images during binding so even an input-bearing first frame
-     * can deliver them. The renderer deduplicates already delivered slots. */
+    /* The renderer may have started with an empty atlas. Queue the images now,
+     * so that the first frame has them. It skips those it already delivered. */
     for (uint32_t i = 0; i < b->runtime.count; ++i)
         render_image_changed(renderer, b->font, b->runtime.first + i);
     for (uint32_t i = 0; i < RENDER_ASCII_COUNT; ++i) {
@@ -271,7 +269,7 @@ render_rc app_paint_bind(app_paint *p, render *renderer, font_async *font,
 }
 
 /* Unicode 15.1 Emoji_Presentation, merged from vendor/ucd/emoji-data.txt.
- * L1 independently supplies the span, including wide default-text symbols. */
+ * The span comes from utf8, which also has wide symbols that are text by default. */
 static bool default_emoji(uint32_t cp)
 {
     static const uint32_t ranges[][2] = {
@@ -434,9 +432,9 @@ static layout_result begin_layout(app_paint *p, const app_paint_frame *f, bool r
             in.paint.serial = p->decoration + 1;
         }
     }
-    /* RELABEL against pending work is a rank update for that request.
-     * A fresh relabel must target the displayed view. Ready candidates
-     * have left layout's resume phases and can be superseded directly. */
+    /* To layout a RELABEL of pending work is a new rank for that request.
+     * This one is for the displayed picture, so the work has to go first.
+     * A READY candidate is superseded by any begin. */
     if (!resume && in.update == LAYOUT_RELABEL && p->phase == PAINT_LAYOUT)
         layout_cancel(p->layout);
     layout_result rc = layout_begin(p->layout, &in);
@@ -817,7 +815,7 @@ app_paint_result app_paint_step(app_paint *p, size_t credit)
         r.whole_message = pic->whole_message;
         r.retry_pressure = p->pressure && !p->pressure_retry;
     } else {
-        /* A mapped backing may fault between submit and the signed commit. */
+        /* A mapped file may fault between submit and present. */
         p->pictures[p->front].view.serial = p->past.view.serial = 0;
         layout_cancel(p->layout);
         r.layout = LAYOUT_CONFLICT;

@@ -96,7 +96,7 @@ layout_result layout_open(base_arena *, layout_limits, work_pool *navigation_rea
  * retirement. Invalid or oversized input preserves the displayed view.
  * EDIT carries a consecutive change and an already rebased origin. The first
  * EDIT after a BIND of new text rebuilds all rows. Supply a caret on a cluster
- * edge (A34). An interior caret paints on its containing cluster.
+ * edge. An interior one paints on its containing cluster.
  * RELABEL for a suspended rank request requires the same key and intent serial
  * and a strictly larger rank_serial, or returns STALE. RELABEL repeats the
  * request's action. Once its frame is presented, relabel with RESTORE and the

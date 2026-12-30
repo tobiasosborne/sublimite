@@ -35,12 +35,13 @@ static void breaker(layout *l, uint32_t i, uint32_t right, uint32_t width)
         else if (u[j].last_break > i)
             draw = j = u[j].last_break;
     }
-    l->entries[i].next = j ? j : 1; /* Empty line uses the sentinel at one. */
+    l->entries[i].next = j ? j : 1; /* an empty line's one row ends past it */
     l->entries[i].draw = draw;
 }
 
-/* A monotone fitting edge for all continuation starts, then the wider
- * first row. No hypothetical successor ever materializes a row. */
+/* For every cluster a row could start at, find where that row would end. The
+ * right edge only ever moves right, so this is linear. The first row has no
+ * indent and is measured apart. Then follow the starts from the first. */
 static bool plan_line(layout *l, display_line *d, size_t *credit)
 {
     if (!d)
@@ -110,7 +111,7 @@ static bool plan_line(layout *l, display_line *d, size_t *credit)
     return d->planned;
 }
 
-/* Index lookup touches starts only. It never forms offscreen certificates. */
+/* The row of a planned line that holds byte. */
 static uint32_t row_index(const layout *l, const display_line *d, uint64_t byte, bool trailing)
 {
     if (!l->wrap)
@@ -154,8 +155,8 @@ static uint64_t at_column(const display_line *d, viewport_row_cert r, uint64_t x
     return d->byte + d->units[lo].byte;
 }
 
-/* A neighbor stays on the same display-line plan until its displacement
- * crosses a display-line boundary. Crossing a line skips its row count. */
+/* Go to the row asked for, line by line where it is in another one, then
+ * project the byte or the column onto it. */
 static viewport_progress row_query(layout *l, const viewport_request *q, size_t *credit,
                                    viewport_evidence *e)
 {
@@ -311,7 +312,7 @@ viewport_progress layout_plan_query(void *ctx, const viewport_request *q, size_t
     return VP_MORE;
 }
 
-/* Only the retained band needs actual row intervals. */
+/* Write n rows of a planned line, from row on, into the band at at. */
 static bool band_group(layout *l, display_line *d, uint32_t row, uint32_t at,
                        uint32_t n, size_t *credit)
 {

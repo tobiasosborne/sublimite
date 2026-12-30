@@ -260,7 +260,7 @@ static word_class classify(utf8_step u)
     uint32_t cp = u.cp;
     if (cp == '\r' || cp == '\n')
         return CLASS_NEWLINE;
-    /* The pin's separators and Unicode 15.1 White_Space list. */
+    /* Unicode 15.1 White_Space, then Sublime Text's word separators. */
     if (cp == ' ' || cp == '\t' || cp == '\v' || cp == '\f' || cp == 0x85 || cp == 0xa0 ||
         cp == 0x1680 || (cp >= 0x2000 && cp <= 0x200a) || cp == 0x2028 || cp == 0x2029 ||
         cp == 0x202f || cp == 0x205f || cp == 0x3000)
@@ -395,8 +395,8 @@ static bool admit_cluster(viewport_motion *m, utf8_step unit)
     word_class kind = m->kind = classify(unit);
     bool different = m->wanted != CLASS_NONE && m->wanted != kind;
     if (m->direction == WALK_BACKWARD) {
-        /* Nontrivial reverse batches replay from a proof. At their right
-         * edge a final standalone unit already has both boundaries. */
+        /* A last cluster of one unit has both its edges already. One of
+         * another class ends the walk here. */
         if (different && m->pos + unit.len == m->limit) {
             if (m->in.action == VIEWPORT_WORD_LEFT)
                 move(m, m->limit, false);
@@ -714,8 +714,8 @@ static viewport_progress top_neighbor(viewport_motion *m, const viewport_port *p
         .kind = VP_NEIGHBOR, .as.neighbor = {m->out.top.byte, false, delta}}, &e);
     if (result != VP_DONE)
         return result;
-    /* A unit step returning its source proves a clamp. A final
-     * successful step onto a boundary preserves the modulus. */
+    /* A step that comes back to its row is at the text's edge: the view
+     * stops there whole. A step onto the edge row keeps the remainder. */
     if (relative && e.row.byte == m->out.top.byte) {
         m->out.top.subrow_q8 = 0;
         m->phase = FINISHED;

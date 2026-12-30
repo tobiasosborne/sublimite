@@ -5,14 +5,13 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* A29: S is the nominal byte grid and D the conservative bound on one
- * display line including any terminator. Layout uses the emitter's rows
- * in both modes. BOF and bytes after LF start display lines. A raw grid
- * point strictly between BOF and EOF is eligible when the preceding S
- * bytes contain no LF. Align a cut inside a valid scalar to its end,
- * coalesce a cut between CR and LF with the hard start after LF, and
- * suppress synthetic starts at EOF. Invalid bytes are separate units.
- * Every certified row start is an artificial segmentation boundary. */
+/* Text is handled in display lines of at most VIEWPORT_DISPLAY_MAX bytes,
+ * terminator included, so that a line without end costs no more than another.
+ * BOF and the byte after each LF start one. So does every multiple of
+ * VIEWPORT_GRID_BYTES before EOF with no LF in the VIEWPORT_GRID_BYTES before
+ * it. Such a cut inside a valid scalar moves to the scalar's end, one between
+ * CR and LF to the start after the LF, and one that comes to EOF is none.
+ * Invalid bytes are separate units. Clusters never cross the start of a row. */
 enum { VIEWPORT_GRID_BYTES = 32768, VIEWPORT_DISPLAY_MAX = 2 * VIEWPORT_GRID_BYTES + 4 };
 
 typedef enum {
@@ -51,10 +50,10 @@ typedef struct viewport_key {
 } viewport_key;
 /* Selection endpoints may be any byte offsets in [0,length]. A content
  * walk starting on a continuation byte checks at most three preceding
- * bytes with the strict decoder (E10). If a valid scalar spans the
+ * bytes with the strict decoder. If a valid scalar spans the
  * endpoint, a forward walk starts at its end and a backward walk at
- * its start. The issuer supplies carets on cluster edges (Q10 snaps a
- * newly joined cluster). A scalar boundary inside a cluster is accepted
+ * its start. The issuer supplies carets on cluster edges, also after an
+ * edit has joined two clusters. A scalar boundary inside a cluster is accepted
  * and not corrected: a forward walk segments from that byte without its
  * left context, so it may stop inside a flag pair, ZWJ sequence or
  * conjunct. Only the walked caret is normalized. A mark kept by extend and
@@ -69,11 +68,11 @@ typedef struct viewport_state {
     bool wrap;
 } viewport_state;
 /* target is a byte for SEEK_BYTE and a zero-based line for SEEK_LINE.
- * REFLOW carries the issuer's selection as-is (E7): the issuer clears
+ * REFLOW carries the issuer's selection as-is: the issuer clears
  * preferred_col on a width change. SCROLL_Q8 uses signed pixels_q8.
  * extend retains the mark for movement. origin.top.byte is a leading
  * scroll anchor, and origin.top.visual_end is the caret's affinity.
- * Word walks classify a cluster by its first scalar (E9). A forward
+ * Word walks classify a cluster by its first scalar. A forward
  * word walk only steps into a cluster after accepting its class. */
 typedef struct viewport_intent {
     viewport_key key;
@@ -98,7 +97,7 @@ typedef struct viewport_frame {
 typedef struct viewport_motion viewport_motion;
 /* DONE has a complete output. MORE keeps the cursors for another
  * scheduled work slice. WAIT is blocked on evidence only the driver
- * can obtain: call again when that evidence changes (E8). */
+ * can obtain: call again when that evidence changes. */
 typedef enum { VP_DONE, VP_MORE, VP_WAIT } viewport_progress;
 typedef enum { VP_WINDOW, VP_ROW, VP_NEIGHBOR, VP_COLUMN,
                VP_LOGICAL_RANK, VP_LOGICAL_START } viewport_query;
@@ -159,8 +158,8 @@ typedef struct viewport_evidence {
  * credits on the successful WINDOW call itself, including retention
  * in the cursor. For other work debit one credit per byte operation,
  * summary or directory visit, cell operation, or bounded metadata answer.
- * Perform at most one new indivisible piece rank/select of O(H+K) per
- * slice (S4). Yield or serve retained results for further requests.
+ * A piece rank or select cannot be split, so make at most one per slice.
+ * Yield or serve retained results for further requests.
  * Never debit below zero. */
 typedef struct viewport_port {
     void *ctx;
@@ -187,14 +186,13 @@ void viewport_motion_begin(viewport_motion *, const viewport_intent *, viewport_
  * Use any validated snapshot of the intent's text serial with matching
  * geometry. After a rank WAIT the driver resumes only with a snapshot of
  * that same text serial and newer line knowledge, answering the pending
- * request from it. This is Q10's late-rank rule applied to the port. The
- * driver issues one indexed attempt per new rank observation.
+ * request from it, once per new rank observation.
  *
  * Cursor work debits one credit per inspected, copied or decoded byte
  * operation, or reverse-summary visit. It may prepay a split scalar across
- * grants and caps per-step decoding at 4,096 bytes (S4). Zero credit
- * performs no work and returns MORE. DONE writes a placement and selection
- * proposal for layout and L5. MORE retains the cursor for the next grant.
+ * grants. A step decodes at most UTF8_GRAPHEME_BUDGET bytes. Zero credit
+ * performs no work and returns MORE. DONE writes the proposed placement and
+ * selection. MORE retains the cursor for the next grant.
  * WAIT leaves out untouched and suspends the request until the driver
  * obtains new evidence. In particular an inexact SEEK_LINE returns WAIT. */
 viewport_progress viewport_motion_step(viewport_motion *, const viewport_port *,

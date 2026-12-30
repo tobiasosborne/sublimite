@@ -112,8 +112,6 @@ bool layout_load_read(layout *l, read_kind kind, uint64_t point, size_t length)
     return false;
 }
 
-/* Return a validated slice covering point. The worker's slot is adopted
- * only after the acquire observation of physical completion. */
 bool layout_load_window(layout *l, uint64_t point, size_t *credit, viewport_evidence *e)
 {
     if (!*credit || point >= l->length)
@@ -193,7 +191,7 @@ static grid_seam *cached_grid(layout *l, uint64_t grid)
     return saved;
 }
 
-/* Raw discovery has proved the preceding grid block contains no LF. */
+/* Where the line is cut at c->grid. The block before it has no LF. */
 static bool aligned_grid(layout *l, size_t *credit, uint64_t *cut)
 {
     load_cursor *c = &l->load;
@@ -237,7 +235,7 @@ static void start_raw(layout *l, uint64_t byte, bool synthetic)
     c->tail_cr = false;
     c->grid = byte - byte % GRID + GRID;
     if (!synthetic && byte > c->grid - GRID)
-        c->grid += GRID; /* The preceding LF blocks the first raw grid. */
+        c->grid += GRID; /* an LF stands in the block before the first grid point */
     c->phase = LOAD_RAW;
 }
 
@@ -292,8 +290,8 @@ static const uint8_t *last_lf(const uint8_t *p, size_t n)
     return last;
 }
 
-/* Seek by reverse raw blocks, then stage the canonical display line.
- * Successors already have a proved start from the preceding line. */
+/* Search back for the line's start unless it is known, then forward for its
+ * end. A wrapped line's bytes are kept on the way. */
 display_line *layout_load_line(layout *l, uint64_t t, bool known, bool synthetic, size_t *credit)
 {
     load_cursor *c = &l->load;
@@ -424,8 +422,8 @@ display_line *layout_load_line(layout *l, uint64_t t, bool known, bool synthetic
     return d->ready ? d : NULL;
 }
 
-/* A certified clip row already proves its end. Reload only the
- * prefix needed by column lookup or paint when its bank was evicted. */
+/* A clipped row is its whole line, whose edges the plan has. Its bytes are
+ * loaded with its clusters, no further than they are asked for. */
 display_line *layout_load_clip(layout *l, row_plan r)
 {
     display_line *d = layout_load_at(l, r.cert.byte);
@@ -455,8 +453,8 @@ static bool pay(size_t units, size_t *paid, size_t *credit)
     return true;
 }
 
-/* L1's consuming and lookahead steps have the entire staged segment,
- * including the complete next UTF-8 unit. No refill manufactures EOF. */
+/* The decoder is given a unit only when all its bytes are loaded, so it
+ * never takes the end of what is loaded for the end of the line. */
 bool layout_load_clusters(layout *l, display_line *d, uint64_t column, uint64_t byte, size_t *credit)
 {
     uint32_t end = (uint32_t)(d->end - d->byte);

@@ -280,7 +280,7 @@ layout_result layout_step(layout *l, size_t credit, viewport_answer *answer, lay
     l->reader_wait = false;
     l->indexed = false;
     credit = (size_t)minimum(credit, minimum(l->limits.quantum, UTF8_GRAPHEME_BUDGET));
-    /* G1's UI slice cap, cited with the landed decoder grant in utf8.h. */
+    /* (G) 0.5 ms, the longest the UI thread works between two looks at its input. */
     l->deadline = os_now_ns() + UINT64_C(500000);
     do {
         picture *p = candidate(l);
@@ -306,7 +306,7 @@ layout_result layout_step(layout *l, size_t credit, viewport_answer *answer, lay
         case PH_PLACE:
             --credit;
             layout_plan_place(l);
-            /* Placement can only shrink a previously admitted remainder. */
+            /* It fitted before, and placement can only shrink the remainder. */
             ASSERT(viewport_plan(l->answer.top, l->frame.width_px, l->frame.height_px,
                                  l->frame.row_px, &l->frame));
             p->real = (uint32_t)minimum(l->frame.layout_rows, l->last - l->top);
