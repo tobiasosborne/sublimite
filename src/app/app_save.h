@@ -1,7 +1,5 @@
 /* Saving the active file: one worker job at a time over the published
- * snapshot, and its outcome on the UI thread. The crash-safe transaction
- * (savectl, v2-0fv.31) replaces the job; until then the journal is not told
- * about a save. */
+ * snapshot, and its outcome on the UI thread. */
 #ifndef APP_APP_SAVE_H
 #define APP_APP_SAVE_H
 

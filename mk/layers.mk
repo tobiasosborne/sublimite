@@ -7,10 +7,10 @@
 
 L0_MODS := os base trace work ipc
 L1_MODS := scan utf8 indent piece undo find
-L2_MODS := file journal savectl edit recover
+L2_MODS := file edit recover
 L3_MODS := plat x11 wayland render raster gl font
 L3_MODS += plat_factory
-L4_MODS := viewport layout tabs minimap findui fif hl cmd config dnd
+L4_MODS := viewport layout tabs minimap findui fif hl cmd config
 L5_MODS := app
 
 LAYERS      := L0 L1 L2 L3 L4 L5
@@ -55,7 +55,7 @@ libs_of   = $(foreach l,$(2),$(B)/$(1)/$($(l)_LIB))
 # scratch whenever its member list changes, not only when a member is newer:
 # a removed module source must leave the archive (else its stale object links
 # into every binary). <archive>.members holds the list and is replaced only
-# when the list differs (tests/lanes/run.py archive-members fixture). Each run
+# when the list differs. Each run
 # writes a file of its own: lanes may run side by side in one checkout.
 define LAYER_ARCHIVE
 $(B)/$(1)/$($(2)_LIB).members: FORCE

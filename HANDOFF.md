@@ -2,57 +2,66 @@
 
 Read order: this file → `CLAUDE.md` → `docs/PLAN_V2.md` section 6 → `docs/decisions/wave0-plan-amendments.md` from A22 on.
 
-## State (2026-12-26, after the wind-up)
+## State (2026-12-30, PAUSED by Tobias: start nothing until the advisor writes that Tobias resumes)
 
 - v2 replaces v1. v1 is in cold maintenance: no v1 work (A32).
 - Work goes in steps Tobias can try (law 10). **Step 1, the preview, runs**: `make all`, then
   `build/sublimite-v2 [--font-size POINTS] [FILE]`. It opens, types, undoes, scrolls, saves and quits in an X11 window. Only
   Ctrl+Enter answers a question. It has **no crash recovery**, and no clipboard, find, tabs, open or Save As.
-- **Step 2, crash recovery, is written but NOT on v2.** Three parts wait on pushed branches and land only together (below).
-  Recovery, rotation and savectl are on v2, but the editor does not call them yet.
-- All lanes were green on the merged tree of 1.51, the last code landing.
-- What landed, with reviews: [worklog](docs/worklog/2026-12-25.md). `bd ready` is the live list.
+- **The rebuild of the core** (Tobias, 2026-12-30: delete bad design, start from a core of good code). The journal and savectl go;
+  one recovery file per unsaved text replaces them. The design is closed: [recovery-core](docs/decisions/recovery-core.md). A
+  counterexample to it has to come from running C code.
+- Landed on 2026-12-30: 1.52 comments give reasons; 1.53 the picture check of check-drive waits for the last picture, and 192 of 229
+  are read in every run; **1.54 (e70fae53) demolition 2**, whose nine lanes exit 0, with one rejected case for each guard
+  (`make check-guards`). **It is the last code on v2**; what comes after it is documents. Journal and savectl are still on v2,
+  unused by the editor.
+- `bd ready` is the live list.
 
-## Order from here
+## Order on resuming
 
-1. **Finish step 2** (v2-0fv.34, then v2-a9c with its application part). The state and the next step are comments on the beads.
-   1. v2-0fv.34, `t3/app-recovery`: one BLOCKER is open. After a full disk for one Ctrl+S and then a file directory that fails for
-      a moment, the checkpoint by value is given up until the next save. The one-condition repair passes the reviewer's cases, but
-      at 7 failed steps the two checkpoints revoke each other without end (test `shut_3`). Decide who may ask for a checkpoint
-      while a controller is unwinding. The advisor decides on the design.
-   2. v2-a9c, `t3/journal-in-memory`: the journal goes on in memory when its disk refuses it. Written, not reviewed.
-   3. `t3/app-journal-care`: the application's part of rotation and of v2-a9c. Written, not reviewed; case `full_profile` is open.
-      One fresh reviewer may read 2 and 3 together.
-   - **Never land v2-0fv.34 alone**: without v2-a9c an unreadable journal ends the start with exit 1.
-2. **The tester's round on step 2, before anyone uses it on real files.** Then v2-0fv.37, v2-ebd and v2-0fv.40, the check: kill the
-   running editor and compare.
-3. **Found in the preview or by the tester**: always ahead of every backlog. Open: v2-vh1 (a very long line), v2-43y (`right_behind`
-   can go into check-drive now), v2-0pe.
-4. **Step 3, daily use**: find v2-4tr.8, close prompt .9, clipboard .11, in-place save v2-0fv.33, Save As v2-xub, v2-mxx, v2-a8v,
-   v2-0fv.36, v2-hy8, v2-1ph, v2-3wm; then v2-4tr.10, Tobias tries it.
+1. **Finish and land the demolition.**
+   1. Demolition 1 (v2-0fv.41): measure undo on a quiet machine (load1 below 2, the command is on the bead), then land
+      `t3/demolition-1-merged`. If only documents have landed on v2 since e70fae53, its lanes still count.
+   2. The document deletion (v2-0fv.43), right after it: `git merge-tree --merge-base=420309f3 HEAD t3/docs-demolition` is clean.
+      Comments in `src/app/{app,app_conn,app_loop,app_stream,app_window}.h` and `tests/drive/attack.py` point at two deleted pages and
+      change in the same commit; the script is `build/ctl/docs.sh` in the orchestrator's worktree.
+2. **Then the Lean trial, v2-o77.** Agents settle and prove a design in Lean first and write the C from it. First subject: the
+   application states and the prompt module (v2-0fv.45), which **wait for it and are not redesigned the ordinary way**. The bead
+   says what stays and what may follow.
+3. **`src/recover` (v2-0fv.44) goes on as it is, outside the trial**: finish part 1, then part 2, the one save operation and the start
+   in the application, with one review, one fix round and one re-check. Afterwards remove what `os`, `file` and `undo` no longer
+   need, and bring CLAUDE.md and PLAN_V2.md up to date.
+4. The layout split (v2-0fv.47) lands after the demolition, once its lanes are green on the merged tree.
+5. Then the tester's round on crash recovery with the shipped binary (v2-0fv.40), before anyone uses it on real files, and a report.
+   Step 3 of the plan (find v2-4tr.8, close prompt .9, clipboard .11, Save As v2-xub, in-place save v2-0fv.33) does not start before.
 
-| Branch (all pushed) | What it is |
+| Branch (all pushed) | What it is, and what is missing |
 |---|---|
-| `t3/app-recovery` bb2e7f97 | Step 2, the application. WIP, NOT TO LAND: a red case. Its record: `docs/reviews/step2-app-recovery-landing-opus.md` there. |
-| `t3/journal-in-memory` a7caf40e | Step 2, the journal in memory. Not reviewed. check green but for `unseen_question` (repaired in 1.50); check-tsan and fuzz-smoke not run on it. |
-| `t3/app-journal-care` 7fbfd97a | Step 2, the application's part of both. Lacks the repairs of the two branches above. |
-| `t3/displaced-peers` 0b037e4f | Red evidence for v2-mxx. WIP, not to land. |
-| `t3/wip-2b1-append-bench` c0a571e | Append latency bench. **Its default run writes over 1 TB. Do not run or land it as it is.** |
+| `t3/demolition-1-merged` d66f0f38 | Demolition 1 on e70fae53, as it is to land: 1,966 lines added, 37,257 deleted. Nine lanes exit 0 on this tree (421a7943). Reviewed: one BLOCKER, repaired, re-check says lands. **Missing: the undo measurement.** |
+| `t3/docs-demolition` 3a8bfdbc | 54 documents and 14 sections less, 7,076 lines. No review needed. **Missing: demolition 1 before it, and the comments above.** |
+| `t3/v2-0fv-47-layout-viewport-one-hit-test` 622bce72 | Layout as load, plan, emit; viewport by phase; one hit test. Reviewed: lands. Merged onto demolition 1. **Missing: a build and all lanes on that merge.** |
+| `t3/v2-0fv-44-src-recover-part-1` 4c1167a2 | `src/recover` part 1, WIP, on 99ee1ee3 with the protocol model. Kill test 0 wrong in 46,843 kills; appending allocates nothing. **Missing: unit, two-process and fuzz tests, a red run, every lane, the record limit on a quiet machine.** |
+| `t3/v2-0fv-41-demolition-1-journal-savectl` 467df39a, `t3/v2-0fv-42-demolition-2-opus-dnd-regex` a9276810, `t3/demolition-2-merged` f5549e52, `t3/recover-protocol-model` f5342ca5 | The steps behind the above. Nothing of them is missing elsewhere. |
+| `t3/app-recovery` bb2e7f97, `t3/journal-in-memory` a7caf40e, `t3/app-journal-care` 7fbfd97a, `t3/displaced-peers` 0b037e4f | The old step 2, given up with the journal. Never to land. `life.py` in the first is for the tester's round. |
+| `t3/wip-2b1-append-bench` c0a571e | Append latency bench. **Its default run writes over 1 TB. Do not run or land it.** |
 
 ## Known faults on v2
 
 - No crash recovery: a kill loses what was not saved. The title says so.
+- **If the directory's sync fails after a save has replaced the file, Ctrl+Z makes the lost text count as saved, and the editor closes
+  without a question.** Repaired on `t3/demolition-1-merged`, not on v2.
 - With the journal's disk full the row says "That change was not made", but the first such letter appears once there is room.
-- A very long line shows wrongly (v2-vh1). A save asks once after a chmod (v2-3wm).
+- A very long line shows wrongly (v2-vh1). A save asks once after a chmod: v2-3wm is closed, the repair is part 2 of v2-0fv.44.
 - While an X server hangs, the window may use a full CPU core as long as a question waits (v2-43y; from reading, not seen).
 - Not tried on a real display with Cinnamon's window manager by a tester: the question rules of 2.16.
 
 ## Open with the advisor
 
-- v2-0fv.34: who may ask for a checkpoint while a controller is unwinding (above).
+- The tripwire of `src/recover`: 1,461 lines by `wc`, about 1,130 without blanks and comments, against about 1,200 (E). The header has
+  295 and Start 315. Trim or accept?
 
-**What the orchestrator decides alone.** Everything except the crash-safety chain (file, journal, undo, edit, savectl,
-session), an item rejected after its last round, and what Tobias would notice in use or that changes scope. Fix a wrong signed
+**What the orchestrator decides alone.** Everything except the crash-safety chain (file, recover, undo, edit, the save and
+the session), an item rejected after its last round, and what Tobias would notice in use or that changes scope. Fix a wrong signed
 text in place and list it in the next report.
 
 ## Open for Tobias
@@ -63,8 +72,9 @@ text in place and list it in the next report.
 
 ## How a landing works
 
-1. Review by risk, law 8. The reviewer did not write the code. Opus or Sol; Sol for nothing that writes fault or kill tests or
-   forged replies (the Codex filter stops those jobs).
+1. Review by risk, law 8. The reviewer did not write the code. On 2026-12-30 Tobias asked for Claude only, Opus 5.6 for work and
+   review; ask the advisor whether that still holds. Sol writes no fault or kill tests and no forged replies in any case (the Codex
+   filter stops those jobs).
 2. Merge onto current v2. On the merged tree `make check` (it includes `check-run`), `make check-tsan` and `make fuzz-smoke` exit 0,
    seen without a pipe. The lanes may run side by side once the binaries are built; `check-run` runs alone, since it measures G1 and
    idle CPU.

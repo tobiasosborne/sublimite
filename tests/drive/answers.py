@@ -761,20 +761,15 @@ def full_profile(editor):
         note.append(f"{what}: {row[-40:]!r}, {len(got)} bytes")
         return got
 
-    def synced():
-        """After the journal's timer: it takes the text to the disk within a second (G, v2-0fv.34)."""
-        time.sleep(1.1)
-        editor.idle()
-
     editor.type("before ")
-    synced()
+    editor.idle()
     need(save("with room") == b"before old\n", f"not saved with room: {path.read_bytes()!r}")
     fill(small / "filler")
     letters = "abcdefghij" * 400
     for i in range(0, len(letters), 40):
         editor.type(letters[i:i + 40])
         time.sleep(.02)
-    synced()
+    editor.idle()
     need(editor.alive(), "it ended on a full disk")
     row = status(editor)
     note.append(f"typed on a full disk: {row[-75:]!r}")
@@ -785,7 +780,6 @@ def full_profile(editor):
         need("was not made" in row, f"{note[-2]}, {len(taken)} of {len(letters)} letters taken: the rest dropped "
                                     "without a word")
     (small / "filler").unlink()
-    synced()
     editor.type("!")
     editor.idle()
     got = save("room again")

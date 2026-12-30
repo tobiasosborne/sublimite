@@ -162,12 +162,10 @@ stderr                 vendor_ts # default dot-graph stream and allocation-failu
 # entry, but it may set the calling thread's errno, so it is granted to
 # this module only rather than '*'.
 powl config # decimal exponent scaling of a parsed TOML float (LF-2)
-# base: the release allocation interposer and one-time CPU detection.
+# base: the release allocation interposer.
 __libc_calloc base # glibc allocation beneath the Law-2 interposer
 __libc_malloc base # glibc allocation beneath the Law-2 interposer
 __libc_realloc base # glibc allocation beneath the Law-2 interposer
-__cpu_indicator_init base # compiler runtime CPU capability initialization (process-global)
-__cpu_model base # compiler runtime CPU feature bits (process-global)
 
 strstr                 * # find a substring in a caller-owned string
 

@@ -5,7 +5,6 @@
 
 #include "edit/edit.h"
 #include "file/file.h"
-#include "journal/journal.h"
 #include "os/os.h"
 #include "plat/plat.h"
 
@@ -28,16 +27,11 @@ static const struct {
     [APP_UNDO]          = { "UNDO", 0, TAIL_NONE },
     [APP_REDO]          = { "REDO", 0, TAIL_NONE },
     [APP_SAVE]          = { "SAVE", 0, TAIL_NONE },
-    [APP_SAVE_AS]       = { "SAVE_AS", 0, TAIL_PATH },
-    [APP_KEEP]          = { "KEEP", 0, TAIL_NONE },
-    [APP_RELOAD]        = { "RELOAD", 0, TAIL_NONE },
-    [APP_RESOLVE]       = { "RESOLVE", 0, TAIL_NONE },
     [APP_LIST]          = { "LIST", 0, TAIL_NONE },
     [APP_STATUS]        = { "STATUS", 1, TAIL_NONE },
     [APP_READ]          = { "READ", 3, TAIL_NONE },
     [APP_LINE_BEFORE]   = { "LINE_BEFORE", 2, TAIL_NONE },
     [APP_LINE_START]    = { "LINE_START", 2, TAIL_NONE },
-    [APP_COMPACT]       = { "COMPACT", 0, TAIL_NONE },
     [APP_QUIT]          = { "QUIT", 0, TAIL_NONE },
 };
 
@@ -184,8 +178,6 @@ void app_reply_diagnosis(app_reply *r, const app_diagnosis *why)
     app_reply_text(r, app_origin_name(why->origin));
     app_reply_text(r, app_code_name(why->origin, why->code));
     app_reply_text(r, why->native ? app_code_name(APP_ORIGIN_OS, why->native) : "");
-    if (why->blocker) app_reply_u64(r, why->blocker);
-    else app_reply_text(r, "");
 }
 
 static size_t net_size(size_t n)
@@ -234,7 +226,6 @@ const char *app_origin_name(app_origin origin)
     case APP_ORIGIN_OS: return "OS";
     case APP_ORIGIN_FILE: return "FILE";
     case APP_ORIGIN_EDIT: return "EDIT";
-    case APP_ORIGIN_JOURNAL: return "JOURNAL";
     case APP_ORIGIN_PLAT: return "PLAT";
     }
     return "";
@@ -248,11 +239,8 @@ static const char *app_name(app_err e)
     NAME(APP_ERR_, NONE); NAME(APP_ERR_, FRAMING); NAME(APP_ERR_, VERB);
     NAME(APP_ERR_, ARITY); NAME(APP_ERR_, RANGE); NAME(APP_ERR_, PATH);
     NAME(APP_ERR_, DUPLICATE_ID); NAME(APP_ERR_, CAPACITY);
-    NAME(APP_ERR_, NO_ACTIVE); NAME(APP_ERR_, NO_OWNER); NAME(APP_ERR_, OPENING);
-    NAME(APP_ERR_, OPEN_FAILED); NAME(APP_ERR_, CLOSING); NAME(APP_ERR_, BUSY);
-    NAME(APP_ERR_, OTHER_DEPENDENT); NAME(APP_ERR_, UNCLASSIFIED);
-    NAME(APP_ERR_, UNRESOLVED); NAME(APP_ERR_, NOT_BOUND);
-    NAME(APP_ERR_, UNSUPPORTED);
+    NAME(APP_ERR_, NO_ACTIVE); NAME(APP_ERR_, NO_OWNER); NAME(APP_ERR_, OPEN_FAILED);
+    NAME(APP_ERR_, CLOSING); NAME(APP_ERR_, BUSY); NAME(APP_ERR_, NOT_BOUND);
     case APP_ERR_COUNT: break;
     }
     return "";
@@ -286,18 +274,7 @@ static const char *file_name(file_err e)
 static const char *edit_name(edit_result e)
 {
     switch (e) {
-    NAME(EDIT_, OK); NAME(EDIT_, WAIT); NAME(EDIT_, MORE); NAME(EDIT_, NOMEM);
-    NAME(EDIT_, RANGE); NAME(EDIT_, LIMIT); NAME(EDIT_, CONFLICT); NAME(EDIT_, SUSPENDED);
-    }
-    return "";
-}
-
-static const char *journal_name(journal_err e)
-{
-    switch (e) {
-    NAME(JOURNAL_, OK); NAME(JOURNAL_, WAIT); NAME(JOURNAL_, SUPERSEDED);
-    NAME(JOURNAL_, LIMIT); NAME(JOURNAL_, NOMEM); NAME(JOURNAL_, SOURCE);
-    NAME(JOURNAL_, DAMAGED); NAME(JOURNAL_, IO);
+    NAME(EDIT_, OK); NAME(EDIT_, NOMEM); NAME(EDIT_, RANGE); NAME(EDIT_, CONFLICT);
     }
     return "";
 }
@@ -306,8 +283,7 @@ static const char *plat_name(plat_code c)
 {
     switch (c) {
     NAME(PLAT_, OK); NAME(PLAT_, EMPTY); NAME(PLAT_, BUSY); NAME(PLAT_, UNSUPPORTED);
-    NAME(PLAT_, NO_DISPLAY); NAME(PLAT_, NO_EGL); NAME(PLAT_, NO_FEEDBACK); NAME(PLAT_, CAPACITY);
-    NAME(PLAT_, STALE); NAME(PLAT_, CANCELLED); NAME(PLAT_, TIMEOUT); NAME(PLAT_, INVALID);
+    NAME(PLAT_, NO_DISPLAY); NAME(PLAT_, CAPACITY); NAME(PLAT_, STALE); NAME(PLAT_, INVALID);
     NAME(PLAT_, IO); NAME(PLAT_, STOPPED);
     }
     return "";
@@ -321,7 +297,6 @@ const char *app_code_name(app_origin origin, int code)
     case APP_ORIGIN_OS: return os_name((os_err)code);
     case APP_ORIGIN_FILE: return file_name((file_err)code);
     case APP_ORIGIN_EDIT: return edit_name((edit_result)code);
-    case APP_ORIGIN_JOURNAL: return journal_name((journal_err)code);
     case APP_ORIGIN_PLAT: return plat_name((plat_code)code);
     }
     return "";

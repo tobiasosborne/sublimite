@@ -385,7 +385,7 @@ static inline void f_close(plat **p)
         plat_result r = plat_close(p);
         if (r.code == PLAT_OK) break;
         REQUIRE(r.code == PLAT_BUSY && *p && os_now_ns() < end);
-        f_wait(plat_ready_fd(*p, PLAT_REPLY_READY), end);
+        f_wait(plat_ready_fd(*p, PLAT_CLOSE_READY), end);
     }
     REQUIRE(!*p);
 }

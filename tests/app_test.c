@@ -1,7 +1,6 @@
 /* The minimal application from a separate parent process, over the stream,
- * against an independent flat byte model (docs/decisions/wave1-app-spec.md,
- * Acceptance traces). savectl, recovery and rotation are doubles; the
- * kernel, the journal writer, the file module and the pool are real. */
+ * against an independent flat byte model. The kernel, the file module and
+ * the pool are real. */
 #include "support/app_client.h"
 
 app_step_result __real_app_step(app *a);
@@ -12,8 +11,6 @@ app_step_result __wrap_app_step(app *a)
     return __real_app_step(a);
 }
 #define script app_script_shared
-
-/* ---- part 2: buffers ----------------------------------------------------- */
 
 static void edits(void)
 {
@@ -46,9 +43,8 @@ static void edits(void)
     text_is(&c, o, "pny\n!");
     r = status(&c, o);
     CHECK(num(r, ST_CURRENT) != 1 && num(r, ST_SAVED) == 1 && num(r, ST_DIRTY) == 1);
-    CHECK(!strcmp(r->field[ST_ENTRY], "LIVE") && !strcmp(r->field[ST_EDIT], "IDLE") &&
-          !strcmp(r->field[ST_SAVE], "IDLE_CLEAN") && !strcmp(r->field[ST_JOURNAL], "HEALTHY") &&
-          !r->len[ST_ORIGIN]);
+    CHECK(!strcmp(r->field[ST_ENTRY], "LIVE") && !strcmp(r->field[ST_SAVE], "IDLE_CLEAN") &&
+          !strcmp(r->field[ST_OUTCOME], "NO_SAVE") && !r->len[ST_ORIGIN]);
     r = hear(&c, ask(&c, "LINE_BEFORE %u %u", o, (uint64_t)4), "RANK");
     CHECK(num(r, 2) == 1 && num(r, 3) == 1);
     r = hear(&c, ask(&c, "LINE_START %u %u", o, (uint64_t)1), "START");
@@ -299,25 +295,25 @@ static void full_fifo(void)
     client_quit(&c);
 }
 
-/* A blocked barrier, a blocked open and an idle session cost no turns. */
+/* A blocked save, a blocked open and an idle session cost no turns, and the
+ * loop still serves. */
 static void sleeping(void)
 {
     client c;
     client_paths(&c, "sleeping");
-    const char *a = client_file(&c, "a.txt");
+    const char *a = client_file(&c, "a.txt"), *b = client_file(&c, "b.txt");
     file_put(a, "z", 1);
+    file_put(b, "z", 1);
     client_start(&c);
-    (void)open_new(&c);
-    uint64_t synced = atomic_load(&script->syncs);
+    (void)open_path(&c, b);
     (void)hear(&c, ask(&c, "TYPE %s", "x"), "APPLY");
     for (int round = 0; round < 3; round++) {
         uint64_t waiting = 0;
-        if (round != 1) until(&script->syncs, synced + 1);  /* the idle barrier of the text before */
         if (round == 1) {
-            uint64_t base = atomic_load(&script->sync_waiting);
-            gate(&script->hold_sync, 1);
-            waiting = ask(&c, "CLOSE_DISCARD");
-            until(&script->sync_waiting, base + 1);
+            uint64_t base = atomic_load(&script->save_waiting);
+            gate(&script->hold_save, 1);
+            waiting = ask(&c, "SAVE");
+            until(&script->save_waiting, base + 1);
         } else if (round == 2) {
             uint64_t base = atomic_load(&script->acquire_waiting);
             gate(&script->hold_canonical, 1);
@@ -329,69 +325,113 @@ static void sleeping(void)
         (void)usleep(300000);
         CHECK(atomic_load(&script->turns) == before);
         if (round == 1) {
-            /* The loop still serves while the disk is busy. */
             uint64_t n = open_new(&c);
             (void)hear(&c, ask(&c, "TYPE %s", "y"), "APPLY");
             text_is(&c, n, "y");
-            synced = atomic_load(&script->syncs) + 1;   /* the close's own goes first */
         }
-        gate(&script->hold_sync, 0);
+        gate(&script->hold_save, 0);
         gate(&script->hold_canonical, 0);
-        if (waiting) (void)hear(&c, waiting, round == 1 ? "CLOSED" : "OPENED");
+        if (waiting) (void)hear(&c, waiting, round == 1 ? "SAVED" : "OPENED");
     }
     client_quit(&c);
 }
 
-/* Text typed while a barrier runs is owed the next one, unasked. */
-static void barriers(void)
+/* A tab closed and a session ended while the disk still writes: the save is
+ * finished first, with the text it began with. */
+static void leaving(void)
 {
     client c;
-    client_paths(&c, "barriers");
+    reply r;
+    client_paths(&c, "leaving");
+    const char *a = client_file(&c, "a.txt"), *b = client_file(&c, "b.txt");
+    file_put(a, "a", 1);
+    file_put(b, "b", 1);
     client_start(&c);
-    (void)open_new(&c);
-    gate(&script->hold_sync, 1);
-    uint64_t waiting = atomic_load(&script->sync_waiting);
-    (void)hear(&c, ask(&c, "TYPE %s", "x"), "APPLY");
-    until(&script->sync_waiting, waiting + 1);
-    (void)hear(&c, ask(&c, "TYPE %s", "y"), "APPLY");
-    uint64_t synced = atomic_load(&script->syncs);
-    gate(&script->hold_sync, 0);
-    until(&script->syncs, synced + 2);
+    uint64_t n = open_new(&c), oa = open_path(&c, a);
+    (void)hear(&c, ask(&c, "TYPE %s", "saved "), "APPLY");
+    gate(&script->hold_save, 1);
+    uint64_t saving = ask(&c, "SAVE");
+    (void)hear(&c, ask(&c, "TYPE %s", "given up "), "APPLY");
+    uint64_t closing = ask(&c, "CLOSE_DISCARD");
+    CHECK(num(hear(&c, ask(&c, "TYPE %s", "next"), "APPLY"), 2) == n);
+    CHECK(!strcmp(status(&c, oa)->field[ST_ENTRY], "CLOSING"));
+    refused(&c, ask(&c, "SWITCH %u", oa), "APP", "NO_OWNER");
+    char want[64];
+    (void)snprintf(want, sizeof want, "%llu:UNTITLED %llu", (unsigned long long)n, (unsigned long long)n);
+    CHECK(!strcmp(list(&c), want));
+    CHECK(!hear_within(&c, &r, 100) && file_is(a, "a", 1));
+    gate(&script->hold_save, 0);
+    (void)hear(&c, saving, "SAVED");
+    CHECK(num(hear(&c, closing, "CLOSED"), 2) == oa);
+    CHECK(file_is(a, "saved a", 7));
+    refused(&c, ask(&c, "STATUS %u", oa), "APP", "NO_OWNER");
+
+    uint64_t ob = open_path(&c, b);
+    (void)hear(&c, ask(&c, "TYPE %s", "last "), "APPLY");
+    uint64_t waiting = atomic_load(&script->save_waiting);
+    gate(&script->hold_save, 1);
+    saving = ask(&c, "SAVE");
+    until(&script->save_waiting, waiting + 1);
+    closing = ask(&c, "CLOSE_DISCARD");
+    uint64_t quitting = ask(&c, "QUIT");
+    refused(&c, ask(&c, "NEW"), "APP", "CLOSING");
+    CHECK(!hear_within(&c, &r, 100));
+    gate(&script->hold_save, 0);
+    (void)hear(&c, saving, "SAVED");
+    CHECK(num(hear(&c, closing, "CLOSED"), 2) == ob);
+    (void)hear(&c, quitting, "CLOSED_SESSION");
+    CHECK(client_wait(&c) == 0 && file_is(b, "last b", 6));
+}
+
+/* A save that fails: the text from before it counts as saved only while the file still holds it. */
+static void failed_saves(void)
+{
+    static const struct { app_script_fault fault; const char *file; uint64_t dirty; } cases[] = {
+        { RENAME_REFUSED, "precious", 0 }, { RENAME_OVERTAKEN, "theirs", 1 }, { DIR_SYNC_FAILS, "", 1 },
+    };
+    client c;
+    client_paths(&c, "failed-saves");
+    const char *a = client_file(&c, "a.txt");
+    client_start(&c);
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        file_put(a, "precious", 8);
+        uint64_t o = open_path(&c, a);
+        (void)hear(&c, ask(&c, "DELETE %u %u", (uint64_t)0, (uint64_t)8), "APPLY");
+        atomic_store(&script->fault, cases[i].fault);
+        (void)hear(&c, ask(&c, "SAVE"), "REFUSED");
+        atomic_store(&script->fault, SAVE_WORKS);
+        CHECK(file_is(a, cases[i].file, strlen(cases[i].file)));
+        CHECK(num(status(&c, o), ST_DIRTY) == 1);
+        (void)hear(&c, ask(&c, "UNDO"), "APPLY");
+        text_is(&c, o, "precious");
+        CHECK(num(status(&c, o), ST_DIRTY) == cases[i].dirty);
+        if (cases[i].fault == DIR_SYNC_FAILS) {     /* the file is ours: the next save asks nothing */
+            (void)hear(&c, ask(&c, "SAVE"), "SAVED");
+            CHECK(num(status(&c, o), ST_DIRTY) == 0 && file_is(a, "precious", 8));
+        }
+        CHECK(num(hear(&c, ask(&c, "CLOSE_DISCARD"), "CLOSED"), 2) == o);
+    }
     client_quit(&c);
 }
 
-/* A torn record: nothing is acknowledged before the image holds it whole. */
-static void torn(void)
+/* A session that ends while a file is being read answers for it. */
+static void quit_during_open(void)
 {
     client c;
-    client_paths(&c, "torn");
+    client_paths(&c, "quit-open");
+    const char *a = client_file(&c, "a.txt");
+    file_put(a, "a", 1);
     client_start(&c);
-    uint64_t o = open_new(&c);
-    (void)hear(&c, ask(&c, "TYPE %s", "one"), "APPLY");
-    gate(&script->torn_appends, 1);
-    uint64_t held = ask(&c, "TYPE %s", "two");
-    (void)hear(&c, held, "SUSPENDED");
-    (void)hear(&c, held, "APPLY");   /* the next turn repairs it, unasked */
-    gate(&script->torn_appends, 1000000);
-    held = ask(&c, "REPLACE %u %u %s", (uint64_t)0, (uint64_t)3, "1");
-    const reply *r = hear(&c, held, "SUSPENDED");
-    CHECK(!strcmp(r->field[2], "JOURNAL"));
-    text_is(&c, o, "onetwo");   /* the published text */
-    refused(&c, ask(&c, "TYPE %s", "no"), "EDIT", "SUSPENDED");
-    r = status(&c, o);
-    CHECK(!strcmp(r->field[ST_JOURNAL], "GAP"));
-    gate(&script->torn_appends, 0);
-    uint64_t poke = ask(&c, "STATUS %u", o);
-    bool applied = false, told = false;
-    while (!applied || !told) {
-        reply x;
-        CHECK(hear_within(&c, &x, CLIENT_PATIENCE_MS));
-        applied |= x.id == held && !strcmp(x.kind, "APPLY");
-        told |= x.id == poke;
-        reply_free(&x);
-    }
-    text_is(&c, o, "1two");
-    client_quit(&c);
+    uint64_t waiting = atomic_load(&script->acquire_waiting);
+    gate(&script->hold_canonical, 1);
+    uint64_t opening = ask(&c, "OPEN %s", a);
+    until(&script->acquire_waiting, waiting + 1);
+    CHECK(!strcmp(list(&c), "0"));
+    uint64_t quitting = ask(&c, "QUIT");
+    refused(&c, opening, "APP", "CLOSING");
+    gate(&script->hold_canonical, 0);
+    (void)hear(&c, quitting, "CLOSED_SESSION");
+    CHECK(client_wait(&c) == 0);
 }
 
 /* ---- a random conversation against the flat model ------------------------ */
@@ -454,8 +494,8 @@ int main(int argc, char **argv)
     static const struct { const char *name; void (*run)(void); } tests[] = {
         { "edits", edits }, { "membership", membership }, { "slow_open", slow_open },
         { "twin_opens", twin_opens }, { "caret", caret }, { "bad_requests", bad_requests },
-        { "mapped", mapped }, { "full_fifo", full_fifo }, { "sleeping", sleeping }, { "barriers", barriers },
-        { "torn", torn },
+        { "mapped", mapped }, { "full_fifo", full_fifo }, { "sleeping", sleeping }, { "leaving", leaving },
+        { "quit_during_open", quit_during_open }, { "failed_saves", failed_saves },
     };
     app_script_map();
     for (size_t i = 0; i < sizeof tests / sizeof *tests; i++) {

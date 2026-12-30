@@ -13,11 +13,15 @@ import sys
 import tempfile
 import time
 import unittest
+from types import SimpleNamespace
 from unittest import mock
+
+import numpy as np
 
 import drive
 import lane
 import runner
+import screen
 
 EXPECTED = {"arrow": ("v2-abc", "a picture a key")}
 FAULT = ("fault", "300 pictures: a picture a key")
@@ -79,9 +83,75 @@ class Verdict(unittest.TestCase):
         self.assertEqual(sorted(seeds), sorted({*lane.SEEDS, *lane.ASKS}))
 
     def test_pictures_have_to_be_read(self):
-        self.assertEqual(lane.legible([{"looks": 10, "read": 4}]), [])
-        self.red(lane.legible([{"looks": 10, "read": 0}, {"looks": 10, "read": 1}]), "1 of 20")
+        self.assertEqual(lane.legible([{"looks": 10, "read": 8}]), [])
+        self.red(lane.legible([{"looks": 10, "read": 10}, {"looks": 5, "read": 1}]), "11 of 15")
         self.red(lane.legible([]), "0 of 0")
+
+
+class Pictures:
+    """An editor that shows one picture after the other, then has nothing left to do."""
+    target = SimpleNamespace(role="v2")
+    W, H, LEFT, SIZE = 9, 18, 63, (180, 450, 3)
+
+    def __init__(self, *pictures):
+        self.pictures, self.at = pictures, 0
+
+    def picture(self):
+        return self.pictures[self.at]
+
+    def comes(self, true):
+        for self.at in range(len(self.pictures)):
+            if true():
+                return True
+        return False
+
+    @classmethod
+    def letters(cls):
+        ink = np.float32(np.random.default_rng(1).random((len(screen.CHARS) + 1, cls.H, cls.W)) < .25)
+        ink[0] = 0
+        out = screen.Letters.__new__(screen.Letters)
+        out.table, out.index = ink, {c: i for i, c in enumerate(" " + screen.CHARS)}
+        out.x, out.top, out.width, out.height = cls.LEFT, 0, cls.W, cls.H
+        return out
+
+    @classmethod
+    def show(cls, text, caret, letters, hidden=0):
+        """One line in black on white, without its first `hidden` cells, and the caret in a column."""
+        out = np.full(cls.SIZE, 255, np.uint8)
+        for i, char in enumerate(text[hidden:]):
+            x = cls.LEFT + i * cls.W
+            out[:cls.H, x:x + cls.W] = 255 * (1 - letters.table[letters.index[char]])[:, :, None]
+        x = cls.LEFT + (caret - hidden) * cls.W
+        out[:cls.H, x:x + cls.W] = screen.CARET["v2"]
+        return out
+
+
+class Judge(unittest.TestCase):
+    TEXT = "the quick brown fox"
+
+    def judged(self, *pictures, wraps=False, text=TEXT):
+        letters = Pictures.letters()
+        editor = Pictures(*[Pictures.show(*p[:2], letters, *p[2:]) for p in pictures])
+        with mock.patch.object(screen.Screen, "letters", {"v2": letters}):
+            judge = screen.Screen(editor)
+            wrong = judge.judge(SimpleNamespace(text=text.encode(), caret=len(text.encode())), wraps)
+        return wrong and wrong[0], judge.read
+
+    def test_an_early_picture_is_not_the_last_word(self):
+        self.assertEqual(self.judged((self.TEXT[:-3], 16), (self.TEXT, 19)), (None, 1))
+        self.assertEqual(self.judged((self.TEXT[:-3], 16), (self.TEXT[:-3], 16)), ("wrong-pixels", 0))
+
+    def test_a_row_scrolled_sideways_is_read(self):
+        self.assertEqual(self.judged((self.TEXT, 19, 6)), (None, 1))
+        self.assertEqual(self.judged(("the quick brawn fox", 19, 6)), ("wrong-pixels", 0))
+
+    def test_a_caret_in_the_wrong_place(self):
+        self.assertEqual(self.judged((self.TEXT, 18)), ("wrong-pixels", 0))
+        self.assertEqual(self.judged((self.TEXT, 20)), ("caret-place", 0))
+
+    def test_what_cannot_be_compared_is_not_counted(self):
+        self.assertEqual(self.judged((self.TEXT, 19), text=self.TEXT[:-1] + "\u6f22"), (None, 0))
+        self.assertEqual(self.judged((self.TEXT, 19), (self.TEXT, 3), wraps=True, text=self.TEXT * 5), (None, 0))
 
 
 class Collect(unittest.TestCase):

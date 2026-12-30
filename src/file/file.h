@@ -87,9 +87,7 @@ typedef enum file_err {
  * 2^20). */
 #define FILE_PREFIX_MAX (1u << 20)
 
-/* (G) The length of the prefix that file_temp_verify returns a CRC32C over.
- * Must equal JOURNAL_PREFIX_BYTES (4096) of journal.h, a module above this one
- * that file may not include. */
+/* (G) The length of the prefix that file_temp_verify returns a CRC32C over. */
 #define FILE_WIRE_PREFIX_BYTES 4096u
 
 /* Copy below the threshold, map at or above it (a zero-length file is a copy:

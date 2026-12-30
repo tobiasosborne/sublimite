@@ -14,7 +14,7 @@ struct plat_native_binding { plat *instance; };
 struct plat {
     base_arena arena;
     os_mutex lock;
-    os_wake owner, ordered, reply;
+    os_wake owner, ordered, phase_wake;
     os_thread thread;
     plat_startup cfg;
     plat_dispatch dispatch;
@@ -55,7 +55,7 @@ static void dispatch_main(void *arg)
     os_mutex_lock(&p->lock);
     p->phase = PLAT_RETIRED;
     os_mutex_unlock(&p->lock);
-    os_wake_signal(&p->reply);
+    os_wake_signal(&p->phase_wake);
 }
 
 plat_result plat_start(plat **out, const plat_startup *cfg, plat_dispatch dispatch)
@@ -74,18 +74,18 @@ plat_result plat_start(plat **out, const plat_startup *cfg, plat_dispatch dispat
     ASSERT(p && display && title);
     memcpy(display, cfg->display, display_len);
     memcpy(title, cfg->title, title_len);
-    *p = (plat){.arena = arena, .owner.fd = -1, .ordered.fd = -1, .reply.fd = -1,
+    *p = (plat){.arena = arena, .owner.fd = -1, .ordered.fd = -1, .phase_wake.fd = -1,
         .cfg = {display, title, cfg->width, cfg->height}, .dispatch = dispatch, .incarnation = incarnation};
     plat_result r = plat_x11_result(PLAT_IO, 0);
     os_waitset wait = OS_WAITSET_INIT;
     if (os_mutex_init(&p->lock) != OS_OK) goto arena;
     if (os_wake_init(&p->owner) != OS_OK || os_wake_init(&p->ordered) != OS_OK ||
-        os_wake_init(&p->reply) != OS_OK || os_waitset_init(&wait) != OS_OK ||
-        os_waitset_add(&wait, os_wake_fd(&p->reply), OS_WAIT_IN, 1) != OS_OK ||
+        os_wake_init(&p->phase_wake) != OS_OK || os_waitset_init(&wait) != OS_OK ||
+        os_waitset_add(&wait, os_wake_fd(&p->phase_wake), OS_WAIT_IN, 1) != OS_OK ||
         os_thread_start(&p->thread, dispatch_main, p) != OS_OK) goto cleanup;
 
     for (;;) {
-        os_wake_drain(&p->reply);
+        os_wake_drain(&p->phase_wake);
         os_mutex_lock(&p->lock);
         plat_phase phase = p->phase;
         r = p->setup;
@@ -110,7 +110,7 @@ plat_result plat_start(plat **out, const plat_startup *cfg, plat_dispatch dispat
     (void)os_thread_join(&p->thread);
 cleanup:
     os_waitset_close(&wait);
-    os_wake_close(&p->reply);
+    os_wake_close(&p->phase_wake);
     os_wake_close(&p->ordered);
     os_wake_close(&p->owner);
     os_mutex_destroy(&p->lock);
@@ -125,11 +125,10 @@ void plat_owner_started(plat *p, plat_result result, const plat_native_target *t
     p->setup = result;
     if (result.code == PLAT_OK && p->phase == PLAT_STARTING) {
         p->target = *target;
-        p->target.u.x11.display_name = p->cfg.display;
         p->phase = PLAT_RUNNING;
     }
     os_mutex_unlock(&p->lock);
-    if (result.code == PLAT_OK) os_wake_signal(&p->reply);
+    if (result.code == PLAT_OK) os_wake_signal(&p->phase_wake);
 }
 
 const os_wake *plat_owner_wake(const plat *p) { return &p->owner; }
@@ -219,7 +218,7 @@ int plat_ready_fd(plat *p, plat_interest interest)
     if (!p) return -1;
     switch (interest) {
     case PLAT_ORDERED_READY: return os_wake_fd(&p->ordered);
-    case PLAT_REPLY_READY: return os_wake_fd(&p->reply);
+    case PLAT_CLOSE_READY: return os_wake_fd(&p->phase_wake);
     }
     return -1;
 }
@@ -257,13 +256,6 @@ plat_result plat_poll(plat *p, plat_event *out)
     if (more) os_wake_signal(&p->ordered);
     if (space) os_wake_signal(&p->owner);
     return plat_x11_result(next ? PLAT_OK : PLAT_EMPTY, 0);
-}
-
-plat_result plat_poll_reply(plat *p, plat_transfer *out)
-{
-    if (!p || !out) return plat_x11_result(PLAT_INVALID, 0);
-    os_wake_drain(&p->reply);
-    return plat_x11_result(PLAT_EMPTY, 0);
 }
 
 plat_result plat_window(plat *p, const plat_window_cmd *cmd)
@@ -331,7 +323,7 @@ plat_result plat_close(plat **inout)
     if (!inout) return plat_x11_result(PLAT_INVALID, 0);
     plat *p = *inout;
     if (!p) return plat_x11_result(PLAT_OK, 0);
-    os_wake_drain(&p->reply);
+    os_wake_drain(&p->phase_wake);
     os_mutex_lock(&p->lock);
     plat_phase phase = p->phase;
     if (phase == PLAT_RUNNING) p->phase = PLAT_STOPPING;
@@ -352,7 +344,7 @@ plat_result plat_close(plat **inout)
         return plat_x11_result(PLAT_BUSY, 0);
     }
     if (os_thread_join(&p->thread) != OS_OK) return plat_x11_result(PLAT_IO, 0);
-    os_wake_close(&p->reply);
+    os_wake_close(&p->phase_wake);
     os_wake_close(&p->ordered);
     os_wake_close(&p->owner);
     os_mutex_destroy(&p->lock);
@@ -401,22 +393,6 @@ plat_result plat_native_unbind(plat_native_binding **inout)
     return plat_x11_result(PLAT_OK, 0);
 }
 
-plat_result plat_native_arm(plat_native_binding *b, plat_frame_key k, plat_geometry g)
-{
-    (void)b; (void)k; (void)g;
-    return plat_x11_result(PLAT_UNSUPPORTED, 0);
-}
-
-int plat_native_ready_fd(const plat_native_binding *b) { (void)b; return -1; }
-
-plat_result plat_native_poll(plat_native_binding *b, plat_notice *out)
-{
-    (void)b; (void)out;
-    return plat_x11_result(PLAT_UNSUPPORTED, 0);
-}
-
-void plat_native_cancel(plat_native_binding *b, plat_frame_key k) { (void)b; (void)k; }
-
 uint32_t plat_em_px(double points, double dpi, uint32_t max_px)
 {
     if (!max_px || !isfinite(points) || !isfinite(dpi) || points <= 0 || dpi <= 0) return 0;
@@ -424,36 +400,4 @@ uint32_t plat_em_px(double points, double dpi, uint32_t max_px)
     if (em >= max_px) return max_px;
     if (em < 1.0) return 1;
     return (uint32_t)(em + 0.5);
-}
-
-plat_result plat_buf_new(plat *p, size_t len, plat_transfer_buf **out, uint8_t **writable)
-{
-    (void)p; (void)len; (void)out; (void)writable;
-    return plat_x11_result(PLAT_UNSUPPORTED, 0);
-}
-
-const uint8_t *plat_buf_bytes(const plat_transfer_buf *buf, size_t *len)
-{
-    (void)buf; (void)len;
-    return NULL;
-}
-
-void plat_buf_release(plat_transfer_buf **buf) { (void)buf; }
-
-plat_result plat_clip_set(plat *p, plat_selection which, plat_transfer_buf **inout, uint64_t *id)
-{
-    (void)p; (void)which; (void)inout; (void)id;
-    return plat_x11_result(PLAT_UNSUPPORTED, 0);
-}
-
-plat_result plat_clip_request(plat *p, plat_selection which, uint64_t *id)
-{
-    (void)p; (void)which; (void)id;
-    return plat_x11_result(PLAT_UNSUPPORTED, 0);
-}
-
-plat_result plat_cancel(plat *p, uint64_t id)
-{
-    (void)p; (void)id;
-    return plat_x11_result(PLAT_UNSUPPORTED, 0);
 }
