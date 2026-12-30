@@ -1,6 +1,5 @@
 /* Random command sequences through the whole application, in this process,
- * against flat bytes: three buffers, their histories, a caret, and now and
- * then a torn journal append. Doubles as in tests/app_test.c. */
+ * against flat bytes: three buffers, their histories and a caret. */
 #include "../tests/support/app_client.h"
 #include "os/os.h"
 
@@ -21,19 +20,6 @@ typedef struct model {
 } model;
 
 static model buffers[BUFFERS];
-
-/* The final reply of id, past one interim SUSPENDED. */
-static void applied(client *c, uint64_t id)
-{
-    reply r;
-    CHECK(hear_within(c, &r, CLIENT_PATIENCE_MS) && r.id == id);
-    if (!strcmp(r.kind, "SUSPENDED")) {
-        reply_free(&r);
-        CHECK(hear_within(c, &r, CLIENT_PATIENCE_MS) && r.id == id);
-    }
-    CHECK(!strcmp(r.kind, "APPLY"));
-    reply_free(&r);
-}
 
 static bool same(client *c, const model *m, const state *s)
 {
@@ -96,10 +82,9 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     if (!base.dir[0]) client_paths(&base, "fuzz");
     client c = base;
     memset(buffers, 0, sizeof buffers);
-    (void)unlink(c.journal);
     int pair[2];
     CHECK(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) == 0);
-    CHECK(app_create(&c.inside, pair[0], c.journal).status == APP_OK);
+    CHECK(app_create(&c.inside, pair[0]).status == APP_OK);
     c.fd = pair[1];
     model *m = NULL;
     uint64_t caret = 0;
@@ -130,31 +115,30 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         size_t n = 1u + (what >> 4);
         for (size_t k = 0; k < n; k++) p[k] = "ab\n\tcd"[(what + k * 5u + off) % 6u];
         if (now->n + n > TEXT || m->at + 1 == STATES) continue;
-        if (what % 16 == 14) atomic_store(&app_script_shared->torn_appends, 1);
         switch (what % 7) {
         case 0:
         case 1:
-            applied(&c, ask(&c, "TYPE %b", p, n));
+            (void)hear(&c, ask(&c, "TYPE %b", p, n), "APPLY");
             change(m, (size_t)caret, 0, p, n, BY_TYPE);
             caret += n;
             break;
         case 2:
             if (off == now->n) break;
             n = n < now->n - off ? n : now->n - off;
-            applied(&c, ask(&c, "DELETE %u %u", (uint64_t)off, (uint64_t)n));
+            (void)hear(&c, ask(&c, "DELETE %u %u", (uint64_t)off, (uint64_t)n), "APPLY");
             change(m, off, n, "", 0, BY_DELETE);
             caret = off;
             break;
         case 3: {
             size_t del = NEXT % (now->n - off + 1u);
-            applied(&c, ask(&c, "REPLACE %u %u %b", (uint64_t)off, (uint64_t)del, p, n));
+            (void)hear(&c, ask(&c, "REPLACE %u %u %b", (uint64_t)off, (uint64_t)del, p, n), "APPLY");
             change(m, off, del, p, n, BY_PLAN);
             caret = off + n;
             break;
         }
         case 4:
         case 5:
-            applied(&c, ask(&c, what % 7 == 4 ? "UNDO" : "REDO"));
+            (void)hear(&c, ask(&c, what % 7 == 4 ? "UNDO" : "REDO"), "APPLY");
             replayed(&c, m, what % 7 == 4);
             caret = 0;
             (void)hear(&c, ask(&c, "SELECT %u %u", (uint64_t)0, (uint64_t)0), "APPLY");
@@ -166,7 +150,6 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         }
         CHECK(same(&c, m, &m->s[m->at]));
     }
-    atomic_store(&app_script_shared->torn_appends, 0);
     for (int k = 0; k < BUFFERS; k++)
         if (buffers[k].owner) CHECK(same(&c, &buffers[k], &buffers[k].s[buffers[k].at]));
     (void)hear(&c, ask(&c, "QUIT"), "CLOSED_SESSION");

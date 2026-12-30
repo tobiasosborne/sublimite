@@ -4,8 +4,9 @@
 
 #include <limits.h>
 
-/* (G) Signed inline capacity, and v1's per-call trim/reclaim work bound.
- * (P) Each external entry is one 16 B pair plus one 8 B count record. */
+/* (G) Spans a record holds inline, and records one call may retire, which
+ * bounds the work of a call on a large history. (P) Each external entry is one
+ * 16 B pair plus one 8 B count record. */
 enum {
     UNDO_INLINE = 8,
     UNDO_RECLAIM_RECORDS = 16,
@@ -75,10 +76,9 @@ typedef struct undo_slot {
     } value;
 } undo_slot;
 
-/* (G) v1 cfg.history_keys = 32,768 at oracle pin 6fec2e8, src/editor/buffers.c:256.
- * (P) A one-byte group charges two slots and the input byte. On LP64 the
- * slot is 264 B: 8 B owner + 48 B record prefix + 16 B inverse prefix +
- * eight 24 B entries. The resulting 529 B charge gives 17,334,272 B. */
+/* (G) 32,768 one-byte groups. (P) Each charges two slots and the input byte. On
+ * LP64 the slot is 264 B: 8 B owner + 48 B record prefix + 16 B inverse prefix
+ * + eight 24 B entries. The resulting 529 B charge gives 17,334,272 B. */
 #define UNDO_DEFAULT_CAP_BYTES (32768u * (2u * sizeof(undo_slot) + 1u))
 
 size_t undo_default_cap_bytes(void)
@@ -93,20 +93,16 @@ struct undo_slab {
     size_t live;
 };
 
-/* FAILED and REPLAY_FAILED: a call failed with the checkpoint open; only
- * the owner's undo_abort may follow (D1'). Each keeps the cleanup state of
- * its kind: pending forward records, or the replay views. */
+/* FAILED and REPLAY_FAILED: a call failed with the checkpoint open; only the
+ * owner's undo_abort may follow, because the owner must first release its
+ * provisional snapshots. FAILED still has pending records. */
 typedef enum undo_phase {
-    UNDO_IDLE, UNDO_OPEN, UNDO_FAILED, UNDO_REPLAYING, UNDO_PREPARED, UNDO_REPLAY_FAILED
+    UNDO_IDLE, UNDO_OPEN, UNDO_FAILED, UNDO_PREPARED, UNDO_REPLAY_FAILED
 } undo_phase;
 
 typedef struct undo_replay {
-    /* The committed cursor stays at its boundary while next walks the
-     * unpublished mutations. */
     undo_group *group;
     undo_replay_direction direction;
-    undo_record *next;
-    piece_snapshot *view, *guard;
 } undo_replay;
 
 typedef struct undo_pending {
@@ -361,7 +357,8 @@ static void trim(undo_log *u)
         evict_prefix(u, g, 1, g->records, g->bytes);
         visits++;
     }
-    /* The v1 bulk fallback bounds boundary visits on a large reduction. */
+    /* Still over the cap after the bounded loop: drop all undo groups in one
+     * step, so that a large reduction costs no visit per group. */
     if (u->bytes > u->cap && u->applied)
         evict_prefix(u, u->applied, u->applied_groups, u->applied_records, u->applied_bytes);
     if (u->bytes > u->cap) clear_redo(u);
@@ -383,26 +380,10 @@ undo_err undo_create(undo_log **out, piece_tree *tree, size_t cap_bytes,
     return UNDO_OK;
 }
 
-static void release_replay_views(undo_log *u)
-{
-    if (u->replay.guard) piece_snapshot_release(u->replay.guard);
-    if (u->replay.view) piece_snapshot_release(u->replay.view);
-}
-
 void undo_clear(undo_log *u)
 {
     ASSERT(u && !failed(u) && u->phase != UNDO_PREPARED);
-    switch (u->phase) {
-    case UNDO_IDLE:
-    case UNDO_FAILED:
-    case UNDO_PREPARED:
-    case UNDO_REPLAY_FAILED:
-        break;
-    case UNDO_OPEN:
-    case UNDO_REPLAYING:
-        undo_abort(u);
-        break;
-    }
+    undo_abort(u);
     if (u->head) retire(u, u->head, u->tail);
     u->head = u->tail = u->applied = NULL;
     u->groups = u->applied_groups = u->records = u->applied_records = 0;
@@ -482,11 +463,8 @@ void undo_abort(undo_log *u)
         piece_checkpoint_abort(u->tree);
         discard_pending(u);
         break;
-    case UNDO_REPLAYING:
     case UNDO_PREPARED:
     case UNDO_REPLAY_FAILED:
-        /* The guard is undo's own provisional pin: released before abort. */
-        release_replay_views(u);
         piece_checkpoint_abort(u->tree);
         break;
     }
@@ -771,7 +749,6 @@ static void publish_replay(undo_log *u)
         u->applied_bytes += g->bytes;
         break;
     }
-    release_replay_views(u);
 }
 
 undo_err undo_commit(undo_log *u, const undo_state *after)
@@ -838,87 +815,33 @@ static undo_err apply(undo_log *u, const undo_record *r, undo_replay_direction d
     return UNDO_ERR_RANGE;
 }
 
-static undo_err begin_replay(undo_log *u, undo_group *g, undo_replay_direction direction)
+static undo_err apply_group(undo_log *u, const undo_group *g, undo_replay_direction direction)
 {
-    piece_snapshot *view = NULL;
-    if (g->first != g->last) {
-        undo_err e = piece_result(piece_snapshot_take(u->tree, &view));
+    bool reverse = direction == UNDO_REPLAY_UNDO;
+    for (const undo_record *r = reverse ? g->last : g->first; r; r = reverse ? r->prev : r->next) {
+        undo_err e = apply(u, r, direction);
         if (e != UNDO_OK) return e;
+        /* The sanitizer planner checks carried counts against source bytes:
+         * stop before the next record could recount a changed backing. */
+        if (!trusted(u)) return UNDO_ERR_CONFLICT;
     }
-    undo_err e = piece_result(piece_checkpoint_begin(u->tree));
-    if (e != UNDO_OK) {
-        if (view) piece_snapshot_release(view);
-        return e;
-    }
-    u->replay = (undo_replay){.group = g, .direction = direction, .view = view,
-                             .next = direction == UNDO_REPLAY_UNDO ? g->last : g->first};
-    u->phase = UNDO_REPLAYING;
     return UNDO_OK;
 }
 
-static undo_err check_guard(undo_log *u)
-{
-    piece_snapshot *now;
-    undo_err e = piece_result(piece_snapshot_take(u->tree, &now));
-    if (e != UNDO_OK) return e;
-    ASSERT(now == u->replay.guard);
-    piece_snapshot_release(now);
-    piece_snapshot_release(u->replay.guard);
-    u->replay.guard = NULL;
-    return UNDO_OK;
-}
-
-undo_err undo_replay_prepare(undo_log *u, undo_replay_direction direction,
-                             uint64_t deadline, const undo_state **target)
+undo_err undo_replay_prepare(undo_log *u, undo_replay_direction direction, const undo_state **target)
 {
     ASSERT(u && target && (direction == UNDO_REPLAY_UNDO || direction == UNDO_REPLAY_REDO));
-    ASSERT(u->phase == UNDO_IDLE || (u->phase == UNDO_REPLAYING && u->replay.direction == direction));
+    ASSERT(u->phase == UNDO_IDLE);
     *target = NULL;
-    undo_err e;
-    undo_group *g;
-    bool reverse = direction == UNDO_REPLAY_UNDO;
-    if (u->phase == UNDO_REPLAYING) {
-        e = check_guard(u);
-        if (e != UNDO_OK) goto abort_group;
-        g = u->replay.group;
-    } else {
-        g = reverse ? u->applied : (u->applied ? u->applied->next : u->head);
-        if (!g) return UNDO_OK;
-    }
-    for (;;) {
-        /* The sanitizer planner checks carried counts against source
-         * bytes. Check the backing before it can recount and after apply. */
-        if (!trusted(u)) {
-            e = UNDO_ERR_CONFLICT;
-            goto abort_group;
-        }
-        if (u->phase == UNDO_IDLE) {
-            e = begin_replay(u, g, direction);
-            if (e != UNDO_OK) goto abort_group;
-        }
-        undo_record *r = u->replay.next;
-        e = apply(u, r, direction);
-        if (e != UNDO_OK) goto abort_group;
-        if (!trusted(u)) {
-            e = UNDO_ERR_CONFLICT;
-            goto abort_group;
-        }
-        u->replay.next = reverse ? r->prev : r->next;
-        if (!u->replay.next) {
-            u->phase = UNDO_PREPARED;
-            *target = replay_target(&u->replay);
-            return UNDO_OK;
-        }
-        if (deadline != OS_DEADLINE_NEVER && os_now_ns() >= deadline) {
-            e = piece_result(piece_snapshot_take(u->tree, &u->replay.guard));
-            if (e != UNDO_OK) goto abort_group;
-            return UNDO_MORE;
-        }
-    }
-
-abort_group:
-    /* The checkpoint, if this group opened one, stays open for the owner. */
-    if (u->phase == UNDO_REPLAYING) u->phase = UNDO_REPLAY_FAILED;
+    undo_group *g = direction == UNDO_REPLAY_UNDO ? u->applied : u->applied ? u->applied->next : u->head;
+    if (!g) return UNDO_OK;
+    if (!trusted(u)) return UNDO_ERR_CONFLICT;
+    undo_err e = piece_result(piece_checkpoint_begin(u->tree));
+    if (e != UNDO_OK) return e;
+    u->replay = (undo_replay){g, direction};
+    e = apply_group(u, g, direction);
+    u->phase = e == UNDO_OK ? UNDO_PREPARED : UNDO_REPLAY_FAILED;
+    if (e == UNDO_OK) *target = replay_target(&u->replay);
     return e;
 }
 
@@ -934,48 +857,15 @@ bool undo_splice_iter_next(undo_splice_iter *it, undo_prepared_splice *out)
     ASSERT(it && it->log && it->log->phase == UNDO_PREPARED && out);
     const undo_record *r = it->next;
     if (!r) return false;
-    undo_replay_direction direction = it->log->replay.direction;
-    uint64_t removed = r->removed;
-    size_t count = r->inserted.len != 0 ? 1u : 0u;
-    it->next = r->next;
-    if (direction == UNDO_REPLAY_UNDO) {
-        removed = r->inserted.len;
-        count = r->inverse.count;
-        if (r->inverse.kind == UNDO_LITERAL) {
-            for (uint16_t cuts = r->inverse.data.literal.cuts; cuts; cuts &= (uint16_t)(cuts - 1u))
-                count++;
-        }
+    switch (it->log->replay.direction) {
+    case UNDO_REPLAY_UNDO:
+        *out = (undo_prepared_splice){r->off, r->inserted.len, r->removed};
         it->next = r->prev;
-    }
-    *out = (undo_prepared_splice){r->off, removed, count, r, direction};
-    return true;
-}
-
-piece_span undo_splice_span(const undo_prepared_splice *splice, size_t index)
-{
-    ASSERT(splice && index < splice->span_count);
-    const undo_record *r = splice->record;
-    if (splice->direction == UNDO_REPLAY_REDO) return r->inserted;
-    const undo_inverse *v = &r->inverse;
-    switch (v->kind) {
-    case UNDO_EMPTY:
         break;
-    case UNDO_LITERAL: {
-        const undo_literal *literal = &v->data.literal;
-        if (!literal->cuts) return literal->copy;
-        uint64_t end = literal->copy.len;
-        for (size_t i = 0; i < index; i++) (void)literal_part(literal, &end);
-        return literal_part(literal, &end);
+    case UNDO_REPLAY_REDO:
+        *out = (undo_prepared_splice){r->off, r->removed, r->inserted.len};
+        it->next = r->next;
+        break;
     }
-    case UNDO_SPANS:
-        return inverse_spans(v)[index];
-    }
-    ASSERT(false);
-    return (piece_span){0};
-}
-
-piece_snapshot *undo_replay_snapshot(const undo_log *u)
-{
-    ASSERT(u && !failed(u));
-    return u->phase == UNDO_REPLAYING || u->phase == UNDO_PREPARED ? u->replay.view : NULL;
+    return true;
 }

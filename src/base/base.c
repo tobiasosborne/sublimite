@@ -112,23 +112,3 @@ void base_pool_free(base_pool *p)
         os_vm_release(p->base, align_up(p->capacity * p->stride, os_page_size()));
     *p = (base_pool){0};
 }
-
-/* Publish the compiler runtime's feature bits once, with no second cache. */
-static os_once cpu_once = OS_ONCE_INIT;
-
-static void cpu_detect(void)
-{
-    __builtin_cpu_init();
-}
-
-bool base_cpu_has_avx2(void)
-{
-    os_once_run(&cpu_once, cpu_detect);
-    return __builtin_cpu_supports("avx2") != 0;
-}
-
-bool base_cpu_has_sse42(void)
-{
-    os_once_run(&cpu_once, cpu_detect);
-    return __builtin_cpu_supports("sse4.2") != 0;
-}

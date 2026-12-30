@@ -50,7 +50,7 @@ The long random run stays manual. The lane is red when
   the line out in the same commit;
 - a job leaves a process behind, or all jobs together write more than 1 GiB (counted by the kernel at `write`, on any
   file system, and stopped there). Nearly all of it goes to `/dev/shm`, not to the disk;
-- fewer than a fifth of the pictures could be read, for then the pixel check checks nothing;
+- fewer than four fifths of the pictures could be read: the number is fixed with the sessions (`READ` in `lane.py`);
 - python3-xlib, numpy, PIL, Xvfb or a free display is missing.
 
 `build/drive/lane/` holds the evidence. Play a scenario again with `edge.py --exe build/sublimite-v2 NAME`, a session
@@ -116,7 +116,7 @@ Where the outside cannot tell, the model keeps every possibility and lets the sa
   and counted ("undo groups against the clock"); many of them are a finding.
 - Clicks, page keys and vertical moves over wrapped rows are followed by a probe: a marker is typed and saved, and must
   stand in an unchanged text at one place on the right side of the old caret. The exact row is not checked there.
-- Rows are read only without sideways scrolling, at the default font size, and up to the first character outside ASCII.
-  How other scripts look needs eyes.
+- Rows are read only at the default font size and up to the first character outside ASCII, of a wrapped text only the
+  caret's line, and only while it fits the window. How other scripts look needs eyes.
 - v1 alone: a Ctrl+S that has no effect for 0.5 s is pressed again, up to three times, and counted ("saves pressed
   again"). In v2 a save without effect is a failure.

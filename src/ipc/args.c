@@ -25,8 +25,8 @@ static ipc_result canonical(const char *cwd, const char *path, char *out)
     out[0]='/'; out[1]='\0'; size_t used=1;
     /* known: every component so far exists and out is its real path. A regular
      * file prefix followed by anything else is ENOTDIR, exactly as the kernel
-     * resolves it (edit-457.21 review §3); lexical rules apply only after the
-     * first genuinely missing component. */
+     * resolves it; lexical rules apply only after the first genuinely missing
+     * component. */
     bool known=true, isdir=true;
     char *cursor=full;
     while(*cursor) {
@@ -128,9 +128,9 @@ ipc_result ipc_parse_args(int argc, char *const argv[], ipc_args *out)
         char name[IPC_PATH_CAP], path[IPC_PATH_CAP]; memcpy(name,arg,strlen(arg)+1);
         uint32_t line=1,col=1;
         os_stat st;
-        /* A directory entry of that exact name (even a dangling symlink) wins over
-         * coordinate parsing; only true absence enables suffixes, and every other
-         * lookup failure is an error, never "absent" (edit-457.21 review §4). */
+        /* A directory entry of that exact name (even a dangling symlink) wins
+         * over coordinate parsing; only true absence enables suffixes, and
+         * every other lookup failure is an error, never "absent". */
         os_err lookup=os_stat_path(name,OS_STAT_NOFOLLOW,&st);
         if(lookup!=OS_OK) {
             if(lookup!=OS_E_NOENT && lookup!=OS_E_INVAL) { rc=lookup==OS_E_NOTDIR?IPC_INVALID:IPC_IO; goto fail; }

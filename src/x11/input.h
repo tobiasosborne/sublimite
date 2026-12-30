@@ -1,5 +1,6 @@
-/* input.h - X-server-free input translation (P2.2): xcb key events + xkb state -> plat_event,
- * X time -> CLOCK_MONOTONIC mapping, our own key repeat, owner-local state. */
+/* input.h - X-server-free input translation: xcb key events + xkb state ->
+ * plat_event, X time -> CLOCK_MONOTONIC mapping, our own key repeat,
+ * owner-local state. */
 #ifndef EDITOR_X11_INPUT_H
 #define EDITOR_X11_INPUT_H
 #include "plat/plat.h"
@@ -10,7 +11,8 @@
 
 #define X11_REPEAT_MAX_HZ 1000u /* configuration is clamped; interval is always nonzero */
 
-/* X server time (32-bit ms, wraps ~49.7 d) -> monotonic ns. See docs/decisions/P2.2.md. */
+/* X server time (32-bit ms, wraps ~49.7 d) -> monotonic ns. Never later than
+ * now. */
 typedef struct x11_clock {
     bool     valid;
     uint32_t ref_ms;

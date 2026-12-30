@@ -28,8 +28,8 @@ struct font_stb_ctx {
     jmp_buf fail;
 };
 
-/* The donor assertion hook has no userdata. Its call-scoped target is local
- * to the invoking thread, including simultaneous raster calls on a face. */
+/* stb's assertion hook has no userdata. Its call-scoped target is local to the
+ * invoking thread, including simultaneous raster calls on a face. */
 static _Thread_local font_stb_ctx *font_stb_current;
 
 static _Noreturn void font_stb_fail(font_rc rc)
@@ -84,9 +84,9 @@ static int32_t rds16(const uint8_t *d, uint64_t at)
 #include "font/flatten.h"
 
 enum {
-    /* Depth and component cap from the v1 TrueType preflight. */
+    /* (G) Nesting depth and component count one composite glyph may use. */
     FONT_TT_DEPTH = 6, FONT_TT_COMPONENTS = 256,
-    /* v1's guarded CFF load/raster interpreter cap. */
+    /* (G) Interpreter steps one CFF glyph may use. */
     FONT_CFF_LOAD_VISITS = STBTT_CFF_MAX_STEPS
 };
 
@@ -331,8 +331,8 @@ static font_rc cff_program(const stbtt_fontinfo *info, uint32_t gid, size_t *vis
     return ok ? FONT_OK : FONT_INVALID;
 }
 
-/* Colour faces may keep a cmap entry but supply only layered/bitmap art.
- * Prove there is a drawable outline before they can claim text coverage. */
+/* Colour faces may keep a cmap entry but supply only layered/bitmap art. Prove
+ * there is a drawable outline before they can claim text coverage. */
 static font_rc tt_ink(const stbtt_fontinfo *info, uint32_t gid, size_t *visits)
 {
     if (!font_spend(visits, 1)) return FONT_LIMIT;
@@ -389,8 +389,8 @@ font_rc font_face_validate(font_face *out, font_bytes b, uint32_t index, work_ct
     font_face candidate = {.bytes = b, .index = index};
     stbtt_fontinfo *info = &candidate.info;
     if (!cmap_validate(cmap, &candidate.cmap)) return FONT_INVALID;
-    /* Set only the donor fields used by the admitted primitives. In
-     * particular, CFF ranges carry their actual lengths. */
+    /* Set only the stb fields used by the admitted primitives. In particular,
+     * CFF ranges carry their actual lengths. */
     info->data = (uint8_t *)b.data;
     info->numGlyphs = (int)ng;
     info->head = (int)(head.data - b.data);
@@ -419,8 +419,8 @@ font_rc font_face_validate(font_face *out, font_bytes b, uint32_t index, work_ct
     } else {
         if (!cff_validate(info, cff.data, cff.len, ng, worker))
             return worker && work_should_stop(worker) ? FONT_CANCELLED : FONT_INVALID;
-        /* Review census over 554 CFF faces: at most 3.09 interpreter
-         * visits per byte. Allow eight per byte plus one donor glyph grant. */
+        /* 554 CFF faces needed at most 3.09 interpreter visits per byte (M).
+         * Allow eight per byte plus the allowance of one glyph. */
         uint64_t remaining = 8 * (uint64_t)cff.len + FONT_CFF_LOAD_VISITS;
         for (uint32_t g = 0; g < ng; ++g) {
             if (worker && work_should_stop(worker)) return FONT_CANCELLED;
@@ -436,9 +436,8 @@ font_rc font_face_validate(font_face *out, font_bytes b, uint32_t index, work_ct
     if (worker && work_should_stop(worker)) return FONT_CANCELLED;
     candidate.color = sfnt_table(b, start, "COLR").data || sfnt_table(b, start, "CBDT").data ||
                       sfnt_table(b, start, "sbix").data || sfnt_table(b, start, "SVG ").data;
-    /* Use the donor's monochrome emoji discovery representative for
-     * typeface eligibility, and also accept a whole-cluster substitution
-     * as evidence for that particular key. */
+    /* A typeface counts as emoji when it draws U+1F600; a whole-cluster
+     * substitution is also accepted as evidence for that particular key. */
     candidate.emoji = !candidate.color && font_face_glyph(&candidate, 0x1f600u) != 0;
     *out = candidate;
     return FONT_OK;
@@ -451,7 +450,7 @@ static int32_t font_round(float x)
 
 font_rc font_face_size(font_face *f, uint32_t px, font_sizing sizing)
 {
-    if (!px || px > 4096u) return FONT_LIMIT; /* Donor maximum physical size. */
+    if (!px || px > 4096u) return FONT_LIMIT; /* (G) maximum physical size */
     switch (sizing) {
     case FONT_PIXEL_HEIGHT:
         f->scale = stbtt_ScaleForPixelHeight(&f->info, (float)px);
@@ -625,7 +624,7 @@ static bool font_draw(const font_face *f, uint32_t gid, const font_cell *cell,
     if (!contours) return false;
     int *lengths = font_stb_alloc((size_t)contours * sizeof *lengths, ctx);
     ctx->point_capacity = (ctx->arena->size - ctx->arena->used) / sizeof(stbtt__point);
-    float flatness = 0.35f / f->scale; /* Signed bakes use the donor's 0.35 px. */
+    float flatness = 0.35f / f->scale; /* (G) curve error in px; the checked-in bakes use the same */
     int points = font_flatten_pass(vertices, count, flatness * flatness, NULL, lengths);
     stbtt__point *flat = font_stb_alloc((size_t)points * sizeof *flat, ctx);
     font_flatten_pass(vertices, count, flatness * flatness, flat, lengths);

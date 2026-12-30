@@ -6,11 +6,8 @@
  * Bytes are never rejected: an ill-formed byte decodes as an invalid unit of
  * length 1 carrying the byte value, so every buffer segments into units and
  * round-trips byte-exactly. Width and grapheme properties come from the
- * generated Unicode 15.1 tables in utf8/tables.h (tools/ucdgen.py; see
- * docs/decisions/v2-0fv.11.md for the regeneration obligation). No
- * allocation, no globals, no imports beyond memset/memmove, safe on arbitrary
- * bytes. Byte offsets are size_t because every call works within one
- * contiguous span; callers (piece, layout) hand in the spans. */
+ * generated Unicode 15.1 tables in utf8/tables.h. No allocation, no globals,
+ * safe on arbitrary bytes. Every call works within one contiguous span. */
 
 #include <stddef.h>
 #include <stdint.h>
@@ -25,13 +22,11 @@ typedef struct {
 } utf8_step;
 
 /* Decode the unit at p[0..n), n >= 1. Strict (Unicode Table 3-7): C0, C1 and
- * F5..FF leads, overlongs (E0 80..9F, F0 80..8F), surrogates (ED A0..BF),
- * > U+10FFFF (F4 90..BF), stray continuations and truncated sequences are all
- * invalid: {cp = p[0], len = 1, valid = 0}. Never reads beyond p[n-1].
- * Inline on purpose: v1 measured the out-of-line form ~2x slower on CJK runs
- * (M, v1 docs/decisions/P1.1b.md): the struct return made len depend on the
- * loaded bytes and serialised decode loops; inlined, len comes from the
- * predicted branch. */
+ * F5..FF leads, overlongs (E0 80..9F, F0 80..8F), surrogates (ED A0..BF), >
+ * U+10FFFF (F4 90..BF), stray continuations and truncated sequences are all
+ * invalid: {cp = p[0], len = 1, valid = 0}. Never reads beyond p[n-1]. Inline,
+ * because a call returns len in a struct and that serialises decode loops:
+ * about 2x slower on CJK runs (M). */
 static inline utf8_step utf8_decode(const uint8_t *p, size_t n)
 {
     utf8_step s = { p[0], 1, 0 };
@@ -85,21 +80,20 @@ size_t utf8_encode(uint32_t cp, uint8_t out[4]);
 size_t utf8_grapheme_prev(const uint8_t *base, size_t off);
 
 /* ---- Resumable, budgeted segmentation ----
- * A cluster is unbounded ('a' + 24,576 x U+0301 is one 49,153-byte cluster),
- * so a UI-thread caller uses the step API: it consumes at most `budget`
- * bytes (rounded up to the unit that crosses it), and utf8_gseg carries
- * everything the rules remember, so the next call continues the same cluster
- * at p + *used. Segmentation of a chunked input is identical to the one-shot
- * result for every chunking and budget (tests and fuzz check it), and a short
- * n never manufactures a boundary: a truncated multi-byte tail is reported as
- * UTF8_G_MORE, not decoded as invalid bytes.
+ * A cluster is unbounded ('a' + 24,576 x U+0301 is one 49,153-byte cluster), so
+ * a UI-thread caller uses the step API: it consumes at most `budget` bytes
+ * (rounded up to the unit that crosses it), and utf8_gseg carries everything
+ * the rules remember, so the next call continues the same cluster at p + *used.
+ * Segmentation of a chunked input is identical to the one-shot result for every
+ * chunking and budget, and a short n never manufactures a boundary: a truncated
+ * multi-byte tail is reported as UTF8_G_MORE, not decoded as invalid bytes.
  *
  * Usage: utf8_gseg g; utf8_gseg_init(&g); then, from the cluster start p:
- *   loop { r = utf8_grapheme_step(&g, p + len, n - len, budget, eof, &used);
- *          len += used; if (r == UTF8_G_END) break; if (r == UTF8_G_MORE) ...refill... }
+ *  loop { r = utf8_grapheme_step(&g, p + len, n - len, budget, eof, &used);
+ *    len += used; if (r == UTF8_G_END) break; if (r == UTF8_G_MORE)
+ *      ...refill... }
  * On UTF8_G_END the state is reset (ready for the next cluster) and len is the
- * cluster length; the next cluster starts at p + len.
- * Fields are private; invariants in docs/decisions/v2-0fv.11.md. */
+ * cluster length; the next cluster starts at p + len. Fields are private. */
 typedef struct {
     uint8_t prev;       /* Grapheme_Cluster_Break class of the last scalar */
     uint8_t gb11;       /* GB11 automaton: none / ExtPict Extend* / ... ZWJ */
@@ -115,11 +109,9 @@ enum {
                            append bytes and call again at p + *used; the tail is NOT consumed */
 };
 
-/* Default budget, bytes per call (G). Derivation: the slowest chain costs
- * t ns/byte (M, bench/utf8_bench.c *_total rows); one call then costs about
- * 4096 * t, which must stay well inside the 0.5 ms UI slice (G, v1
- * perf/01-perf-target.md G1 row: "UI slices <= 0.5 ms"). v2 numbers and
- * the resulting margin: docs/decisions/v2-0fv.11.md. */
+/* (G) Default budget, bytes per call: one call costs 4096 times the slowest
+ * chain's ns per byte (M, bench/utf8_bench.c *_total rows), which must stay
+ * well inside the 0.5 ms UI slice (G). */
 #define UTF8_GRAPHEME_BUDGET 4096u
 
 static inline void utf8_gseg_init(utf8_gseg *g) { memset(g, 0, sizeof *g); }

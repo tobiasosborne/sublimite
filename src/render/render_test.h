@@ -1,7 +1,7 @@
 #ifndef RENDER_TEST_H
 #define RENDER_TEST_H
 
-/* Implemented only by the render test-hooks objects. Inspect between
+/* Implemented only by the render test-hooks objects. Inspect between the
  * owner's calls. Samples are computed on request from the real scene. */
 #include "render/render_driver.h"
 

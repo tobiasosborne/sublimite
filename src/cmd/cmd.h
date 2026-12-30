@@ -57,20 +57,19 @@ cmd cmd_key_up(uint32_t keysym);
 
 /* ---- Editing keys ------------------------------------------------------ */
 
-/* (G)/(M) Most bytes of the text a block indent reads and writes. The worst
- * text costs 19.6 ns per byte ((M)[AC], indent.h INDENT_BLANK_BYTES) and the
- * UI slice is 0.5 ms (G, same place), so 25,510 bytes fit. This is the
- * largest power of two below that, four times v1's limit. */
+/* (G) Most bytes of the text a block indent reads and writes: the largest power
+ * of two below the 25,510 bytes that fit the 0.5 ms UI slice (G) at 19.6 ns per
+ * byte ((M)[AC], indent.h). */
 #define CMD_EDIT_BYTES 16384u
 /* (P) UTF8_GRAPHEME_BUDGET, the bytes one UI step may segment. */
 #define CMD_CLUSTER_BYTES 4096u
 
 /* Where an editing key lands. The selection is the range between caret and
- * mark, empty when they are equal. Both are cluster edges at most
- * text->length (A34: the issuer snaps them).
- * line_start is the start of the line that holds the lower of the two: 0, or
- * one past a LF. A caller that does not know it passes that lower end, and
- * gets the answers named "unknown line" below. ASSERTed as in indent.h. */
+ * mark, empty when they are equal. Both are cluster edges at most text->length;
+ * the caller snaps them. line_start is the start of the line that holds the
+ * lower of the two: 0, or one past a LF. A caller that does not know it passes
+ * that lower end, and gets the answers named "unknown line" below. ASSERTed as
+ * in indent.h. */
 typedef struct cmd_place {
     const indent_text *text;
     uint64_t caret, mark, line_start;

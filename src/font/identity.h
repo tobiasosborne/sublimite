@@ -1,6 +1,7 @@
-/* P4.11b bake identity. SHA-256 is evaluated at INIT, never on lookup.
- * Both checked-in bakes use vendor/DejaVuSansMono.ttf, face 0.
- * Re-baking requires updating this digest and the all-ASCII pixel test. */
+/* True when the file is the font both checked-in bakes were made from:
+ * vendor/DejaVuSansMono.ttf, face 0, by size and SHA-256. Evaluated at load,
+ * never on lookup. Re-baking requires updating this digest and the all-ASCII
+ * pixel test. */
 #ifndef FONT_IDENTITY_H
 #define FONT_IDENTITY_H
 static uint32_t font_identity_rotr(uint32_t x, unsigned n)

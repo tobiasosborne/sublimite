@@ -4,7 +4,7 @@
 #include "base/base.h"
 #include "os/os.h"
 
-/* Capacities inherited from the EDTRACE1 writer. The rings mask by capacity - 1. */
+/* (G) The rings mask by capacity - 1, so a power of two. */
 #define TRACE_RING_CAP 65536u
 #define TRACE_MAX_THREADS 16u
 
@@ -19,7 +19,7 @@ enum trace_ev {
     TRACE_COMPOSE_BEGIN, /* editor composition only, preserves pipeline IDs */
     TRACE_COMPOSE_END,
     /* Startup stamps are retained separately from the wrapping frame rings.
-     * Append only: existing dump event IDs remain unchanged. */
+     * Append only: the numbers are in the dump format. */
     TRACE_STARTUP_PROCESS_START,
     TRACE_STARTUP_DISPLAY_CONNECT,
     TRACE_STARTUP_EGL_PROBE_START,
@@ -34,10 +34,6 @@ enum trace_ev {
     TRACE_STARTUP_EGL_LOAD_END,
     /* frame_id is the frame rejected by the render adapter. */
     TRACE_RENDER_REJECTED,
-    /* The journal's append span on the UI thread: around the one write of a
-     * record. frame_id carries the low bits of the journal sequence. */
-    TRACE_JOURNAL_APPEND_BEGIN,
-    TRACE_JOURNAL_APPEND_END,
     TRACE_EV_COUNT
 };
 /* One past the last startup stamp: the startup range is [PROCESS_START, END). */

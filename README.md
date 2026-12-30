@@ -15,11 +15,11 @@ L5  src/app/       app_loop, app_buffers, app_modal, app_status, app_save,
                    app_session, app_paint, app_panels, main.c
  │
 L4  libui.a        viewport, layout, tabs, minimap, find_session/panel, fif,
-                   hl, cmd, config, dnd
+                   hl, cmd, config
  │
 L3  libgfx_plat.a  plat (X11, Wayland), render, raster, gl, font
  │
-L2  libpersist.a   file, journal, savectl, edit
+L2  libpersist.a   file, edit
  │
 L1  libtext.a      scan, utf8, indent, piece, undo, lineidx, find
  │

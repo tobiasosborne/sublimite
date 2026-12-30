@@ -35,8 +35,8 @@ static font_rc explicit_file(font_bytes file, font_match *out)
 
 static bool same_contents(os_file *fd, font_bytes resident, work_ctx *worker)
 {
-    /* The donor helper streams bounded 512-byte I/O chunks. Check duplicate
-     * file contents without charging them against the persistent face grant. */
+    /* Compares in 512-byte I/O chunks, so a duplicate file is found without
+     * charging it against the persistent face grant. */
     uint8_t copy[512];
     for (size_t at = 0; at < resident.len;) {
         if (worker && work_should_stop(worker)) return false;
@@ -247,8 +247,7 @@ font_rc font_prepare(base_arena *bank, const font_request *req, const font_limit
         (req->fallback_chain.len && !req->fallback_chain.data) ||
         (req->sizing != FONT_PIXEL_HEIGHT && req->sizing != FONT_EM_PIXELS))
         return FONT_INVALID;
-    /* The v1 settings record stored each selection string and the joined
-     * fallback chain in a 4096-byte buffer including its terminator. */
+    /* (G) The chain and its NUL fit 4096 bytes. */
     if (req->fallback_chain.len >= OS_PATH_MAX) return FONT_LIMIT;
     if (worker && work_should_stop(worker)) return FONT_CANCELLED;
     size_t entry = base_arena_mark(bank);
@@ -278,8 +277,8 @@ font_rc font_prepare(base_arena *bank, const font_request *req, const font_limit
         if (rc != FONT_OK) goto fail;
     }
 
-    /* v1 settings serialize declaration order as newline-separated entries;
-     * file: selects PATH[#INDEX], all other entries are literal families. */
+    /* The chain is newline-separated entries in declaration order; file:
+     * selects PATH[#INDEX], all other entries are literal families. */
     static const char file_prefix[] = "file:";
     const uint8_t *chain = req->fallback_chain.data;
     const size_t prefix = sizeof file_prefix - 1;

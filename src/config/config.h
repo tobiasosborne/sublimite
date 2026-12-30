@@ -1,8 +1,8 @@
-/* L4 config: the settings of the trial, read once at start. */
+/* L4 config: the settings, read once at start. */
 #ifndef CONFIG_CONFIG_H
 #define CONFIG_CONFIG_H
 
-/* v1's EDITOR_FONT_DEFAULT_PT, the size in daily use. */
+/* (G) The default font size. */
 #define CONFIG_FONT_POINTS 10.0
 
 typedef struct config_settings {

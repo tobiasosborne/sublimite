@@ -2,12 +2,15 @@
 #define TESTS_FIND_FIXTURE_H
 
 #include "find/find.h"
+#include "os/os.h"
 
-/* Own the reserve through the snapshot's last release. Reverse insertion
- * keeps each requested run separate by reversing its ADD coordinates. */
+#include <string.h>
+
+/* A snapshot of bytes with a run boundary at every cut. */
 typedef struct find_fixture {
     piece_reserve *reserve;
     piece_snapshot *snapshot;
+    find_source source;
 } find_fixture;
 
 static inline find_fixture find_fixture_snapshot(const uint8_t *bytes, size_t length,
@@ -18,123 +21,110 @@ static inline find_fixture find_fixture_snapshot(const uint8_t *bytes, size_t le
     size_t first = count ? cuts[0] : length;
     ASSERT(piece_reserve_create(&f.reserve) == PIECE_OK);
     ASSERT(piece_open_copy(f.reserve, bytes, first, &tree) == PIECE_OK);
+    /* Inserted from the back, so that neighbours do not lie side by side in the
+     * added text and become one run. */
     for (size_t i = count; i > 0; i--) {
         size_t end = i == count ? length : cuts[i];
         ASSERT(piece_replace(tree, first, 0, bytes + cuts[i - 1], end - cuts[i - 1]) == PIECE_OK);
     }
     ASSERT(piece_snapshot_take(tree, &f.snapshot) == PIECE_OK);
     piece_close(tree);
+    f.source = (find_source){.view = piece_snapshot_view(f.snapshot)};
     return f;
 }
 
-static inline find_source find_fixture_source(find_fixture f)
-{
-    return (find_source){.view = piece_snapshot_view(f.snapshot)};
-}
-
-static inline size_t find_fixture_spans(find_fixture f)
+static inline size_t find_fixture_runs(const find_fixture *f)
 {
     piece_iter it;
-    piece_iter_init(&it, piece_snapshot_view(f.snapshot), 0);
+    piece_iter_init(&it, f->source.view, 0);
     const uint8_t *bytes;
     size_t count = 0;
     while (piece_iter_next(&it, &bytes)) count++;
     return count;
 }
 
-static inline void find_fixture_release(find_fixture f)
+static inline void find_fixture_release(find_fixture *f)
 {
-    piece_snapshot_release(f.snapshot);
-    piece_reserve_destroy(f.reserve);
+    piece_snapshot_release(f->snapshot);
+    piece_reserve_destroy(f->reserve);
 }
 
-/* Collect the same bounded prefix and total through the public visitors.
- * The inherited fixture capacity also drives the dense-match tests. */
-#define FIND_FIXTURE_OFFSETS 4096u
-typedef struct find_fixture_result {
-    uint64_t total;
-    size_t stored;
-    uint64_t offsets[FIND_FIXTURE_OFFSETS];
-} find_fixture_result;
-
-static inline bool find_fixture_emit(void *user, uint64_t ordinal, find_capture range)
+/* The model: every start is tried, byte by byte. */
+static inline uint8_t find_model_lower(uint8_t b)
 {
-    find_fixture_result *result = user;
-    ASSERT(ordinal < FIND_FIXTURE_OFFSETS && ordinal == result->stored);
-    result->offsets[result->stored++] = range.start;
-    return true;
+    return b >= 'A' && b <= 'Z' ? (uint8_t)(b - 'A' + 'a') : b;
 }
 
-static inline bool find_fixture_emit_mask(void *user, uint64_t mask, uint64_t base, uint64_t ordinal)
+static inline bool find_model_word(uint8_t b)
 {
-    find_fixture_result *result = user;
-    ASSERT(ordinal >= result->stored);
-    while (mask && result->stored < FIND_FIXTURE_OFFSETS) {
-        result->offsets[result->stored++] = base + (unsigned)__builtin_ctzll(mask);
-        mask &= mask - 1;
+    return (find_model_lower(b) >= 'a' && find_model_lower(b) <= 'z') || (b >= '0' && b <= '9') || b == '_';
+}
+
+static inline uint64_t find_model_next(const uint8_t *h, size_t hn, const uint8_t *n, size_t nn,
+                                       find_options options, size_t off)
+{
+    for (size_t i = off; nn && nn <= hn && i <= hn - nn; i++) {
+        if (options.whole_word && ((i && find_model_word(h[i - 1])) ||
+                                   (i + nn < hn && find_model_word(h[i + nn])))) continue;
+        size_t k = 0;
+        while (k < nn && (options.fold_ascii ? find_model_lower(h[i + k]) == find_model_lower(n[k])
+                                             : h[i + k] == n[k])) k++;
+        if (k == nn) return i;
     }
+    return FIND_NONE;
+}
+
+/* The number of matches and where the first of them start. */
+#define FIND_RESULT_OFFSETS 4096u
+typedef struct find_result {
+    uint64_t total;
+    size_t stored, needle_length;
+    uint64_t offsets[FIND_RESULT_OFFSETS];
+} find_result;
+
+static inline void find_model_all(const uint8_t *h, size_t hn, const uint8_t *n, size_t nn,
+                                  find_options options, find_result *result)
+{
+    result->total = result->stored = 0;
+    for (uint64_t at = 0; (at = find_model_next(h, hn, n, nn, options, (size_t)at)) != FIND_NONE; at += nn) {
+        if (result->stored < FIND_RESULT_OFFSETS) result->offsets[result->stored++] = at;
+        result->total++;
+    }
+}
+
+static inline bool find_result_emit(void *user, uint64_t number, find_match match)
+{
+    find_result *result = user;
+    ASSERT(match.end == match.start + result->needle_length);
+    if (number >= FIND_RESULT_OFFSETS) return true;
+    ASSERT(number == result->stored);
+    result->offsets[result->stored++] = match.start;
     return true;
 }
 
-/* The find test object forces Two-Way for this visitor call only. */
-find_code find_test_literal_visit_two_way(const find_source *source, const uint8_t *needle,
-                                         size_t n, find_literal_options options,
-                                         const find_control *control, find_visit *visit);
-typedef find_code (*find_fixture_literal_fn)(const find_source *, const uint8_t *, size_t,
-    find_literal_options, const find_control *, find_visit *);
+typedef find_code (*find_all_fn)(const find_source *, const uint8_t *, size_t, find_options,
+                                 const work_ctx *, find_visit *);
+/* The hooks variant's find_all that never filters. */
+find_code find_test_all_two_way(const find_source *source, const uint8_t *needle, size_t n,
+                                find_options options, const work_ctx *work, find_visit *visit);
 
-static inline find_code find_fixture_literal_run(find_fixture_literal_fn run,
-    const find_source *source, const uint8_t *needle, size_t n,
-    find_literal_options options, const find_control *control, find_fixture_result *result)
+/* A search that fails stores nothing here, whatever it had emitted. */
+static inline find_code find_result_run(find_all_fn all, const find_source *source, const uint8_t *needle,
+                                        size_t n, find_options options, const work_ctx *work, find_result *result)
 {
-    if (!result) return FIND_ERR_ARGUMENT;
     result->stored = 0;
-    find_visit visit = {.prefix_capacity = FIND_FIXTURE_OFFSETS, .wanted = FIND_UNSET,
-                        .emit = find_fixture_emit, .emit_mask = find_fixture_emit_mask, .user = result};
-    find_code code = run(source, needle, n, options, control, &visit);
+    result->needle_length = n;
+    find_visit visit = {.window_end = UINT64_MAX, .wanted = FIND_NONE, .emit = find_result_emit, .user = result};
+    find_code code = all(source, needle, n, options, work, &visit);
     result->total = visit.total;
     if (code != FIND_OK) result->stored = 0;
     return code;
 }
 
-static inline find_code find_fixture_literal(const find_source *source, const uint8_t *needle,
-    size_t n, find_literal_options options, const find_control *control, find_fixture_result *result)
+static inline bool find_result_same(const find_result *a, const find_result *b)
 {
-    return find_fixture_literal_run(find_literal_visit, source, needle, n, options, control, result);
-}
-
-static inline find_code find_fixture_literal_two_way(const find_source *source, const uint8_t *needle,
-    size_t n, find_literal_options options, const find_control *control, find_fixture_result *result)
-{
-    return find_fixture_literal_run(find_test_literal_visit_two_way, source, needle, n, options, control, result);
-}
-
-static inline find_code find_fixture_regex(const find_source *source, const find_regex *regex,
-    void *scratch, size_t size, const find_control *control, find_fixture_result *result)
-{
-    if (!result) return FIND_ERR_ARGUMENT;
-    result->stored = 0;
-    find_visit visit = {.prefix_capacity = FIND_FIXTURE_OFFSETS, .wanted = FIND_UNSET,
-                        .emit = find_fixture_emit, .user = result};
-    find_code code = find_regex_visit(source, regex, scratch, size, control, &visit);
-    result->total = visit.total;
-    if (code != FIND_OK) result->stored = 0;
-    return code;
-}
-
-static inline find_code find_fixture_compile(void *program, size_t size, const uint8_t *query,
-    size_t length, find_regex **out, size_t *error)
-{
-    return find_regex_compile_options(program, size, query, length, false, NULL, 0, NULL, out, error);
-}
-
-static inline find_code find_fixture_regex_next(const find_source *source, const find_regex *regex,
-    uint64_t off, void *scratch, size_t size, const find_control *control, find_match *match)
-{
-    uint64_t length = source ? source->length : 0;
-    if (source && source->view) length = piece_length(source->view);
-    uint64_t budget = find_regex_work_budget(regex, length);
-    return find_regex_next_budget(source, regex, off, scratch, size, control, &budget, match);
+    return a->total == b->total && a->stored == b->stored &&
+           !memcmp(a->offsets, b->offsets, a->stored * sizeof a->offsets[0]);
 }
 
 #endif

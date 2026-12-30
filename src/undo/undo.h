@@ -5,25 +5,23 @@
 
 typedef struct undo_log undo_log;
 
-/* Errors caused by admission, shape or source validity. MORE is a replay
- * yield. Call-sequence and argument preconditions use ASSERT (A15).
+/* Errors come from refused storage, tree shape or source validity.
+ * Call-sequence and argument preconditions are ASSERTed.
  *
- * Owner abort (D1', advisor 2026-11-24). No undo call ever closes a
- * checkpoint by itself: after any result other than OK or MORE from
- * undo_begin, undo_replace, undo_replay_prepare (initial or resumed) or
- * undo_commit, the owner releases its provisional pins and calls undo_abort;
- * undo_abort is valid after any failed call and does nothing if that call
- * opened no checkpoint. Until then no other call on the log is legal. */
+ * No undo call closes a checkpoint after a failure: after any result other than
+ * OK from undo_begin, undo_replace, undo_replay_prepare or undo_commit, the owner
+ * releases its provisional snapshots and calls undo_abort; undo_abort is valid
+ * after any failed call and does nothing if that call opened no checkpoint.
+ * Until then no other call on the log is legal. */
 typedef enum undo_err {
     UNDO_OK = 0,
     UNDO_ERR_NOMEM,       /* base refused history/checkpoint/piece storage */
     UNDO_ERR_RANGE,       /* replacement exceeds the piece height limit */
-    UNDO_ERR_CONFLICT,    /* live backing identity or closing fault poll failed */
-    UNDO_MORE
+    UNDO_ERR_CONFLICT     /* live backing identity or closing fault poll failed */
 } undo_err;
 
-/* (G) Inherited v1 cursor-state slot, v1 undo.h at the oracle pin.
- * Undo transports its 16 B unchanged (P, two 64-bit coordinates). */
+/* (P) The caller's cursor state: two 64-bit coordinates, 16 B. Undo stores and
+ * returns it unchanged. */
 #define UNDO_STATE_BYTES 16u
 
 typedef struct undo_state { uint8_t bytes[UNDO_STATE_BYTES]; } undo_state;
@@ -32,17 +30,14 @@ typedef enum undo_replay_direction {
     UNDO_REPLAY_UNDO, UNDO_REPLAY_REDO
 } undo_replay_direction;
 
-/* Value cursors. Clients treat the pointer members as private. */
+/* A value cursor. Clients treat the members as private. */
 typedef struct undo_splice_iter {
     const undo_log *log;
     const struct undo_record *next;
 } undo_splice_iter;
 
 typedef struct undo_prepared_splice {
-    uint64_t off, removed;
-    size_t span_count;
-    const struct undo_record *record;
-    undo_replay_direction direction;
+    uint64_t off, removed, added; /* lengths, at an offset in the text so far */
 } undo_prepared_splice;
 
 typedef struct undo_history {
@@ -59,9 +54,8 @@ typedef struct undo_stats {
 
 /* Objects and threads. The UI owns one log per recorded tree. The tree
  * outlives the log and owns text, ADD bytes, the mapped backing and its fault
- * id. Undo owns history slots, span extents, the checkpoint while a command
- * or replay group is open, and the temporary replay views. History records
- * retain zero tree roots. Once a log exists, only undo may edit the tree or
+ * id. Undo owns history slots, span extents and the checkpoint while a command
+ * or replay group is open. History records retain zero tree roots. Once a log exists, only undo may edit the tree or
  * call piece_checkpoint_* on it. Trees without history use piece directly. */
 
 /* For mapped trees, piece_validate_fn supplies the owner's live identity check.
@@ -81,13 +75,13 @@ undo_err undo_create(undo_log **out, piece_tree *tree, size_t cap_bytes,
                      piece_validate_fn validate, void *ctx);
 
 /* Destroys the log and releases every history extent. O(records). Cannot
- * fail. If this call aborts an open command or applying replay, release all
- * caller-owned provisional snapshots first. ASSERT: live log, tree still
+ * fail. If this call aborts an open command, release all caller-owned
+ * provisional snapshots first. ASSERT: live log, tree still
  * open, no failed call or prepared replay. */
 void undo_destroy(undo_log *u);
 
-/* Clears undo and redo, aborting an open command or applying replay.
- * If this call aborts an open command or applying replay, release all
+/* Clears undo and redo, aborting an open command.
+ * If this call aborts an open command, release all
  * caller-owned provisional snapshots first. O(records). Cannot fail.
  * ASSERT: live log, no failed call or prepared replay. Committed ADD is
  * still owned by the tree. */
@@ -139,39 +133,28 @@ undo_err undo_replace(undo_log *u, uint64_t off, uint64_t del,
 undo_err undo_commit(undo_log *u, const undo_state *after);
 
 /* Aborts the tree checkpoint and drops pending history, preserving the
- * published cursor, redo and cap. Undo releases its own replay views first.
- * On an idle log it does nothing (owner abort). O(staged records and
+ * published cursor, redo and cap. On an idle log it does nothing (owner abort). O(staged records and
  * extents). Allocates nothing and cannot fail. ASSERT: live log. */
 void undo_abort(undo_log *u);
 
-/* Applies or resumes one group. On OK, *target borrows its saved cursor
- * state if a group is prepared. Empty history yields OK and NULL. An
- * absolute os_now_ns() deadline (or OS_DEADLINE_NEVER) is checked after at
- * least one available mutation. MORE keeps the checkpoint open. NOMEM,
- * RANGE or CONFLICT keeps any checkpoint the group opened (owner abort).
- * MORE and errors clear *target.
+/* Applies one whole group. On OK, *target borrows its saved cursor state if
+ * a group is prepared. Empty history yields OK and NULL. NOMEM, RANGE or
+ * CONFLICT keeps any checkpoint the group opened (owner abort) and clears
+ * *target. O(records and their replacements): a pause of its own is not worth
+ * having, since the forward command that made the group took longer.
  *
- * ASSERT: live log, valid direction, target != NULL, and log idle or resuming
- * a yield in the same direction and revision. While the checkpoint is open,
- * piece operations that end the live revision (including piece_lines_resolve)
- * are prohibited. The owner may take a candidate snapshot after preparation.
- * History counters remain at entry until the owner commits. */
+ * ASSERT: live idle log, valid direction, target != NULL. While the checkpoint
+ * is open, piece operations that end the live revision (including
+ * piece_lines_resolve) are prohibited. The owner may take a candidate snapshot
+ * after preparation. History counters remain at entry until the owner commits. */
 undo_err undo_replay_prepare(undo_log *u, undo_replay_direction direction,
-                             uint64_t deadline, const undo_state **target);
+                             const undo_state **target);
 
 /* Starts an allocation-free traversal of the complete prepared group.
  * Initialize after successful nonempty preparation. Cursors, results and
  * the borrowed target are valid until the owner commits or aborts. */
 void undo_splice_iter_init(undo_splice_iter *it, const undo_log *u);
 /* Returns the next splice in application order. At end returns false and
- * leaves *out untouched. A pure delete has zero insertion spans. O(1). */
+ * leaves *out untouched. O(1). */
 bool undo_splice_iter_next(undo_splice_iter *it, undo_prepared_splice *out);
-/* Returns the indexed insertion span by value in document insertion order.
- * ASSERT: index < splice->span_count. O(1). */
-piece_span undo_splice_span(const undo_prepared_splice *splice, size_t index);
-
-/* O(1) borrowed pre-group view during a multi-record replay, otherwise NULL.
- * Retain it to keep it after the group boundary. Cannot fail.
- * ASSERT: live log. */
-piece_snapshot *undo_replay_snapshot(const undo_log *u);
 #endif

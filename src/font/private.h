@@ -21,9 +21,9 @@ typedef struct font_draw_budget {
     size_t outlines, edges, visits;
 } font_draw_budget;
 
-/* Every character some font of the system has, from one question to
- * fontconfig (v2-cac). It only spares questions about characters no font has;
- * fc-match alone chooses a font. UNREADABLE says nothing about any character. */
+/* Every character some font of the system has, from one question to fontconfig.
+ * It only spares questions about characters no font has; fc-match alone chooses
+ * a font. UNREADABLE says nothing about any character. */
 typedef enum { FONT_COVERAGE_UNASKED, FONT_COVERAGE_KNOWN, FONT_COVERAGE_UNREADABLE } font_coverage_state;
 typedef struct font_coverage {
     font_coverage_state state;

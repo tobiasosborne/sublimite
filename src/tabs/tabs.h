@@ -19,9 +19,8 @@
 typedef struct tabs tabs;
 
 #define TABS_NONE UINT32_MAX
-#define TABS_TITLE_MAX 256u /* bytes (G), docs/briefs/W2-tabs.md point 4 */
-/* Columns per tab. The minimum is v1's fixed width in daily use (M, main:
- * src/editor/paint.c:151). A crowded strip gives each tab less than twice the
+#define TABS_TITLE_MAX 256u /* bytes (G) */
+/* (G) Columns per tab. A crowded strip gives each tab less than twice the
  * minimum (P), so the maximum only bounds a strip with room to spare. */
 #define TABS_COLS_MIN 16u
 #define TABS_COLS_MAX (2u * TABS_COLS_MIN)

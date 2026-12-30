@@ -1,4 +1,5 @@
-/* Worker-only fontconfig helper, adapted from the v1 isolated query. */
+/* Worker-only fontconfig helper: runs fc-match and fc-list as child
+ * processes. */
 #include "font/private.h"
 #include <string.h>
 #include <strings.h>
@@ -87,7 +88,7 @@ static bool capture_step(void *opaque, const char *bytes, size_t n)
     return true;
 }
 
-/* Preserve the v1 helper's 30-second elapsed deadline. */
+/* (G) 30 s for one fontconfig answer. */
 static uint64_t helper_deadline(void)
 {
     return os_now_ns() + UINT64_C(30000000000);

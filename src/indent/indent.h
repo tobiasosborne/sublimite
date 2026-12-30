@@ -1,36 +1,32 @@
 /* L1 indent: indentation queries over a read-only text.
  *
- * Pure, synchronous and total: no allocation, no state between calls, no
- * error codes. The text is reached only through an indent_text, a forward
- * span iterator, so the module depends on no text store
- * (docs/decisions/v2-0fv.12.md). Indent never searches for line
- * boundaries: a typing query is handed the start of the cursor line by the
- * caller, who has the line index and the painted row. Each query reads
- * only the bytes its comment names. A span may extend past them into
- * memory that is never touched.
+ * Pure, synchronous and total: no allocation, no state between calls, no error
+ * codes. The text is reached only through an indent_text, a forward span
+ * iterator, so the module depends on no text store. Indent never searches for
+ * line boundaries: a typing query is handed the start of the cursor line by the
+ * caller, who has the line index and the painted row. Each query reads only the
+ * bytes its comment names. A span may extend past them into memory that is
+ * never touched.
  *
- * Preconditions are stated per call and checked with ASSERT (os.h, A15).
- * No input can violate them; only a caller bug can. */
+ * Preconditions are stated per call and checked with ASSERT (os.h). No input
+ * can violate them; only a caller bug can. */
 #ifndef INDENT_INDENT_H
 #define INDENT_INDENT_H
 
 #include <stddef.h>
 #include <stdint.h>
 
-/* (G)/(M) Most SP/TAB bytes one typing part reads. The worst query is '}'
- * on a blank line, which reads 2B + 1 bytes; the worst text is one-byte
- * spans, one iterator call per byte. Measured p99 there is 19.6 ns/byte,
- * (M)[AC] load1 4.3, bench/indent_bench.c. So 2B + 1 bytes fit the 0.5 ms
- * UI slice (G, v1 perf/01-perf-target.md, G1 row) for B <= 12,755. B is the
- * largest power of two below that. A part that reaches it takes the
- * degraded answer stated at each query; only pathological lines get there. */
+/* (G) Most SP/TAB bytes one typing part reads: the largest power of two B for
+ * which the worst query, '}' on a blank line, reads its 2B + 1 bytes inside the
+ * 0.5 ms UI slice (G) at 19.6 ns per byte (p99, (M)[AC] load1 4.3,
+ * bench/indent_bench.c; B <= 12,755). A part that reaches it takes the degraded
+ * answer stated at each query; only pathological lines get there. */
 #define INDENT_BLANK_BYTES 8192u
-/* Product behaviour (v1 P4.2), with an (E) rationale: a text's style shows
- * in its first screens. 64 KiB is about 1,600 lines of 40 bytes, and the
- * cost per open stays constant however large the file. */
+/* (E) A text's style shows in its first screens: 64 KiB is about 1,600 lines of
+ * 40 bytes, and the cost per open stays constant however large the file. */
 #define INDENT_PREFIX_BYTES (64u * 1024u)
-/* Product behaviour (v1 P4.2): widths are 1..INDENT_MAX_WIDTH, and
- * detection falls back to INDENT_DEFAULT_WIDTH. */
+/* (G) Widths are 1..INDENT_MAX_WIDTH, and detection falls back to
+ * INDENT_DEFAULT_WIDTH. */
 #define INDENT_MAX_WIDTH 16u
 #define INDENT_DEFAULT_WIDTH 4u
 #define INDENT_NONE UINT64_MAX

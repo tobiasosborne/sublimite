@@ -18,8 +18,7 @@ typedef enum app_origin {
     APP_ORIGIN_APP,        /* app_err */
     APP_ORIGIN_OS,         /* os_err */
     APP_ORIGIN_FILE,       /* file_err */
-    APP_ORIGIN_EDIT,       /* edit_err */
-    APP_ORIGIN_JOURNAL,    /* journal_err */
+    APP_ORIGIN_EDIT,       /* edit_result */
     APP_ORIGIN_PLAT        /* plat_code */
 } app_origin;
 
@@ -34,15 +33,10 @@ typedef enum app_err {
     APP_ERR_CAPACITY,         /* a bounded resource is full */
     APP_ERR_NO_ACTIVE,        /* no active buffer to address */
     APP_ERR_NO_OWNER,         /* no such buffer */
-    APP_ERR_OPENING,          /* the buffer is not open yet */
     APP_ERR_OPEN_FAILED,      /* the open this input was addressed to failed */
-    APP_ERR_CLOSING,          /* the buffer or the session is closing */
-    APP_ERR_BUSY,             /* an intersecting claim or operation is held */
-    APP_ERR_OTHER_DEPENDENT,  /* another buffer needs the displaced generation */
-    APP_ERR_UNCLASSIFIED,     /* a dependency could not be classified */
-    APP_ERR_UNRESOLVED,       /* recovered bytes await their verified source */
+    APP_ERR_CLOSING,          /* the session is closing */
+    APP_ERR_BUSY,             /* another save is running */
     APP_ERR_NOT_BOUND,        /* SAVE on a buffer without a file */
-    APP_ERR_UNSUPPORTED,      /* its bead has not landed */
     APP_ERR_COUNT
 } app_err;
 
@@ -50,12 +44,11 @@ typedef struct app_diagnosis {
     app_origin origin;
     int code;             /* origin's own enumerator */
     int native;           /* the os_err behind it, 0 when there is none */
-    uint64_t blocker;     /* blocking owner, 0 when there is none */
 } app_diagnosis;
 
 typedef enum app_status {
-    APP_OK = 0,           /* completed or admitted */
-    APP_WAIT,             /* not admitted: retry on the named progress */
+    APP_OK = 0,           /* done, or begun and answered at its end */
+    APP_WAIT,             /* not begun: try again next turn */
     APP_REFUSED           /* final, with its diagnosis */
 } app_status;
 

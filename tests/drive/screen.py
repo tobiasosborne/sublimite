@@ -19,6 +19,7 @@ INK = 28            # (E) grey levels: less contrast than this inside a cell is 
 APART = .5          # (E) difference from the expected letter that counts as wrong, as a share of
                     # the ink of the fuller of the two: a missing letter is 1, any colour is 0
 CHARS = "".join(map(chr, range(33, 127)))
+UNREAD = "unread", "from this picture the start of the row cannot be told"
 
 
 def shapes_of(cells):
@@ -105,7 +106,8 @@ class Screen:
         return None
 
     def judge(self, state, wraps=False, tab=4):
-        """None, or (kind, detail) if the caret stays away or a row shows other text."""
+        """None, or (kind, detail) if the caret stays away or a row shows other text. A picture that cannot
+        be read may only be an early one, without the last keys: it counts once no later one comes."""
         wrong = None
 
         def right():
@@ -120,15 +122,17 @@ class Screen:
 
         if self.role != "v1":
             try:
-                return None if self.editor.comes(right) else wrong
+                self.editor.comes(right)
             except TimeoutError as error:
                 return "busy", str(error)
-        end = time.monotonic() + WAIT_S
-        while not right():
-            if time.monotonic() > end:
-                return wrong
-            time.sleep(.02)
-        return None
+        else:
+            end = time.monotonic() + WAIT_S
+            while not right() and time.monotonic() < end:
+                time.sleep(.02)
+        if wrong is UNREAD:
+            return None
+        self.read += wrong is None
+        return wrong
 
     def _cells(self, text, start, most, tab):
         """The characters of a line, one a cell: " " for a tab's cells; None from the first
@@ -146,21 +150,25 @@ class Screen:
     def _rows(self, picture, box, state, wraps, tab):
         letters = self.letters.get(self.role)
         if letters is None or box[3] > letters.height + 2 or box[3] < letters.height - 4:
-            return None     # not calibrated for this font size
+            return UNREAD       # not calibrated for this font size
         x, y, w, h = box[0], box[1], letters.width, letters.height
         text, start = state.text, line_start(state.text, state.caret)
         column = column_of(text, start, state.caret, tab)
-        left = None if column is None else x - column * w
+        if column is None:
+            return UNREAD       # a character of unknown width before the caret
+        left = x - column * w
         digits = max(1, len(str(text.count(b"\n") + 1)))
         if self.role == "v2":
             self.digits = max(self.digits, digits)
             digits = self.digits - 2
-        if left != letters.x + (digits - 1) * w:
-            return None     # scrolled sideways, or a character of unknown width
-        self.read += 1
+        hidden, rest = divmod(letters.x + (digits - 1) * w - left, w)    # cells scrolled away on the left
+        if wraps and hidden:
+            return UNREAD       # the caret is in a later row of its line
+        if rest or hidden < 0:
+            return "caret-place", f"the caret is at x={x}, which is no place for column {column + 1}"
         across = (picture.shape[1] - RIGHT[self.role] - left) // w
         if wraps and line_end(text, start) - start > across - 2:
-            return None
+            return UNREAD
         rows = [(y, start)]
         if not wraps:
             above, at = y - h, start
@@ -182,7 +190,7 @@ class Screen:
             line = self._cells(text, at, across, tab)
             known = line[:-1] if line and line[-1] is None else line + [" "] * (across - len(line))
             for i, char in enumerate(known):
-                if (top, i) != (y, column):
+                if i >= hidden and (top, i) != (y, column):
                     wanted.append(letters.index[char])
                     cells.append(picture[top:top + h, left + i * w:left + (i + 1) * w])
                     places.append((top, i, char, at))
