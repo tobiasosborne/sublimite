@@ -28,7 +28,6 @@
 
 typedef struct client {
     char dir[256];
-    char journal[300];
     pid_t child;
     int fd;
     uint64_t id;
@@ -58,7 +57,6 @@ static inline void client_paths(client *c, const char *name)
     CHECK(snprintf(c->dir, sizeof c->dir, "%s/build/app-tests/%ld-%u-%s", cwd, (long)getpid(), serial++, name) <
           (int)sizeof c->dir);
     CHECK(mkdir(c->dir, 0700) == 0);
-    (void)snprintf(c->journal, sizeof c->journal, "%s/session.journal", c->dir);
 }
 
 static inline const char *client_file(const client *c, const char *name)
@@ -80,7 +78,7 @@ static inline void client_start(client *c)
     CHECK(c->child >= 0);
     if (c->child == 0) {
         close(pair[0]);
-        int code = app_headless(pair[1], c->journal);
+        int code = app_headless(pair[1]);
         (void)fflush(NULL);
         /* exit, so that the leak checker reports on the child too */
         exit(code);
@@ -267,7 +265,7 @@ static inline void refused_at(client *c, uint64_t id, const char *origin, const 
                               int line)
 {
     const reply *r = hear_at(c, id, "REFUSED", file, line);
-    if (r->count == 6 && !strcmp(r->field[2], origin) && !strcmp(r->field[3], code)) return;
+    if (r->count == 5 && !strcmp(r->field[2], origin) && !strcmp(r->field[3], code)) return;
     (void)fprintf(stderr, "%s:%d: want %s/%s, got %s/%s\n", file, line, origin, code, r->field[2], r->field[3]);
     exit(1);
 }
@@ -286,22 +284,10 @@ static inline int client_wait(client *c)
     return WIFEXITED(status) ? WEXITSTATUS(status) : 1000 + WTERMSIG(status);
 }
 
-static inline void client_kill(client *c)
-{
-    CHECK(kill(c->child, SIGKILL) == 0);
-    CHECK(client_wait(c) == 1000 + SIGKILL);
-}
-
 static inline void client_quit(client *c)
 {
     (void)hear(c, ask(c, "QUIT"), "CLOSED_SESSION");
     CHECK(client_wait(c) == 0);
-}
-
-static inline void client_restart(client *c)
-{
-    client_kill(c);
-    client_start(c);
 }
 
 /* ---- questions ---- */
@@ -332,8 +318,8 @@ static inline void read_is_at(client *c, uint64_t owner, const void *p, size_t n
 #define text_is(c, owner, s) read_is_at(c, owner, s, strlen(s), __FILE__, __LINE__)
 
 /* STATUS fields after the kind, by position. */
-enum { ST_ENTRY = 2, ST_EDIT, ST_SAVE, ST_CLOSING, ST_CURRENT, ST_SAVED, ST_DIRTY, ST_REQUEST, ST_OUTCOME,
-       ST_JOURNAL, ST_ORIGIN, ST_ERROR, ST_NATIVE, ST_COUNT };
+enum { ST_ENTRY = 2, ST_SAVE, ST_CURRENT, ST_SAVED, ST_DIRTY, ST_OUTCOME, ST_ORIGIN, ST_ERROR,
+       ST_NATIVE, ST_COUNT };
 static inline const reply *status(client *c, uint64_t owner)
 {
     const reply *r = hear(c, ask(c, "STATUS %u", owner), "STATE");

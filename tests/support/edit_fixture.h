@@ -3,9 +3,9 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "edit/edit.h"
-#include "edit_journal.h"
 
 #define ECHECK(expr) do { if (!(expr)) { \
     fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #expr); \
@@ -16,91 +16,62 @@ typedef struct edit_fixture {
     piece_reserve *reserve;
     piece_tree *tree;
     edit_buffer *edit;
-    journal *j;
 } edit_fixture;
 
-/* One editor owner and a distinct peer ID for interleaving tests. */
-enum { EDIT_TEST_OWNER = 1, EDIT_TEST_PEER = 2 };
-
-static inline void ef_open_as(edit_fixture *f, uint64_t owner, const uint8_t *s, size_t n,
-                              size_t cap, journal *j)
+static inline void ef_open(edit_fixture *f, const void *s, size_t n, size_t cap)
 {
-    f->j = j;
     ECHECK(piece_reserve_create(&f->reserve) == PIECE_OK);
     ECHECK(piece_open_copy(f->reserve, s, n, &f->tree) == PIECE_OK);
-    edit_options options = {.tree = f->tree, .journal = j, .buffer_id = owner,
-                           .history_cap_bytes = cap, .current_id = 1, .saved_id = 1};
-    ECHECK(edit_create(&f->edit, &options) == EDIT_OK);
+    ECHECK(edit_create(&f->edit, f->tree, cap, NULL) == EDIT_OK);
 }
 
-static inline void ef_open(edit_fixture *f, const uint8_t *s, size_t n, size_t cap, journal *j)
-{
-    ef_open_as(f, EDIT_TEST_OWNER, s, n, cap, j);
-}
-
-/* Everything but the journal. */
-static inline void ef_release(edit_fixture *f)
+static inline void ef_close(edit_fixture *f)
 {
     edit_destroy(f->edit);
     piece_reserve_destroy(f->reserve);
 }
 
-static inline void ef_close(edit_fixture *f)
-{
-    ef_release(f);
-    ej_destroy(f->j);
-}
-
-/* A mapped ORIGINAL. The last two members serve a validator that stops
- * trusting the file after a number of accepted frames. */
+/* A mapped ORIGINAL. */
 typedef struct edit_map {
     os_file file;
     os_map map;
     os_fault_id fault;
     piece_backing backing;
     size_t owners;
-    journal *j;
-    size_t refuse_after_frames;
 } edit_map;
 
 static inline void em_acquire(void *ctx) { ((edit_map *)ctx)->owners++; }
 static inline void em_release(void *ctx) { ((edit_map *)ctx)->owners--; }
 
-static inline void em_map(edit_map *m, const uint8_t *bytes, size_t len)
+static inline void em_map_sparse(edit_map *m, const void *bytes, size_t len, size_t total)
 {
-    *m = (edit_map){.refuse_after_frames = SIZE_MAX};
+    *m = (edit_map){0};
     os_dir dir;
     ECHECK(os_dir_open(&dir, "build") == OS_OK);
     ECHECK(os_file_open_anon(&m->file, &dir) == OS_OK);
     os_dir_close(&dir);
     size_t done;
     ECHECK(os_file_write(&m->file, bytes, len, &done) == OS_OK && done == len);
-    ECHECK(os_map_file(&m->map, &m->file, 0, len) == OS_OK);
+    if (total != len) ECHECK(os_file_set_size(&m->file, total) == OS_OK);
+    ECHECK(os_map_file(&m->map, &m->file, 0, total) == OS_OK);
     ECHECK(os_fault_register(&m->map, &m->fault) == OS_OK);
-    m->backing = (piece_backing){m->map.addr, len, m->fault, m, em_acquire, em_release};
+    m->backing = (piece_backing){m->map.addr, total, m->fault, m, em_acquire, em_release};
 }
 
-static inline void em_edit(edit_fixture *f, edit_map *m, uint64_t generation, journal *j,
-                           piece_validate_fn validate)
+static inline void em_map(edit_map *m, const void *bytes, size_t len)
 {
-    f->j = m->j = j;
+    em_map_sparse(m, bytes, len, len);
+}
+
+static inline void em_edit(edit_fixture *f, edit_map *m, piece_validate_fn validate)
+{
     ECHECK(piece_reserve_create(&f->reserve) == PIECE_OK);
     ECHECK(piece_open_mapped(f->reserve, &m->backing, &f->tree) == PIECE_OK);
-    edit_options o = {.tree = f->tree, .journal = j, .buffer_id = EDIT_TEST_OWNER,
-                      .history_cap_bytes = undo_default_cap_bytes(), .validate = validate,
-                      .ctx = m, .current_id = 1, .saved_id = 1, .original_generation = generation};
-    ECHECK(edit_create(&f->edit, &o) == EDIT_OK);
-}
-
-static inline void em_open(edit_fixture *f, edit_map *m, const uint8_t *bytes, size_t len,
-                           uint64_t generation, journal *j, piece_validate_fn validate)
-{
-    em_map(m, bytes, len);
-    em_edit(f, m, generation, j, validate);
+    ECHECK(edit_create(&f->edit, f->tree, undo_default_cap_bytes(), validate) == EDIT_OK);
 }
 
 /* After the buffer has gone. */
-static inline void em_close(edit_map *m)
+static inline void em_unmap(edit_map *m)
 {
     ECHECK(m->owners == 0);
     os_fault_retire(m->fault);
@@ -108,30 +79,45 @@ static inline void em_close(edit_map *m)
     os_file_close(&m->file);
 }
 
-static inline edit_result ef_finish(edit_buffer *b, edit_result r)
+/* The commands, where they must succeed and change the text. The change
+ * describes the text that can then be read. */
+static inline edit_change ef_done(const edit_buffer *b, edit_result r, edit_change c)
 {
-    while (r == EDIT_MORE) r = edit_continue(b, OS_DEADLINE_NEVER);
-    return r;
+    edit_boundary at = edit_read(b);
+    uint64_t length = piece_length(piece_snapshot_view(at.snapshot));
+    ECHECK(r == EDIT_OK && c.revision && c.revision == at.revision);
+    ECHECK(c.off <= length && c.new_len <= length - c.off);
+    ECHECK(at.selection.active.cursor <= length && at.selection.active.anchor <= length);
+    return c;
 }
 
-static inline edit_change ef_submit(edit_buffer *b)
+static inline edit_change ef_key(edit_buffer *b, edit_kind kind, edit_splice s, uint64_t when)
 {
-    /* The headless fixture adopts the eligible snapshot before delivering
-     * the reply and consuming the change. */
-    edit_boundary published;
-    ECHECK(edit_read(b, &published) == EDIT_READY);
-    uint64_t length = piece_length(piece_snapshot_view(published.snapshot));
-    ECHECK(published.selection.active.cursor <= length);
-    edit_change change;
-    ECHECK(edit_take_change(b, &change) && change.revision == published.revision);
-    return change;
+    edit_change c;
+    edit_result r = edit_replace(b, kind, s, when, &c);
+    return ef_done(b, r, c);
 }
 
-static inline void ef_text(const edit_buffer *b, const uint8_t *s, size_t n)
+static inline edit_change ef_plan(edit_buffer *b, const edit_splice *s, size_t n, edit_selection after)
 {
-    edit_boundary published;
-    edit_read(b, &published);
-    const piece_view *view = piece_snapshot_view(published.snapshot);
+    edit_change c;
+    edit_result r = edit_apply_plan(b, s, n, after, &c);
+    return ef_done(b, r, c);
+}
+
+static inline edit_change ef_replay(edit_buffer *b, undo_replay_direction direction)
+{
+    edit_change c;
+    edit_result r = edit_replay(b, direction, &c);
+    return ef_done(b, r, c);
+}
+static inline edit_change ef_undo(edit_buffer *b) { return ef_replay(b, UNDO_REPLAY_UNDO); }
+static inline edit_change ef_redo(edit_buffer *b) { return ef_replay(b, UNDO_REPLAY_REDO); }
+
+static inline void ef_text(const edit_buffer *b, const void *want, size_t n)
+{
+    const uint8_t *s = want;
+    const piece_view *view = piece_snapshot_view(edit_read(b).snapshot);
     ECHECK(piece_length(view) == n);
     piece_iter it;
     piece_iter_init(&it, view, 0);
@@ -139,8 +125,7 @@ static inline void ef_text(const edit_buffer *b, const uint8_t *s, size_t n)
     const uint8_t *p;
     size_t k;
     while ((k = piece_iter_next(&it, &p)) != 0) {
-        ECHECK(k <= n - seen);
-        for (size_t i = 0; i < k; i++) ECHECK(p[i] == s[seen + i]);
+        ECHECK(k <= n - seen && memcmp(p, s + seen, k) == 0);
         seen += k;
     }
     ECHECK(seen == n);

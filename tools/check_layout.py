@@ -11,8 +11,7 @@ from check_dag import ROOT
 
 
 # Recognize the threaded suites named in docs/PLAN_V2.md §5 even when nested.
-THREADED = ('work', 'piece', 'journal', 'savectl', 'font_async', 'hl',
-            'find_session', 'app_session')
+THREADED = ('work', 'piece', 'font_async', 'hl', 'find_session', 'app_session')
 TSAN_NAMES = {f'{name}_test.c' for name in THREADED}
 
 

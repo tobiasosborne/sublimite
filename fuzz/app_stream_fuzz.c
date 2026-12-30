@@ -75,8 +75,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
             app_reply q;
             app_reply_begin(&q, r.id, app_verb_name(r.verb));
             for (int i = 0; i < numbers[r.verb]; i++) app_reply_u64(&q, r.num[i]);
-            if (r.verb == APP_OPEN || r.verb == APP_SAVE_AS || r.verb == APP_TYPE ||
-                r.verb == APP_REPLACE)
+            if (r.verb == APP_OPEN || r.verb == APP_TYPE || r.verb == APP_REPLACE)
                 app_reply_bytes(&q, r.bytes, r.len);
             ASSERT(app_reply_size(&q) == used);
             uint8_t *wire = malloc(used);
