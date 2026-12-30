@@ -41,8 +41,10 @@ BY_HAND = {             # scenario: why it is not in the lane
 # The longest, 60 to 23 s (M, load 12).
 FIRST = ["again_changed", "start_resize", "tiny_saving", "news", "withdrawn", "full_disk", "double_save"]
 JOB_S = 600             # (E) ten times the longest job
-READ = 1 / 5            # (E) of the pictures judged, the share whose rows were read; 38 % (M, 200 sessions).
-                        # Far fewer mean that the pixel check no longer finds the text.
+READ = 4 / 5            # (G) of the pictures judged, the share whose rows were read. The sessions are fixed, and so is
+                        # the number: 192 of 229 (M, 3 runs at load 3 to 9). The other 37 hold a character of unknown
+                        # width before the caret, or a wrapped line. If one of the three processes of sessions learns
+                        # no letters, 96, 115 or 173 are left, and all are fewer than four fifths, 184.
 
 
 # -- judging --------------------------------------------------------------------------------------
