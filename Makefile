@@ -175,13 +175,13 @@ endif
 
 $(B)/rel/tests/%: $(B)/rel/tests/%.o $(call libs_desc,rel)
 	@mkdir -p $(@D)
-	$(CC_RELEASE) $(REL_F) -pthread $< $(filter %_test_hooks.o %/edit_journal.o,$^) $(LDFLAGS_$*) $(call libs_desc,rel) $(LDLIBS) -o $@
+	$(CC_RELEASE) $(REL_F) -pthread $< $(filter %_test_hooks.o,$^) $(LDFLAGS_$*) $(call libs_desc,rel) $(LDLIBS) -o $@
 $(B)/san/tests/%: $(B)/san/tests/%.o $(call libs_desc,san)
 	@mkdir -p $(@D)
-	$(CC_SAN) $(SAN_F) -pthread $< $(filter %_test_hooks.o %/edit_journal.o,$^) $(LDFLAGS_$*) $(call libs_desc,san) $(LDLIBS) -o $@
+	$(CC_SAN) $(SAN_F) -pthread $< $(filter %_test_hooks.o,$^) $(LDFLAGS_$*) $(call libs_desc,san) $(LDLIBS) -o $@
 $(B)/tsan/tests/%: $(B)/tsan/tests/%.o $(call libs_desc,tsan)
 	@mkdir -p $(@D)
-	$(CC_SAN) $(TSAN_F) -pthread $< $(filter %_test_hooks.o %/edit_journal.o,$^) $(LDFLAGS_$*) $(call libs_desc,tsan) $(LDLIBS) -o $@
+	$(CC_SAN) $(TSAN_F) -pthread $< $(filter %_test_hooks.o,$^) $(LDFLAGS_$*) $(call libs_desc,tsan) $(LDLIBS) -o $@
 # Work initialization faults are injected at the OS boundary in this suite.
 WORK_TEST_WRAPS := os_wake_init os_mutex_init os_mutex_destroy os_mutex_lock \
                    os_cond_init os_cond_destroy \
@@ -223,30 +223,6 @@ $(foreach c,rel san tsan,$(foreach t,piece_test piece_shape_test,$(eval $(B)/$(c
 $(foreach c,rel san tsan,$(foreach t,find_test find_cancel_test,$(eval $(B)/$(c)/tests/$(t): $(B)/$(c)/src/find/find_test_hooks.o)))
 LDFLAGS_find_cancel_test := -Wl,--wrap=work_should_stop,--wrap=piece_iter_init,--wrap=piece_iter_next
 LDFLAGS_find_fault_test := -Wl,--wrap=os_fault_poll,--wrap=piece_iter_next
-# journal codec (L2-2a): CRC32C hardware/portable selection is forced in the
-# suite through the base CPU predicate (no env switch, harvest 2.3).
-LDFLAGS_journal_codec_test := -Wl,--wrap=base_cpu_has_sse42
-# journal writer (v2-0fv.28): torn and slow writes, failed barriers, another
-# inode, a faulted source and a full pool are injected at the module seams.
-LDFLAGS_journal_ledger_test := -Wl,--wrap=os_file_pwrite_once,--wrap=os_file_sync_data,--wrap=work_submit,--wrap=base_pool_init
-LDFLAGS_journal_test := -Wl,--wrap=os_file_pwrite_once,--wrap=os_file_sync_data,--wrap=os_file_stat,--wrap=os_fault_poll,--wrap=work_submit,--wrap=base_pool_init
-# journal kills (v2-0fv.29) and the save order (v2-0fv.25): every disk step is
-# a place to die.
-LDFLAGS_journal_kill_test := -Wl,--wrap=os_file_write,--wrap=os_file_pwrite_once,--wrap=os_file_pwrite,--wrap=os_file_set_size,--wrap=os_rename_at,--wrap=os_file_sync,--wrap=os_dir_sync,--wrap=os_file_sync_data
-LDFLAGS_journal_save_test := $(LDFLAGS_journal_kill_test)
-# journal image switches (v2-0fv.30): each disk step, reservation and submission
-# of a switch can be refused, and a rename can lie.
-LDFLAGS_journal_rotate_test := -Wl,--wrap=os_file_pwrite,--wrap=os_file_pwrite_once,--wrap=os_file_pread,--wrap=os_file_sync,--wrap=os_file_sync_data,--wrap=os_dir_sync,--wrap=os_rename_at,--wrap=os_stat_at,--wrap=base_arena_init,--wrap=work_submit
-# its landing review: findings by hand, and random sessions with kills and
-# lost machines.
-LDFLAGS_journal_rotate_review_test := -Wl,--wrap=os_dir_sync
-LDFLAGS_journal_storm_test := -Wl,--wrap=os_file_pwrite,--wrap=os_file_pwrite_once,--wrap=os_file_pread,--wrap=os_file_sync,--wrap=os_file_sync_data,--wrap=os_file_set_size,--wrap=os_dir_sync,--wrap=os_rename_at,--wrap=os_stat_at,--wrap=os_file_open_at,--wrap=work_submit
-# journal recovery (v2-0fv.29): refused disk steps and reservations, a full
-# pool, and a source replaced between its proof and its use.
-LDFLAGS_journal_recover_model_test := -Wl,--wrap=os_file_sync,--wrap=os_dir_sync
-$(B)/fuzz/journal_recover_fuzz: private LDLIBS += -Wl,--wrap=os_file_sync,--wrap=os_dir_sync
-LDFLAGS_journal_recover_test := -Wl,--wrap=os_file_pread,--wrap=os_file_pwrite,--wrap=os_file_sync,--wrap=os_dir_sync,--wrap=os_file_set_size,--wrap=os_rename_at,--wrap=base_arena_init,--wrap=work_submit,--wrap=file_open_begin,--wrap=file_close_finish,--wrap=journal_recovery_fetch
-$(B)/fuzz/journal_writer_fuzz: private LDLIBS += -Wl,--wrap=os_file_pwrite_once,--wrap=os_file_sync_data,--wrap=work_submit
 # Render probes inspect the real owner slot and retained scene.
 render_hooks = $(B)/$(1)/src/render/render_test_hooks.o $(B)/$(1)/src/render/render_null_test_hooks.o
 $(foreach c,rel san tsan,$(eval $(B)/$(c)/tests/render_test: $(call render_hooks,$(c))))
@@ -256,48 +232,19 @@ $(foreach c,san tsan fuzz,$(eval $(B)/$(c)/src/render/render.o $(B)/$(c)/src/ren
 # os seam; the six save step hooks link from the FILE_TEST_HOOKS variant.
 LDFLAGS_file_test := -Wl,--wrap=os_file_sync,--wrap=os_dir_sync,--wrap=os_fault_register,--wrap=os_rename_at,--wrap=os_fault_poll,--wrap=os_fault_retire,--wrap=os_unmap,--wrap=os_stat_at,--wrap=os_file_pread,--wrap=openat
 $(foreach c,rel san tsan,$(eval $(B)/$(c)/tests/file_test: $(B)/$(c)/src/file/file_test_hooks.o))
-# savectl (v2-0fv.32): faults at the os and work seams and the file step hooks.
-# Its flat journal double must come ahead of the archives, so it is built as a
-# hooks object, which the link rules place there. savectl_writer_test runs the
-# same scenarios on the landed writer.
-SAVECTL_WRAPS := -Wl,--wrap=os_file_write,--wrap=os_dir_sync,--wrap=os_file_sync,--wrap=os_stat_path,--wrap=os_rename_at,--wrap=os_file_pread,--wrap=work_submit,--wrap=os_vm_reserve
-savectl_double = $(B)/$(1)/tests/support/savectl_journal_double_test_hooks.o $(B)/$(1)/src/file/file_test_hooks.o
-$(foreach c,rel san tsan,$(eval $(B)/$(c)/tests/savectl_test: $(call savectl_double,$(c))))
-$(foreach c,rel san tsan,$(eval $(B)/$(c)/tests/savectl_writer_test: $(B)/$(c)/src/file/file_test_hooks.o))
-$(B)/rel/tests/law2_savectl_test: $(B)/rel/src/file/file_test_hooks.o
-$(B)/fuzz/savectl_fuzz: $(call savectl_double,fuzz)
-LDFLAGS_savectl_test := $(SAVECTL_WRAPS)
-LDFLAGS_savectl_writer_test := $(SAVECTL_WRAPS),--wrap=os_file_pwrite_once,--wrap=os_file_sync_data
-LDFLAGS_law2_savectl_test := $(LDFLAGS_savectl_writer_test)
-$(B)/fuzz/savectl_fuzz: private LDLIBS += $(SAVECTL_WRAPS)
 # Undo (v2-0fv.8) runs on the real tree (v2-0fv.17). Its suite observes the
 # span/count arrays offered to the batch planner and can refuse a replay step;
 # it shares piece_harness.h, so it links the piece hooks object too.
 LDFLAGS_undo_test := -Wl,--wrap=os_vm_reserve,--wrap=os_vm_release,--wrap=os_fault_poll,--wrap=piece_replace_spans,--wrap=piece_replace,--wrap=piece_span_nl_join
 $(foreach c,rel san tsan,$(eval $(B)/$(c)/tests/undo_test: $(B)/$(c)/src/piece/piece_test_hooks.o))
-# EDIT-CORE links the flat runtime only into its suites and benchmark.
-EDIT_TEST_WRAPS := os_vm_reserve piece_snapshot_take piece_reclaim piece_lines_resolve piece_replenish undo_maintain \
-                   journal_command_abort piece_snapshot_release undo_abort os_vm_release
+# edit: refused memory, refused snapshots and the order of maintenance.
+EDIT_TEST_WRAPS := os_vm_reserve os_vm_release piece_snapshot_take piece_snapshot_release piece_reclaim \
+                   piece_lines_resolve piece_replenish undo_maintain undo_abort
 LDFLAGS_edit_test := $(foreach s,$(EDIT_TEST_WRAPS),-Wl,--wrap=$(s))
-$(foreach c,rel san tsan,$(eval $(B)/$(c)/tests/edit_test: $(B)/$(c)/tests/support/edit_journal.o $(B)/$(c)/src/piece/piece_test_hooks.o $(B)/$(c)/src/edit/edit_test_hooks.o))
-# The double beside the writer: edit's calls are wrapped and made on both.
-EDIT_DOUBLE_WRAPS := journal_state journal_range_allowed journal_request_result journal_request_release \
-                     $(addprefix journal_command_,begin payload member abort final) os_file_pwrite_once os_file_sync_data
-LDFLAGS_edit_double_test := $(foreach s,$(EDIT_DOUBLE_WRAPS),-Wl,--wrap=$(s))
-$(foreach c,rel san tsan,$(eval $(B)/$(c)/tests/edit_double_test: $(B)/$(c)/tests/support/edit_journal_test_hooks.o))
-# The unit suite again, on the writer: edit_real_test.c answers the double's
-# interface, the cases are edit_test's own object.
-EDIT_REAL_WRAPS := $(EDIT_TEST_WRAPS) journal_state journal_request_release \
-                   $(addprefix journal_command_,begin member final) os_file_pwrite_once os_file_sync_data
-LDFLAGS_edit_real_test = $(filter %/tests/edit_test.o,$^) $(foreach s,$(EDIT_REAL_WRAPS),-Wl,--wrap=$(s))
-$(foreach c,rel san tsan,$(eval $(B)/$(c)/tests/edit_real_test: $(B)/$(c)/tests/edit_test.o $(B)/$(c)/src/piece/piece_test_hooks.o $(B)/$(c)/src/edit/edit_test_hooks.o))
-LDFLAGS_edit_integration_test := -Wl,--wrap=os_file_pwrite_once,--wrap=file_backing_validate
+$(foreach c,rel san tsan,$(eval $(B)/$(c)/tests/edit_test: $(B)/$(c)/src/piece/piece_test_hooks.o $(B)/$(c)/src/edit/edit_test_hooks.o))
 $(foreach c,rel san tsan,$(eval $(B)/$(c)/tests/edit_integration_test: $(B)/$(c)/src/piece/piece_test_hooks.o))
-LDFLAGS_edit_savectl_test := -Wl,--wrap=os_file_pwrite_once,--wrap=os_file_sync,--wrap=os_file_sync_data,--wrap=os_dir_sync,--wrap=os_rename_at,--wrap=work_submit
-LDFLAGS_edit_kill_test := -Wl,--wrap=os_file_pwrite_once,--wrap=os_file_sync,--wrap=os_dir_sync
-# Law 2 runs on the writer itself.
-LDFLAGS_law2_edit_test := $(foreach s,os_vm_reserve os_file_pwrite_once journal_command_begin journal_command_abort,-Wl,--wrap=$(s))
-$(B)/fuzz/edit_fuzz: $(B)/fuzz/tests/support/edit_journal.o
+LDFLAGS_law2_edit_test := -Wl,--wrap=os_vm_reserve
+$(B)/fuzz/edit_fuzz: private LDLIBS += -Wl,--wrap=os_vm_reserve
 $(B)/rel/bench/edit_bench: $(B)/rel/bench/edit_bench.o $(call libs_of,rel,L2 L1 L0)
 	$(CC_RELEASE) $(REL_F) -pthread $^ $(LDLIBS) -o $@
 
@@ -305,7 +252,7 @@ $(B)/rel/bench/edit_bench: $(B)/rel/bench/edit_bench.o $(call libs_of,rel,L2 L1 
 # tests/support/app_script.h. No archive holds any of them.
 APP_TEST_SUITES := app_test law2_app_test
 APP_TEST_OBJS := tests/support/app_faults.o
-APP_TEST_WRAPS := app_step os_file_sync_data os_file_pwrite_once os_path_canonical file_open_begin
+APP_TEST_WRAPS := app_step os_path_canonical file_open_begin file_save_write os_rename_at os_dir_sync
 APP_TEST_LDFLAGS = $(foreach o,$(APP_TEST_OBJS),$(filter %/$(o),$^)) $(foreach s,$(APP_TEST_WRAPS),-Wl,--wrap=$(s))
 $(foreach t,$(APP_TEST_SUITES),$(eval LDFLAGS_$(t) = $$(APP_TEST_LDFLAGS)))
 $(foreach c,rel san tsan,$(foreach t,$(APP_TEST_SUITES),$(eval $(B)/$(c)/tests/$(t): $(addprefix $(B)/$(c)/,$(APP_TEST_OBJS)))))
@@ -352,7 +299,7 @@ OS_WATCH_FUZZ_WRAPS := read inotify_add_watch inotify_rm_watch
 $(B)/fuzz/os_watch_fuzz: private LDLIBS += $(foreach s,$(OS_WATCH_FUZZ_WRAPS),-Wl,--wrap=$(s))
 $(B)/fuzz/%_fuzz: $(B)/fuzz/fuzz/%_fuzz.o $(call libs_desc,fuzz)
 	@mkdir -p $(@D)
-	$(CC_SAN) $(CLANG_GCC) -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=undefined -pthread $< $(filter %_test_hooks.o %/edit_journal.o,$^) $(call libs_desc,fuzz) $(LDLIBS) -o $@
+	$(CC_SAN) $(CLANG_GCC) -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=undefined -pthread $< $(filter %_test_hooks.o,$^) $(call libs_desc,fuzz) $(LDLIBS) -o $@
 
 $(B)/rel/bench/base_bench: $(B)/rel/bench/base_bench.o $(call lib_of,rel,L0)
 	$(CC_RELEASE) $(REL_F) -pthread $^ $(LDLIBS) -o $@
@@ -387,14 +334,8 @@ $(B)/rel/bench/undo_bench: $(B)/rel/bench/undo_bench.o $(call libs_of,rel,L1 L0)
 $(B)/rel/bench/file_bench: $(B)/rel/bench/file_bench.o $(call libs_of,rel,L2 L1 L0)
 	$(CC_RELEASE) $(REL_F) -pthread $^ $(LDLIBS) -o $@
 
-$(B)/rel/bench/journal_bench: $(B)/rel/bench/journal_bench.o $(call libs_of,rel,L2 L1 L0)
-	$(CC_RELEASE) $(REL_F) -pthread $^ $(LDLIBS) -o $@
 
-$(B)/rel/bench/savectl_bench: $(B)/rel/bench/savectl_bench.o $(B)/rel/src/file/file_test_hooks.o $(call libs_of,rel,L2 L1 L0)
-	$(CC_RELEASE) $(REL_F) -pthread $^ $(LDFLAGS_savectl_writer_test) $(LDLIBS) -o $@
 
-$(B)/rel/bench/journal_recover_bench: $(B)/rel/bench/journal_recover_bench.o $(call libs_of,rel,L2 L1 L0)
-	$(CC_RELEASE) $(REL_F) -pthread $^ $(LDLIBS) -o $@
 
 $(B)/rel/bench/render_bench: $(B)/rel/bench/render_bench.o $(call libs_of,rel,L3 L2 L1 L0)
 	$(CC_RELEASE) $(REL_F) -pthread $^ $(LDLIBS) -o $@

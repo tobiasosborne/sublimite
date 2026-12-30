@@ -6,9 +6,9 @@
 
 #include "app/app.h"
 
-/* (G) Largest frame payload either way, the journal's record limit
- * (JOURNAL_MAX_RECORD_BYTES = 1 MiB), inherited: longer text goes in several
- * requests, longer reads in several READs. */
+/* (G) Largest frame payload either way, which sizes the buffers of a
+ * connection: longer text goes in several requests, longer reads in several
+ * READs. */
 #define APP_FRAME_MAX ((size_t)1 << 20)
 /* (P) Largest wire form: 7 digits of 1048576, ':' and ','. */
 #define APP_WIRE_MAX (APP_FRAME_MAX + 9u)
@@ -19,9 +19,8 @@
 
 typedef enum app_verb {
     APP_NEW = 0, APP_OPEN, APP_SWITCH, APP_CLOSE_DISCARD, APP_SELECT, APP_TYPE,
-    APP_DELETE, APP_REPLACE, APP_UNDO, APP_REDO, APP_SAVE, APP_SAVE_AS,
-    APP_KEEP, APP_RELOAD, APP_RESOLVE, APP_LIST, APP_STATUS, APP_READ,
-    APP_LINE_BEFORE, APP_LINE_START, APP_COMPACT, APP_QUIT, APP_VERB_COUNT
+    APP_DELETE, APP_REPLACE, APP_UNDO, APP_REDO, APP_SAVE, APP_LIST, APP_STATUS,
+    APP_READ, APP_LINE_BEFORE, APP_LINE_START, APP_QUIT, APP_VERB_COUNT
 } app_verb;
 
 /* One decoded request. bytes borrows the input. */
@@ -45,7 +44,7 @@ app_decode app_stream_decode(const unsigned char *in, size_t n, uint64_t last_id
                              app_request *out, size_t *consumed, app_err *why);
 
 /* A reply under construction. Text and bytes are borrowed until encode. */
-#define APP_REPLY_FIELDS 16u   /* (P) STATE, the widest reply, has 15 */
+#define APP_REPLY_FIELDS 11u   /* (P) STATE, the widest reply */
 typedef struct app_reply {
     struct { const void *p; size_t n; } field[APP_REPLY_FIELDS];
     char digits[APP_REPLY_FIELDS][20];   /* (P) 2^64 - 1 has 20 digits */
@@ -56,8 +55,7 @@ void app_reply_begin(app_reply *r, uint64_t id, const char *kind);
 void app_reply_u64(app_reply *r, uint64_t value);
 void app_reply_text(app_reply *r, const char *text);
 void app_reply_bytes(app_reply *r, const void *bytes, size_t n);
-/* Origin name, code name, native error and blocking owner; empty fields for
- * a missing native error or blocker. */
+/* Origin name, code name and native error; empty fields for what is missing. */
 void app_reply_diagnosis(app_reply *r, const app_diagnosis *why);
 /* The wire size, always known before any effect. */
 size_t app_reply_size(const app_reply *r);
