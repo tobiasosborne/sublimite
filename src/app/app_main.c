@@ -46,7 +46,6 @@ static int serve(app *a)
         app_step_result r = app_step(a);
         switch (r.step) {
         case APP_STEP_FAILED: return report("session", &r.why);
-        case APP_STEP_ABANDONED: return 0;
         case APP_STEP_DONE:
             app_destroy(a);
             os_waitset_close(&outer);
@@ -60,32 +59,12 @@ static int serve(app *a)
     }
 }
 
-int app_headless(int fd, const char *journal_path)
+int app_headless(int fd)
 {
     app *a = NULL;
-    app_result made = app_create(&a, fd, journal_path);
+    app_result made = app_create(&a, fd);
     if (made.status != APP_OK) return report("start", &made.why);
     return serve(a);
-}
-
-/* A name no other run has: the monotonic clock, made exclusive by the
- * creation of the file. */
-static os_err journal_name(char *out, size_t cap)
-{
-    static const char leaf[] = "/preview-", tail[] = ".journal";
-    os_err err = os_app_dir(OS_APP_DATA, out, cap);
-    if (err != OS_OK) return err;
-    size_t n = strlen(out);
-    char digit[20];     /* (P) ceil(log10(2^64)) */
-    size_t k = sizeof digit;
-    for (uint64_t t = os_now_ns(); t || k == sizeof digit; t /= 10u) digit[--k] = (char)('0' + t % 10u);
-    if (n + sizeof leaf + sizeof digit + sizeof tail > cap) return OS_E_NAMETOOLONG;
-    memcpy(out + n, leaf, sizeof leaf - 1u);
-    n += sizeof leaf - 1u;
-    memcpy(out + n, digit + k, sizeof digit - k);
-    n += sizeof digit - k;
-    memcpy(out + n, tail, sizeof tail);
-    return OS_OK;
 }
 
 static bool number(const char *text, bool fraction, double *out)
@@ -163,7 +142,6 @@ static int measured(const char *path, const app_measure *m)
 int app_main(int argc, char **argv)
 {
     app_arguments args;
-    char journal[OS_PATH_MAX];
     if (argc == 2 && !strcmp(argv[1], "--help")) {
         (void)usage();
         return 0;
@@ -171,16 +149,14 @@ int app_main(int argc, char **argv)
     if (!parse(argc, argv, &args)) return usage();
     if (args.window.path && strlen(args.window.path) >= OS_PATH_MAX)
         return report_os("file name", OS_E_NAMETOOLONG);
-    os_err err = journal_name(journal, sizeof journal);
-    if (err != OS_OK) return report_os("data directory", err);
-    if (args.headless_fd >= 0) return app_headless(args.headless_fd, journal);
+    if (args.headless_fd >= 0) return app_headless(args.headless_fd);
     app *a = NULL;
     app_measure measure = { 0 };
     if (args.trace) {
         if (trace_thread_register() < 0) return report_os("trace", OS_E_BUSY);
         args.window.measure = &measure;
     }
-    app_result made = app_create(&a, -1, journal);
+    app_result made = app_create(&a, -1);
     if (made.status == APP_OK) made = app_window_open(a, &args.window);
     if (made.status != APP_OK) return report("start", &made.why);
     int status = serve(a);

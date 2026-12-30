@@ -42,12 +42,10 @@ app_result app_save_request(app_buffer *b, unsigned consent)
 {
     app *a = b->a;
     app_save_job *j = &a->saving;
-    if (b->state != BUF_LIVE) return app_refuse_app(APP_ERR_CLOSING);
     if (!b->binding.path[0]) return app_refuse_app(APP_ERR_NOT_BOUND);
     if (j->b) return app_refuse_app(APP_ERR_BUSY);
     if (b->save != APP_SAVE_HELD) consent &= ~(unsigned)APP_CONSENT_REPLACE;
-    edit_boundary at;
-    edit_phase phase = edit_read(b->edit, &at);
+    edit_boundary at = edit_read(b->edit);
     *j = (app_save_job){ .b = b, .text = piece_snapshot_retain(at.snapshot),
                          .content_id = at.content_id, .consent = consent,
                          .expect = consent & APP_CONSENT_REPLACE ? b->found : b->binding.expectation };
@@ -57,10 +55,7 @@ app_result app_save_request(app_buffer *b, unsigned consent)
         *j = (app_save_job){ 0 };
         return app_refuse_app(APP_ERR_BUSY);
     }
-    /* An edit held by a broken journal keeps its boundary; the text saved is
-     * the published one before it, and undo then finds no saved mark. */
-    j->bookmarked = phase == EDIT_IDLE;
-    if (j->bookmarked) edit_save_boundary(b->edit, EDIT_SAVE_CAPTURED);
+    edit_save_boundary(b->edit, EDIT_SAVE_CAPTURED);
     b->save = APP_SAVE_RUNNING;
     b->save_why = app_why(APP_ORIGIN_NONE, 0);
     a->moved = true;
@@ -111,8 +106,7 @@ void app_save_service(app *a)
     if (!b || !work_handle_finished(a->pool, j->handle)) return;
     b->save = settle(b, j);
     b->saves_ended++;
-    if (j->bookmarked)
-        edit_save_boundary(b->edit, b->save == APP_SAVE_SAVED ? EDIT_SAVE_INSTALLED : EDIT_SAVE_RELEASED);
+    edit_save_boundary(b->edit, b->save == APP_SAVE_SAVED ? EDIT_SAVE_INSTALLED : EDIT_SAVE_RELEASED);
     piece_snapshot_release(j->text);
     *j = (app_save_job){ 0 };
     if (b->save == APP_SAVE_SAVED) app_send_owner(a, &b->save_call, "SAVED", b->owner);

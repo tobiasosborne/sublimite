@@ -126,9 +126,3 @@ bool base_cpu_has_avx2(void)
     os_once_run(&cpu_once, cpu_detect);
     return __builtin_cpu_supports("avx2") != 0;
 }
-
-bool base_cpu_has_sse42(void)
-{
-    os_once_run(&cpu_once, cpu_detect);
-    return __builtin_cpu_supports("sse4.2") != 0;
-}

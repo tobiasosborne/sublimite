@@ -19,7 +19,7 @@ L4  libui.a        viewport, layout, tabs, minimap, find_session/panel, fif,
  │
 L3  libgfx_plat.a  plat (X11, Wayland), render, raster, gl, font
  │
-L2  libpersist.a   file, journal, savectl, edit
+L2  libpersist.a   file, edit
  │
 L1  libtext.a      scan, utf8, indent, piece, undo, lineidx, find
  │

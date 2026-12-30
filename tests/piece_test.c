@@ -2109,7 +2109,7 @@ static void t_lines_mapped(void)
 }
 
 /* Undo with the records described before the delete keeps counted text
- * exact at once; without them (NULL, as journal replay) it heals by resolve. */
+ * exact at once; without them (NULL) it heals by resolve. */
 static void t_lines_carried(bool with_nl)
 {
     const char *tag = with_nl ? "carried counts" : "NULL counts";

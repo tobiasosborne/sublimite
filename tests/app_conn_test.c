@@ -108,7 +108,7 @@ static void slow_peer(void)
     unsigned char *big = malloc(text), *back = malloc(text + 64u);
     ASSERT(big && back);
     for (size_t i = 0; i < text; i++) big[i] = (unsigned char)(i * 7u);
-    app_call none = { 9, 0 };
+    app_call none = { 9, false };
     app_reply reply;
     app_reply_begin(&reply, 9, "BYTES");
     app_reply_bytes(&reply, big, text);

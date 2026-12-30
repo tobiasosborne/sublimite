@@ -22,9 +22,7 @@ INTRA_RULES = [
     "base < ipc",  # amended: docs/decisions/wave0-plan-amendments.md
     # L1 text
     "scan,utf8 < piece < undo,indent,find",
-    # L2 persist
-    "file < journal < savectl",
-    "journal < edit",
+    # L2 persist: file and edit are unrelated; neither may see the other.
     # L3 gfx_plat: x11 and wayland are unrelated; neither may see the other.
     "plat < x11,wayland",
     "x11,wayland < plat_factory",

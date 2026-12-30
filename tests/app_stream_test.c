@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "app/app_stream.h"
+#include "edit/edit.h"
 #include "os/os.h"
 #include "plat/plat.h"
 
@@ -182,9 +183,9 @@ static void replies(void)
     ASSERT(memcmp(out, want, sizeof want - 1u) == 0 && out[sizeof want - 1u] == 0xEE);
 
     app_reply_begin(&r, 0, "REFUSED");
-    app_diagnosis why = { APP_ORIGIN_APP, APP_ERR_OTHER_DEPENDENT, 0, 42 };
+    app_diagnosis why = { APP_ORIGIN_FILE, 3, OS_E_NOENT };
     app_reply_diagnosis(&r, &why);
-    static const char refused[] = "47:1:0,7:REFUSED,3:APP,15:OTHER_DEPENDENT,0:,2:42,,";
+    static const char refused[] = "45:1:0,7:REFUSED,4:FILE,10:ERR_NOTREG,7:E_NOENT,,";
     ASSERT(app_reply_size(&r) == sizeof refused - 1u);
     app_reply_encode(&r, out);
     ASSERT(memcmp(out, refused, sizeof refused - 1u) == 0);
@@ -198,11 +199,10 @@ static void names(void)
 {
     for (int v = 0; v < APP_VERB_COUNT; v++) ASSERT(app_verb_name((app_verb)v)[0]);
     for (int e = 0; e < APP_ERR_COUNT; e++) ASSERT(app_code_name(APP_ORIGIN_APP, e)[0]);
-    ASSERT(!strcmp(app_code_name(APP_ORIGIN_JOURNAL, 7), "IO"));
     ASSERT(!strcmp(app_code_name(APP_ORIGIN_PLAT, (int)PLAT_BUSY), "BUSY"));
     ASSERT(!strcmp(app_code_name(APP_ORIGIN_FILE, 3), "ERR_NOTREG"));
     ASSERT(!strcmp(app_code_name(APP_ORIGIN_OS, OS_E_NOENT), "E_NOENT"));
-    ASSERT(!strcmp(app_code_name(APP_ORIGIN_EDIT, 7), "SUSPENDED"));
+    ASSERT(!strcmp(app_code_name(APP_ORIGIN_EDIT, EDIT_CONFLICT), "CONFLICT"));
 }
 
 int main(void)

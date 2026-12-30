@@ -34,8 +34,8 @@
 _Static_assert(APP_TRAIL_CAP == 2u * HELD, "a held click follows the events before it");
 /* (G) New bindings one frame may ask for before its motion is given up. */
 #define FRAME_TRIES 3u
-/* (G) One layout or edit slice between two looks at the input: a quarter of
- * a 120 Hz frame (P: 8.3 ms). */
+/* (G) One layout slice between two looks at the input: a quarter of a 120 Hz
+ * frame (P: 8.3 ms). */
 #define SLICE_NS UINT64_C(2000000)
 /* (G) A closing window may wait this long for the X server, twice plat's
  * own limit; the process then ends without it. */
@@ -152,7 +152,6 @@ struct app_window {
     window_title titled;        /* what the window shows */
     bool lost;                  /* the last frame met a changed mapping */
     uint64_t seen_saves;        /* the buffer's saves_ended already told */
-    journal_condition seen_log;
     const char *message;        /* until the next command, or NULL */
     window_ask ask;
     uint64_t asks;              /* counts the questions */
@@ -266,21 +265,9 @@ static void say_why(app_window *w, const char *head, app_diagnosis why, const ch
 static const char *status_message(const app_window *w, const app_buffer *b)
 {
     if (w->message) return w->message;
-    if (journal_state(w->a->log) != JOURNAL_HEALTHY)
-        return "The crash journal cannot be written: typing is refused, saving still works";
     if (b->save == APP_SAVE_RUNNING) return "Saving";
     return NULL;
 }
-
-static void say_refused(app_window *w, app_diagnosis why)
-{
-    if (why.origin == APP_ORIGIN_JOURNAL || (why.origin == APP_ORIGIN_EDIT && why.code == EDIT_SUSPENDED))
-        say(w, "That change was not made: the crash journal cannot be written. Saving still works");
-    else
-        say_why(w, "That change was not made: ", why, "");
-}
-
-void app_window_refused(app_window *w, app_diagnosis why) { say_refused(w, why); }
 
 /* ---- opening ------------------------------------------------------------- */
 
@@ -472,7 +459,7 @@ app_result app_window_open(app *a, const app_window_options *options)
                                                    .u.repeat = { REPEAT_DELAY_MS, REPEAT_RATE_HZ } });
     (void)plat_window(w->plat, &(plat_window_cmd){ .op = PLAT_MAP });
     a->moved = true;
-    return app_buffers_open(a, options->path);
+    return options->path ? app_buffers_open(a, options->path) : app_buffers_new(a);
 }
 
 /* ---- the view ------------------------------------------------------------ */
@@ -508,8 +495,7 @@ static uint64_t followed(const app_window *w, const app_paint_hit *hit)
 void app_window_change(app_window *w, const app_buffer *b, const edit_change *c)
 {
     if (b != live(w) || b->owner != w->owner) return;
-    edit_boundary at;
-    edit_read(b->edit, &at);
+    edit_boundary at = edit_read(b->edit);
     app_trail_add(&w->trail, c, piece_snapshot_view(at.snapshot), at.revision + 1u);
     w->change = *c;
     w->change_from = c->revision;   /* text serials are revisions plus one */
@@ -557,8 +543,7 @@ static uint32_t digits(uint64_t n)
 static void adopt(app_window *w, app_buffer *b)
 {
     if (w->owner == b->owner) return;
-    edit_boundary at;
-    edit_read(b->edit, &at);
+    edit_boundary at = edit_read(b->edit);
     const piece_view *v = piece_snapshot_view(at.snapshot);
     const char *path = b->binding.path, *leaf = path[0] ? strrchr(path, '/') + 1 : "untitled";
     tabs_view unused;
@@ -577,8 +562,6 @@ static void adopt(app_window *w, app_buffer *b)
 }
 
 /* ---- commands ------------------------------------------------------------ */
-
-typedef enum window_run { RUN_DONE, RUN_AGAIN } window_run;   /* AGAIN: hold the event */
 
 static const char *absent(cmd_id id)
 {
@@ -617,27 +600,9 @@ static bool motion_of(cmd_id id, viewport_action *action)
     return false;
 }
 
-/* A grouped edit goes on in slices; what a slice leaves, the next turns do. */
-static window_run edited(app_window *w, app_buffer *b, app_result r)
+static void edited(app_window *w, app_result r)
 {
-    uint64_t until = os_now_ns() + SLICE_NS;
-    if (r.status == APP_WAIT) {
-        if (journal_state(w->a->log) == JOURNAL_HEALTHY) return RUN_AGAIN;
-        /* A record is torn and its repair may never come. */
-        say_refused(w, app_journal_why(w->a));
-        return RUN_DONE;
-    }
-    while (r.status == APP_OK && app_buffer_editing(b) && journal_state(w->a->log) == JOURNAL_HEALTHY &&
-           os_now_ns() < until)
-        r = app_buffer_continue(b);
-    if (r.status == APP_REFUSED) say_refused(w, r.why);
-    return RUN_DONE;
-}
-
-static window_run splice(app_window *w, app_buffer *b, const cmd_edit *e)
-{
-    edit_splice s = { .off = e->off, .remove = e->remove, .bytes = e->bytes, .length = e->length };
-    return edited(w, b, app_buffers_splice(b, &s, (edit_selection){ e->caret, e->mark }));
+    if (r.status != APP_OK) say_why(w, "That change was not made: ", r.why, "");
 }
 
 /* The text an editing key reads: a mapped original can change underneath. */
@@ -649,10 +614,9 @@ static bool readable(app_window *w, const piece_view *v)
     return false;
 }
 
-static window_run edit_key(app_window *w, app_buffer *b, const cmd *c, uint64_t walked, uint64_t t0)
+static void edit_key(app_window *w, app_buffer *b, const cmd *c, uint64_t walked, uint64_t t0)
 {
-    edit_boundary at;
-    edit_read(b->edit, &at);
+    edit_boundary at = edit_read(b->edit);
     const piece_view *v = piece_snapshot_view(at.snapshot);
     uint64_t caret = at.selection.active.cursor, mark = at.selection.active.anchor;
     uint64_t low = caret < mark ? caret : mark;
@@ -669,29 +633,30 @@ static window_run edit_key(app_window *w, app_buffer *b, const cmd *c, uint64_t 
     else if (c->id == CMD_BACKSPACE) e = cmd_backspace(&from);
     else if (c->id == CMD_DELETE) e = cmd_delete(&from);
     else e = cmd_word_delete(&from, walked);
-    if (!readable(w, v)) return RUN_DONE;
+    if (!readable(w, v)) return;
     switch (e.kind) {
-    case CMD_EDIT_NONE: return RUN_DONE;
+    case CMD_EDIT_NONE: return;
     case CMD_EDIT_TOO_LONG:
         say(w, "Too long a selection to indent in one step");
-        return RUN_DONE;
+        return;
     case CMD_EDIT_SPLICE: break;
     }
     /* The three kinds that join into one undo step while typed quickly. */
     if (c->id == CMD_INSERT && e.off == low && e.length == c->len)
-        return edited(w, b, app_buffers_type(b, e.bytes, e.length, t0));
-    if (c->id == CMD_BACKSPACE && caret == mark)
-        return edited(w, b, app_buffers_backspace(b, e.off, e.remove, t0));
-    if (c->id == CMD_DELETE && caret == mark)
-        return edited(w, b, app_buffers_delete(b, e.off, e.remove, t0));
-    return splice(w, b, &e);
+        edited(w, app_buffers_type(b, e.bytes, e.length, t0));
+    else if (c->id == CMD_BACKSPACE && caret == mark)
+        edited(w, app_buffers_backspace(b, e.off, e.remove, t0));
+    else if (c->id == CMD_DELETE && caret == mark)
+        edited(w, app_buffers_delete(b, e.off, e.remove, t0));
+    else
+        edited(w, app_buffers_splice(b, &(edit_splice){ .off = e.off, .remove = e.remove, .bytes = e.bytes,
+                                                        .length = e.length },
+                                     (edit_selection){ e.caret, e.mark }));
 }
 
 static bool unsaved(const app_buffer *b)
 {
-    edit_boundary at;
-    if (!b || !b->edit) return false;
-    return app_buffer_editing(b) || (edit_read(b->edit, &at), at.content_id != b->saved_id);
+    return b && edit_read(b->edit).content_id != b->saved_id;
 }
 
 static void quit(app_window *w, bool discard)
@@ -730,41 +695,43 @@ static void save(app_window *w, app_buffer *b, unsigned consent)
         say_why(w, "Not saved: ", r.why, "");
 }
 
-static window_run run(app_window *w, app_buffer *b, const cmd *c, uint64_t t0)
+static void run(app_window *w, app_buffer *b, const cmd *c, uint64_t t0)
 {
     viewport_action action;
     if (motion_of(c->id, &action)) {
         act(w, action, ANSWER_CARET);
         w->intent.extend = c->extend;
-        return RUN_DONE;
+        return;
     }
     const char *no = absent(c->id);
     if (no) {
         say(w, no);
-        return RUN_DONE;
+        return;
     }
-    edit_boundary at;
-    edit_read(b->edit, &at);
+    edit_boundary at = edit_read(b->edit);
     bool selected = at.selection.active.cursor != at.selection.active.anchor;
     switch (c->id) {
     case CMD_WORD_BACKSPACE:
     case CMD_WORD_DELETE:
-        if (selected) return edit_key(w, b, c, at.selection.active.cursor, t0);
+        if (selected) {
+            edit_key(w, b, c, at.selection.active.cursor, t0);
+            return;
+        }
         /* viewport alone knows words: walk there, then delete on its answer. */
         act(w, c->id == CMD_WORD_DELETE ? VIEWPORT_WORD_RIGHT : VIEWPORT_WORD_LEFT, ANSWER_WALK);
         w->walk = c->id;
-        return RUN_DONE;
+        return;
     case CMD_INSERT: case CMD_NEWLINE: case CMD_TAB: case CMD_UNINDENT: case CMD_BACKSPACE:
-    case CMD_DELETE: return edit_key(w, b, c, 0, t0);
-    case CMD_UNDO: return edited(w, b, app_buffers_replay(b, UNDO_REPLAY_UNDO));
-    case CMD_REDO: return edited(w, b, app_buffers_replay(b, UNDO_REPLAY_REDO));
+    case CMD_DELETE: edit_key(w, b, c, 0, t0); return;
+    case CMD_UNDO: edited(w, app_buffers_replay(b, UNDO_REPLAY_UNDO)); return;
+    case CMD_REDO: edited(w, app_buffers_replay(b, UNDO_REPLAY_REDO)); return;
     case CMD_SAVE:
         if (w->a->saving.b) w->save_due = true;
         else save(w, b, APP_CONSENT_NONE);
-        return RUN_DONE;
-    case CMD_FONT_LARGER: font_size(w, w->points + FONT_POINTS_STEP); return RUN_DONE;
-    case CMD_FONT_SMALLER: font_size(w, w->points - FONT_POINTS_STEP); return RUN_DONE;
-    case CMD_FONT_RESET: font_size(w, w->first_points); return RUN_DONE;
+        return;
+    case CMD_FONT_LARGER: font_size(w, w->points + FONT_POINTS_STEP); return;
+    case CMD_FONT_SMALLER: font_size(w, w->points - FONT_POINTS_STEP); return;
+    case CMD_FONT_RESET: font_size(w, w->first_points); return;
     case CMD_NONE: case CMD_QUIT: case CMD_ESCAPE: case CMD_RECENT_END:
     case CMD_CUT: case CMD_COPY: case CMD_PASTE: case CMD_SELECT_ALL: case CMD_LEFT: case CMD_RIGHT:
     case CMD_UP: case CMD_DOWN: case CMD_WORD_LEFT: case CMD_WORD_RIGHT: case CMD_LINE_START:
@@ -773,26 +740,18 @@ static window_run run(app_window *w, app_buffer *b, const cmd *c, uint64_t t0)
     case CMD_RECENT_PREVIOUS: case CMD_TAB_NUMBER: case CMD_TAB_LEFT: case CMD_TAB_RIGHT:
     case CMD_FIND: case CMD_FIND_NEXT: case CMD_FIND_PREVIOUS: break;
     }
-    return RUN_DONE;
 }
 
 /* ---- events -------------------------------------------------------------- */
 
-/* A command may start: the text is open and the last answer is in. An edit
- * the journal holds does not block what it cannot spoil. */
+typedef enum window_run { RUN_DONE, RUN_AGAIN } window_run;   /* AGAIN: hold the event */
+
+/* A command may start: the text is open and the last answer is in. An event
+ * that finds it otherwise waits, and every wait there ends by itself. */
 static app_buffer *ready(const app_window *w)
 {
     app_buffer *b = live(w);
-    if (w->phase != WINDOW_LIVE || !b || b->owner != w->owner || w->answer != ANSWER_VIEW) return NULL;
-    if (app_buffer_editing(b) && journal_state(w->a->log) == JOURNAL_HEALTHY) return NULL;
-    return b;
-}
-
-/* What no ready() text means for an event: every wait there ends by itself,
- * but an open that the journal cannot record. */
-static window_run waits(const app_window *w)
-{
-    return live(w) || journal_state(w->a->log) == JOURNAL_HEALTHY ? RUN_AGAIN : RUN_DONE;
+    return w->phase == WINDOW_LIVE && b && b->owner == w->owner && w->answer == ANSWER_VIEW ? b : NULL;
 }
 
 /* A word on its way out counts as a change. */
@@ -817,7 +776,7 @@ static window_run agree(app_window *w, uint64_t mark)
         return RUN_DONE;
     }
     app_buffer *b = ready(w);
-    if (!b) return waits(w);
+    if (!b) return RUN_AGAIN;
     withdraw(w);
     save(w, b, b->needs);
     return RUN_DONE;
@@ -838,17 +797,15 @@ static window_run key(app_window *w, const plat_event *e)
     if (k->action == PLAT_REPEAT && (c.id == CMD_QUIT || c.id == CMD_SAVE)) return RUN_DONE;
     if (c.id == CMD_QUIT) return leave(w);
     app_buffer *b = ready(w);
-    if (!b) return waits(w);
+    if (!b) return RUN_AGAIN;
     w->quit = QUIT_NONE;
     if (w->message) say(w, NULL);
     measure_key(w, e->t0_ns);
-    window_run r = run(w, b, &c, e->t0_ns);
-    if (r == RUN_DONE) {
-        if (!w->input_first) w->input_first = e->seq;
-        w->input_last = e->seq;
-        repaint(w);
-    }
-    return r;
+    run(w, b, &c, e->t0_ns);
+    if (!w->input_first) w->input_first = e->seq;
+    w->input_last = e->seq;
+    repaint(w);
+    return RUN_DONE;
 }
 
 /* The view shows the text hit was found in, at the same place. */
@@ -871,12 +828,11 @@ static window_run button(app_window *w, const plat_event *e, const app_paint_hit
         return RUN_DONE;
     }
     app_buffer *b = ready(w);
-    if (!b) return waits(w);
+    if (!b) return RUN_AGAIN;
     if (hit->kind != APP_PAINT_TEXT && (hit->kind != APP_PAINT_GUTTER || hit->byte == UINT64_MAX))
         return RUN_DONE;
     if (hit->key.buffer != b->owner) return RUN_DONE;
-    edit_boundary at;
-    edit_read(b->edit, &at);
+    edit_boundary at = edit_read(b->edit);
     uint64_t byte = followed(w, hit);
     if (!move) {
         bool again = e->t0_ns - w->click_ns < DOUBLE_CLICK_NS && byte == w->click_byte;
@@ -1056,8 +1012,7 @@ static void bind(app_window *w)
 
 static layout_result begin(app_window *w, app_buffer *b)
 {
-    edit_boundary at;
-    edit_read(b->edit, &at);
+    edit_boundary at = edit_read(b->edit);
     const piece_view *v = piece_snapshot_view(at.snapshot);
     uint64_t lines;
     (void)piece_lines_before(v, piece_length(v), &lines);
@@ -1087,8 +1042,7 @@ static layout_result begin(app_window *w, app_buffer *b)
 /* The layout's answer becomes the state, painted or not. */
 static void install(app_window *w, app_buffer *b, const viewport_answer *answer)
 {
-    edit_boundary at;
-    edit_read(b->edit, &at);
+    edit_boundary at = edit_read(b->edit);
     viewport_selection s = w->intent.selection;
     window_answer kind = w->answer;
     w->answer = ANSWER_VIEW;
@@ -1096,7 +1050,7 @@ static void install(app_window *w, app_buffer *b, const viewport_answer *answer)
     if (!viewport_accept(&w->view, &s, &w->intent, answer)) return;
     if (kind == ANSWER_WALK) {
         cmd c = { .id = w->walk };
-        if (edit_key(w, b, &c, s.caret, os_now_ns()) == RUN_AGAIN) say(w, "That word was not deleted: try again");
+        edit_key(w, b, &c, s.caret, os_now_ns());
         return;
     }
     w->preferred = s.preferred_col;
@@ -1306,19 +1260,15 @@ static const char *news(const app_buffer *b, unsigned agreed)
 }
 
 /* What changes the picture without a key: the end of a save or of the line
- * count, and the state of the journal. */
+ * count. */
 static void outcomes(app_window *w, app_buffer *b)
 {
-    edit_boundary at;
-    edit_read(b->edit, &at);
+    edit_boundary at = edit_read(b->edit);
     const piece_view *v = piece_snapshot_view(at.snapshot);
     uint64_t lines;
     bool counted = piece_lines_before(v, piece_length(v), &lines);
     if (counted != w->counted) repaint(w);     /* the rows get their numbers */
     w->counted = counted;
-    journal_condition log = journal_state(w->a->log);
-    if (log != w->seen_log) repaint(w);
-    w->seen_log = log;
     if (b->saves_ended == w->seen_saves) return;
     w->seen_saves = b->saves_ended;
     repaint(w);
@@ -1369,7 +1319,7 @@ static void open_other(app_window *w, app_diagnosis why)
     say_why(w, "Not opened: ", why, ". This is an empty text");
     title_of(NULL, w->title + sizeof TITLE_MARK - 1u, sizeof w->title - (sizeof TITLE_MARK - 1u));
     w->titled = TITLE_NONE;
-    (void)app_buffers_open(w->a, NULL);
+    (void)app_buffers_new(w->a);
 }
 
 void app_window_step(app_window *w)

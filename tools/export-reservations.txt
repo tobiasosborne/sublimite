@@ -1,16 +1,17 @@
 # One reservation per line: SYMBOL BEAD-OR-BRIEF # reason
 # Use the filename stem of the brief or decision that names the future caller.
-os_app_dir          L2-2b-journal-runtime # Open the journal under the app data root (wave0-contract-design §1).
+os_app_dir          v2-0fv.21 # The per-user data directory; no caller at present.
+os_dir_create       v2-0fv.34 # Create the per-user data directory; no caller at present.
 os_dir_sync         L2-1-file # Persist the save rename and expose the dirsync failure seam.
 os_fault_register   L2-1-file # Register a mapped backing before publication.
 os_fault_retire     L2-1-file # Retire the mapping's registration before unmapping.
 os_file_copy_metadata L2-1-file # Copy metadata onto the replacement file.
 os_file_open_anon   L2-1-file # File acquisition takes over anonymous reload storage (wave1-L2-L5-harvest §1.3, §3.3).
-os_file_pwrite      L2-2b-journal-runtime # Journal safety suite's positioned-write seam (wave1-L2-L5-harvest §0.3).
-os_file_pwrite_once L2-2b-journal-runtime # One write attempt per record on the typing path.
-os_file_set_size    L2-2b-journal-runtime # Repair a verified torn tail in place.
+os_file_pwrite      v2-0fv.21 # Positioned write; no caller at present.
+os_file_pwrite_once v2-0fv.21 # One positioned write attempt; no caller at present.
+os_file_set_size    v2-0fv.21 # Set the length of a file; no caller at present.
 os_file_sync        L2-1-file # Flush the save temp before PREPARED and expose the fsync failure seam.
-os_file_sync_data   L2-2b-journal-runtime # Journal safety suite's data-sync seam (wave1-L2-L5-harvest §0.3).
+os_file_sync_data   v2-0fv.21 # Data-only sync; no caller at present.
 os_map_file         L2-1-file # Map files at or above the copy threshold.
 os_phys_mem_bytes   L2-1-file # Derive the file copy threshold from physical memory (wave1-L2-L5-harvest §1.2).
 os_rename_at        L2-1-file # Install the save temp atomically with NOREPLACE for an absent target.
@@ -63,7 +64,7 @@ work_continue wave1-app-spec # app_buffers.h, Acquisition and counting. A count 
 work_handle_finished L2-1-file # Scope, Close bullet. Two-phase file close polls physical completion before releasing a job's backing.
 work_mailbox_drain wave1-app-spec # app_loop.h. The UI routes ordinary mailbox completions once per turn through its bounded dispatcher.
 work_mailbox_pending wave1-app-spec # app_loop.h. Before sleeping, the root loop checks remaining mail alongside runnable work and finished handles (also “Runnable work, fairness and wakes”).
-work_pool_init wave1-app-spec # app_loop.h. Headless app creation initializes the shared pool for bulk file, journal and count jobs. L0 dossier §4.2 names the basic constructor.
+work_pool_init wave1-app-spec # app_loop.h. Headless app creation initializes the shared pool for bulk file and count jobs. L0 dossier §4.2 names the basic constructor.
 work_pool_init_foreground wave1-L0-harvest # §4.2 and §4.3. The GUI enables the dedicated foreground lane for navigation while bulk work is occupied. §4.3 also names copied-file jumps.
 work_pool_shutdown wave1-app-spec # app_loop.h. App destruction retires and joins the owned pool. L0 dossier §4.2 names the consuming operation.
 work_pool_wake wave1-app-spec # app_loop.h. Main registers the pool wake descriptor in the root wait set.

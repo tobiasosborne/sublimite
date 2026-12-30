@@ -478,12 +478,9 @@ static void launch(const char *const *args)
         (void)prctl(PR_SET_PDEATHSIG, SIGKILL);
         (void)setenv("DISPLAY", display, 1);    /* the private one, or main has ended */
         (void)setenv("LD_PRELOAD", fault, 1);
-        (void)setenv("PREVIEW_RUN_FAIL_SYNC", in_root("fail-sync"), 1);
-        (void)setenv("PREVIEW_RUN_HOLD_SYNC", in_root("hold-sync"), 1);
         (void)setenv("PREVIEW_RUN_HOLD_SAVE", in_root("hold-save"), 1);
         (void)setenv("PREVIEW_RUN_FAIL_SAVE", in_root("fail-save"), 1);
         (void)setenv("PREVIEW_RUN_SETTLED", in_root("settled"), 1);
-        (void)setenv("PREVIEW_RUN_FULL_DISK", in_root("full-disk"), 1);
         (void)setenv("PREVIEW_RUN_HOLD_LOOP", in_root("hold-loop"), 1);
         (void)setenv("PREVIEW_RUN_HOLD_PRESENT", in_root("hold-present"), 1);
         (void)setenv("PREVIEW_RUN_LATE_KEYS", in_root("late-keys"), 1);
@@ -512,16 +509,6 @@ static int ended(void)
     window = 0;
     CHECK(WIFEXITED(status));
     return WEXITSTATUS(status);
-}
-
-static unsigned journals(void)
-{
-    unsigned n = 0;
-    DIR *d = opendir(in_root("data/sublimite-v2"));
-    CHECK(d);
-    for (struct dirent *e; (e = readdir(d));) n += strstr(e->d_name, ".journal") != NULL;
-    (void)closedir(d);
-    return n;
 }
 
 static const char *title(void)
@@ -573,7 +560,6 @@ static void quit(int want)
 {
     chord(CTRL, 0, 'q');
     CHECK(ended() == want);
-    CHECK(journals() == 0);
 }
 
 static void answer(uint32_t enter) { chord(CTRL, 0, enter); }
@@ -587,7 +573,6 @@ static void quit_discard(void)
     linger();               /* its frame is presented */
     answer(ENTER);
     CHECK(ended() == 0);
-    CHECK(journals() == 0);
 }
 
 /* ---- the cases ----------------------------------------------------------- */
@@ -643,9 +628,8 @@ static void edit_save_quit(void)
     linger();
     CHECK(alive(&status));
     CHECK(holds(path, after, LEN(after)));
-    CHECK(journals() == 1);
     answer(ENTER);
-    CHECK(ended() == 0 && journals() == 0);
+    CHECK(ended() == 0);
     CHECK(holds(path, after, LEN(after)));
 }
 
@@ -671,54 +655,6 @@ static void wrong_bytes(void)
     quit(0);
 }
 
-/* The disk refuses the journal: said, input refused, save still works. */
-static void failed_sync(void)
-{
-    static const char before[] = "text\n", after[] = "atext\n";
-    const char *path = in_root("sync.txt"), *const args[] = { path, NULL };
-    put(path, before, LEN(before));
-    start(args);
-    put(in_root("fail-sync"), "", 0);
-    key('a');
-    WAIT_FOR(shows_caret(0, 1));
-    linger();
-    uint64_t row = status_hash();
-    WAIT_FOR(status_hash() != row);     /* the idle barrier fails, and it says so */
-    key('b');
-    key(BACK);
-    key(ENTER);
-    linger();
-    CHECK(shows_caret(0, 1));
-    key(RIGHT);
-    WAIT_FOR(shows_caret(0, 2));
-    chord(CTRL, 0, 's');
-    WAIT_FOR(holds(path, after, LEN(after)));
-    linger();
-    quit(0);
-    (void)unlink(in_root("fail-sync"));
-}
-
-/* A crash leaves the journal where a later version can read it. */
-static void crash(void)
-{
-    const char *path = in_root("crash.txt"), *const args[] = { path, NULL };
-    put(path, "text\n", 5);
-    start(args);
-    key('a');
-    WAIT_FOR(shows_caret(0, 1));
-    stop(&editor);
-    window = 0;
-    CHECK(journals() == 1 && holds(path, "text\n", 5));
-    char leaf[300];
-    DIR *d = opendir(in_root("data/sublimite-v2"));
-    for (struct dirent *e; (e = readdir(d));)
-        if (strstr(e->d_name, ".journal")) {
-            (void)snprintf(leaf, sizeof leaf, "data/sublimite-v2/%s", e->d_name);
-            (void)unlink(in_root(leaf));
-        }
-    (void)closedir(d);
-}
-
 /* Quit during a save ends after it, and a server that answers nothing any
  * more does not keep the process. */
 static void server_hangs(void)
@@ -741,7 +677,7 @@ static void server_hangs(void)
     uint64_t took = now_ms() - t0;
     CHECK(kill(xvfb, SIGCONT) == 0);
     (void)printf("quit without an answer from the server: %llu ms\n", (unsigned long long)took);
-    CHECK(status == 0 && journals() == 0 && holds(path, "atext\n", 6));
+    CHECK(status == 0 && holds(path, "atext\n", 6));
     CHECK(took < 5000);         /* (P) app_window's SHUT_NS is 2 s; the rest is the box's load */
 }
 
@@ -838,7 +774,7 @@ static void small_sizes(void)
         WAIT_FOR(holds(path, "qabctsr\n", 8));
         linger();
         close_button();
-        CHECK(ended() == 0 && journals() == 0);
+        CHECK(ended() == 0);
     }
 }
 
@@ -972,7 +908,7 @@ static void saved_then_closed(void)
     const char *path = answers_start();
     answers_twice();
     save_and_close();
-    CHECK(ended() == 0 && journals() == 0 && holds(path, "atext\n", 6));
+    CHECK(ended() == 0 && holds(path, "atext\n", 6));
     (void)unlink(in_root("settled"));
 }
 
@@ -1168,7 +1104,7 @@ static void discard_asks(void)
     linger();
     CHECK(alive(&status) && says(ask_discard) && holds_text(path, before));
     answer(ENTER);
-    CHECK(ended() == 0 && journals() == 0 && holds_text(path, before));
+    CHECK(ended() == 0 && holds_text(path, before));
 }
 
 /* ---- the key that asks never answers ---- */
@@ -1226,7 +1162,6 @@ static void double_quit(void)
             WAIT_FOR(says(ask_discard));
             withdraw(ask_discard);
         }
-    CHECK(journals() == 1);
     chord(CTRL, 0, 'q');
     WAIT_FOR(says(ask_discard));
     chord(CTRL, 0, 's');        /* as before: it saves, and the next one closes */
@@ -1298,7 +1233,7 @@ static void held_quit(void)
     held(ENTER);
     CHECK(alive(&status) && says(ask_discard) && shows_caret(0, 1));
     answer(ENTER);
-    CHECK(ended() == 0 && journals() == 0);
+    CHECK(ended() == 0);
 }
 
 static void held_save(void)
@@ -1368,7 +1303,7 @@ static void questions(void)
                 WAIT_FOR(says("Saved"));
                 quit(0);
             } else {
-                CHECK(ended() == 0 && journals() == 0 && holds_text(path, file_of("mine")));
+                CHECK(ended() == 0 && holds_text(path, file_of("mine")));
             }
             (void)unlink(path);
         }
@@ -1394,7 +1329,7 @@ static void question_replaced(void)
     WAIT_FOR(says(ask_discard));
     linger();
     answer(ENTER);
-    CHECK(ended() == 0 && journals() == 0 && holds_text(path, file_of("THEIRS")));
+    CHECK(ended() == 0 && holds_text(path, file_of("THEIRS")));
 }
 
 /* An answer given before the question is presented does nothing: not one that
@@ -1458,7 +1393,7 @@ static void early_answer(void)
             WAIT_FOR(says("Saved"));
             quit(0);
         } else {
-            CHECK(ended() == 0 && journals() == 0 && holds_text(path, file_of("mine")));
+            CHECK(ended() == 0 && holds_text(path, file_of("mine")));
         }
     }
 }
@@ -1534,7 +1469,7 @@ static void held_elsewhere(bool grab)
         press(code_of(CTRL), false);
         (void)xcb_flush(x);
         if (h == FREE) {
-            CHECK(ended() == 0 && journals() == 0 && holds_text(path, file_of("mine")));
+            CHECK(ended() == 0 && holds_text(path, file_of("mine")));
         } else {
             WAIT_FOR(holds_text(path, file_of("amine")));
             WAIT_FOR(says("Saved"));
@@ -1562,7 +1497,7 @@ static void no_key_list(void)
     linger();
     CHECK(alive(&status) && says(ask_discard) && holds_text(path, file_of("mine")));
     answer(ENTER);
-    CHECK(ended() == 0 && journals() == 0);
+    CHECK(ended() == 0);
 }
 
 /* ---- an answer covers what its question named ---- */
@@ -1645,27 +1580,6 @@ static void answered_twice(void)
     quit(0);
 }
 
-/* A letter the journal held is published while the question stands: it was
- * asked about another text. */
-static void text_moves_on(void)
-{
-    int status;
-    (void)unsaved_start("moves.txt", FREE);
-    put(in_root("full-disk"), "", 0);
-    key('b');
-    linger();
-    ask_for(FREE);
-    CHECK(shows_caret(0, 1) && unlink(in_root("full-disk")) == 0);
-    pointer(0, 5, 0, false);        /* any turn repairs the record */
-    WAIT_FOR(shows_caret(0, 2));
-    linger();
-    CHECK(!says(ask_discard));
-    answer(ENTER);
-    linger();
-    CHECK(alive(&status) && title_marked());
-    quit_discard();
-}
-
 /* Pictures the measure must not be taken from: a caret cut below or above
  * (a frame is drawn in rows), and the built-in font of a first frame. */
 static void measure(void)
@@ -1720,7 +1634,7 @@ static void narrow_question(void)
         CHECK(alive(&status));
     }
     answer(ENTER);
-    CHECK(ended() == 0 && journals() == 0);
+    CHECK(ended() == 0);
 }
 
 static void hold_present(void) { put(in_root("hold-present"), "", 0); }
@@ -1735,7 +1649,7 @@ static void still_asks(hurdle h, const char *path)
     CHECK(alive(&status) && holds_text(path, file_of(first_line(h))));
     answer(ENTER);
     if (h == FREE) {
-        CHECK(ended() == 0 && journals() == 0 && holds_text(path, file_of("mine")));
+        CHECK(ended() == 0 && holds_text(path, file_of("mine")));
     } else {
         WAIT_FOR(holds_text(path, file_of("amine")));
         WAIT_FOR(says("Saved"));
@@ -1880,7 +1794,7 @@ static void small_question(void)
     resize((uint32_t)(2 * whole_cells(ask_discard) * cell.w), 600);
     linger();
     answer(ENTER);
-    CHECK(ended() == 0 && journals() == 0);
+    CHECK(ended() == 0);
 }
 
 /* A name without a file is a file to come. */
@@ -1967,32 +1881,30 @@ static void save_behind(void)
         WAIT_FOR(says("Saved"));
         WAIT_FOR(!title_marked());
     }
-    CHECK(ended() == 0 && journals() == 0 && holds_text(path, file_of("ababmine")));
+    CHECK(ended() == 0 && holds_text(path, file_of("ababmine")));
 }
 
-/* A quit that waits for a slow disk sleeps, though the text typed last is
- * due a barrier of its own meanwhile. */
+/* A quit that waits for a save on a slow disk sleeps. */
 static void slow_quit(void)
 {
     const char *path = in_root("slow.txt"), *const args[] = { path, NULL };
     put(path, "text\n", 5);
     start(args);
-    put(in_root("hold-sync"), "", 0);
     key('a');
+    WAIT_FOR(shows_caret(0, 1));
+    put(in_root("hold-save"), "", 0);
     chord(CTRL, 0, 's');
-    WAIT_FOR(holds(path, "atext\n", 6));
-    linger();
     chord(CTRL, 0, 'q');
-    (void)usleep(1500000);  /* (P) app_session's BARRIER_DELAY_NS is 1 s */
+    linger();
     int status;
     CHECK(alive(&status));
     uint64_t before = ticks();
     (void)usleep(1000000);
     uint64_t spent = ticks() - before;
     (void)printf("quitting on a slow disk: %llu ticks of 100 in 1 s\n", (unsigned long long)spent);
-    CHECK(unlink(in_root("hold-sync")) == 0);
+    CHECK(unlink(in_root("hold-save")) == 0);
     CHECK(spent <= 1);      /* (P) as in idle */
-    CHECK(ended() == 0 && journals() == 0);
+    CHECK(ended() == 0 && holds(path, "atext\n", 6));
 }
 
 static void pointer(int row, int col, uint8_t button, bool down)
@@ -2135,7 +2047,7 @@ static void unseen(void)
     WAIT_FOR(holds(path, "a-b-c-\n", 7));
     linger();
     close_button();
-    CHECK(ended() == 0 && journals() == 0);
+    CHECK(ended() == 0);
 }
 
 /* No key and no save waits for a frame: the server answers none. The size
@@ -2162,42 +2074,6 @@ static void waiting(void)
     (void)printf("waiting for a frame: %llu ticks of 100 in 1 s\n", (unsigned long long)spent);
     CHECK(spent <= 1);                      /* (P) as in idle */
     quit(0);
-}
-
-/* A full disk tears the record of a letter. The next letter is refused and
- * does not wait for a repair: the save and the close behind it work. */
-static void full_disk(void)
-{
-    const char *path = in_root("full.txt"), *const args[] = { path, NULL };
-    put(path, "text\n", 5);
-    start(args);
-    key('a');
-    WAIT_FOR(shows_caret(0, 1));
-    put(in_root("full-disk"), "", 0);
-    key('b');
-    key('c');
-    key(RIGHT);
-    key('d');
-    chord(CTRL, 0, 's');
-    WAIT_FOR(holds(path, "atext\n", 6));
-    linger();
-    uint64_t before = ticks();
-    (void)usleep(1000000);
-    CHECK(ticks() - before <= 1);           /* (P) as in idle */
-    CHECK(unlink(in_root("full-disk")) == 0);
-    key('e');                               /* its turn repairs the record of b */
-    linger();
-    chord(CTRL, 0, 's');
-    WAIT_FOR(!holds(path, "atext\n", 6));
-    linger();
-    put(in_root("full-disk"), "", 0);
-    key('f');
-    key('g');
-    close_button();
-    linger();
-    answer(ENTER);
-    CHECK(ended() == 0);
-    (void)unlink(in_root("full-disk"));
 }
 
 /* Another program cuts a mapped file short: its text can neither be shown nor
@@ -2263,7 +2139,7 @@ static void cut_short(void)
         if (i == 0) window_away();    /* nor when it was told before */
     }
     answer(ENTER);
-    CHECK(ended() == 0 && journals() == 0);
+    CHECK(ended() == 0);
 }
 
 static void idle(void)
@@ -2273,7 +2149,7 @@ static void idle(void)
     start(args);
     key('a');
     WAIT_FOR(shows_caret(0, 1));
-    (void)usleep(2000000);      /* past the barrier behind the key */
+    linger();                   /* the maintenance behind the key */
     uint64_t before = ticks();
     (void)usleep(10000000);     /* the brief's ten seconds */
     uint64_t spent = ticks() - before;
@@ -2562,7 +2438,7 @@ static void title_twice(void)
     linger();
     CHECK(strstr(title(), "Ctrl+Enter"));
     answer(ENTER);
-    CHECK(ended() == 0 && journals() == 0);
+    CHECK(ended() == 0);
 }
 
 /* What a run without a private display must not do: this server stands for
@@ -2611,13 +2487,13 @@ int main(int argc, char **argv)
 #define CASE(name) { #name, name, false }
 #define ALONE(name) { #name, name, true }     /* it measures: nothing runs beside it */
     static const struct { const char *name; void (*run)(void); bool alone; } cases[] = {
-        CASE(private_display), CASE(edit_save_quit), CASE(wrong_bytes), CASE(failed_sync), CASE(crash), CASE(server_hangs),
-        CASE(early_resize), CASE(small_sizes), CASE(unseen), CASE(waiting), CASE(full_disk),
+        CASE(private_display), CASE(edit_save_quit), CASE(wrong_bytes), CASE(server_hangs),
+        CASE(early_resize), CASE(small_sizes), CASE(unseen), CASE(waiting),
         CASE(replace_asks), CASE(write_protected), CASE(font_sizes), CASE(discard_asks), CASE(double_quit), CASE(double_save),
         CASE(held_quit), CASE(held_save), CASE(questions), CASE(question_replaced), CASE(early_answer), CASE(narrow_question),
         CASE(unmapped_question), CASE(late_answer), CASE(small_question),
         CASE(held_in_window), CASE(held_in_grab), CASE(no_key_list), CASE(new_facts), CASE(answered_twice),
-        CASE(text_moves_on), CASE(measure), CASE(new_file), CASE(save_behind), CASE(slow_quit),
+        CASE(measure), CASE(new_file), CASE(save_behind), CASE(slow_quit),
         CASE(pointing), CASE(quick_click), CASE(queued_moves), CASE(hidden_indent), CASE(failed_says), CASE(saved_twice), CASE(changed_twice), CASE(failed_twice),
         CASE(saved_then_closed), CASE(failed_not_closed), CASE(cut_short), CASE(frozen_answer), CASE(title_twice),
         ALONE(typing), ALONE(large), ALONE(idle) };

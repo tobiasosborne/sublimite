@@ -134,8 +134,7 @@ typedef struct piece_span {
 #define PIECE_MAX_LENGTH (UINT64_C(1) << 60)
 
 /* Newline counts carried beside a span: an optional parallel array that
- * only undo keeps. It never reaches disk; piece_span alone is the
- * description's and the journal's unit. For a span [a, b) of one store, i =
+ * only undo keeps; piece_span alone is the description's unit. For a span [a, b) of one store, i =
  * floor(a / PIECE_CHUNK) and j = floor((b - 1) / PIECE_CHUNK) are its first
  * and last occupied chunks. When i == j, head counts the whole span and tail
  * is 0. Otherwise head counts its part in chunk i, tail its part in chunk j
@@ -145,7 +144,7 @@ typedef struct piece_span {
  * counted, so a part that mixes counted and unknown text is unknown (Lines,
  * CARRIED EXACTNESS). 8 B (P): an in-memory undo inverse entry is 24 B, the
  * figure undo admits per span; the literal threshold stays 16 x spans >
- * length (A13's copy cap and the journal's choice).
+ * length (A13's copy cap).
  * Provenance, the precondition of piece_replace_spans: a record is valid only
  * for the exact span it was described with by piece_iter_next_span on a view
  * of the same tree, or for the union produced by piece_span_nl_join from
@@ -339,8 +338,8 @@ piece_err piece_replace(piece_tree *t, uint64_t off, uint64_t del,
  * holds is counted from the table whatever the record says; private storage
  * (ADD, a private-copy ORIGINAL) is always counted; any other mapped part,
  * every one when nl is NULL, goes in unknown and is eligible for
- * piece_lines_resolve at once (Lines). The undo and redo primitive; journal
- * replay passes NULL. Debug check of the provenance precondition: in the
+ * piece_lines_resolve at once (Lines). The undo and redo primitive.
+ * Debug check of the provenance precondition: in the
  * sanitizer lanes only (OS_SAN_ASSERT, os.h), each known head and tail is
  * recounted from the bytes it names and compared, unless a poll shows the
  * backing faulted; the shipped build reads nothing. A span is valid for t

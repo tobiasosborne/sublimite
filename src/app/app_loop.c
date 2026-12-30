@@ -28,26 +28,15 @@ void app_send_owner(app *a, app_call *call, const char *kind, uint64_t owner)
     app_send(a, call, &r);
 }
 
-void app_send_apply(app *a, app_call *call, const app_buffer *b)
+static void send_apply(app *a, app_call *call, const app_buffer *b)
 {
-    edit_boundary at;
+    edit_boundary at = edit_read(b->edit);
     app_reply r;
-    edit_read(b->edit, &at);
     app_reply_begin(&r, call->id, "APPLY");
     app_reply_u64(&r, b->owner);
     app_reply_u64(&r, at.content_id);
     app_reply_u64(&r, at.revision);
     app_send(a, call, &r);
-}
-
-void app_send_suspended(app *a, app_call *call, app_diagnosis why)
-{
-    if (call->id == 0) return;
-    app_reply r;
-    app_reply_begin(&r, call->id, "SUSPENDED");
-    app_reply_diagnosis(&r, &why);
-    app_conn_reply(&a->conn, call, &r);
-    a->moved = true;
 }
 
 void app_fail(app *a, app_diagnosis why)
@@ -62,43 +51,22 @@ static app_result observe_list(app *a, app_call *call)
     size_t need = 0;
     app_reply r;
     for (int pass = 0; pass < 2; pass++) {
-        for (size_t i = 0; i < a->tabs.count; i++) {
-            const app_buffer *b = app_buffer_find(a, a->tabs.owner[i]);
-            const char *path = b ? b->binding.path : "";
+        for (const app_buffer *b = a->first; b; b = b->next) {
+            if (b->state != BUF_LIVE) continue;
+            const char *path = b->binding.path;
             app_reply_begin(&r, call->id, "ENTRY");
-            app_reply_u64(&r, a->tabs.owner[i]);
+            app_reply_u64(&r, b->owner);
             app_reply_text(&r, path[0] ? "BOUND" : "UNTITLED");
             app_reply_text(&r, path);
             if (pass == 0) need += app_reply_size(&r);
-            else app_conn_reply(&a->conn, &(app_call){ call->id, 0 }, &r);
+            else app_conn_reply(&a->conn, &(app_call){ .id = call->id }, &r);
         }
         if (need > APP_CONN_BUFFER / 2u) return app_refuse_app(APP_ERR_CAPACITY);
         if (!app_conn_room(&a->conn, need)) return app_wait();
     }
-    app_send_owner(a, call, "END", a->tabs.active);
+    /* 0 while the active one is being opened */
+    app_send_owner(a, call, "END", a->active_state == ACTIVE_BUFFER ? a->active->owner : 0);
     return app_ok();
-}
-
-static const char *entry_state_name(app_entry_state s)
-{
-    switch (s) {
-    case BUF_OPENING: return "OPENING";
-    case BUF_LIVE: return "LIVE";
-    case BUF_CLOSING: return "CLOSING";
-    }
-    return "";
-}
-
-static const char *edit_phase_name(edit_phase p)
-{
-    switch (p) {
-    case EDIT_IDLE: return "IDLE";
-    case EDIT_OPEN: return "OPEN";
-    case EDIT_REPLAYING: return "REPLAYING";
-    case EDIT_FINAL_PENDING: return "FINAL_PENDING";
-    case EDIT_READY: return "READY";
-    }
-    return "";
 }
 
 static const char *save_name(const app *a, const app_buffer *b)
@@ -111,7 +79,7 @@ static const char *outcome_name(app_save_state s)
 {
     switch (s) {
     case APP_SAVE_NONE: return "NO_SAVE";
-    case APP_SAVE_RUNNING: return "ADMITTED";
+    case APP_SAVE_RUNNING: return "RUNNING";
     case APP_SAVE_SAVED: return "SAVED";
     case APP_SAVE_HELD:
     case APP_SAVE_FAILED: break;
@@ -119,44 +87,18 @@ static const char *outcome_name(app_save_state s)
     return "SAVE_FAILED";
 }
 
-static const char *journal_state_name(journal_condition c)
-{
-    switch (c) {
-    case JOURNAL_RECOVERING: return "RECOVERING";
-    case JOURNAL_HEALTHY: return "HEALTHY";
-    case JOURNAL_GAP: return "GAP";
-    case JOURNAL_WRITEBACK_LOST: return "WRITEBACK_LOST";
-    case JOURNAL_NAME_UNCERTAIN: return "NAME_UNCERTAIN";
-    case JOURNAL_PARENT_PENDING: return "PARENT_PENDING";
-    }
-    return "";
-}
-
 static void observe_status(app *a, app_call *call, const app_buffer *b)
 {
     app_reply r;
-    app_diagnosis why = b->why;
+    edit_boundary at = edit_read(b->edit);
     app_reply_begin(&r, call->id, "STATE");
-    app_reply_text(&r, entry_state_name(b->state));
-    if (b->edit) {
-        edit_boundary at;
-        app_reply_text(&r, edit_phase_name(edit_read(b->edit, &at)));
-        app_reply_text(&r, save_name(a, b));
-        app_reply_text(&r, b->state == BUF_CLOSING ? "CLOSE_PENDING" : "OPEN");
-        app_reply_u64(&r, at.content_id);
-        app_reply_u64(&r, b->saved_id);
-        app_reply_u64(&r, at.content_id != b->saved_id);
-        app_reply_u64(&r, 0);
-        app_reply_text(&r, outcome_name(b->save));
-        if (b->save_why.origin != APP_ORIGIN_NONE) why = b->save_why;
-    } else {
-        for (int i = 0; i < 8; i++) app_reply_text(&r, "");
-    }
-    app_reply_text(&r, journal_state_name(journal_state(a->log)));
-    why.blocker = 0;
-    app_reply_text(&r, app_origin_name(why.origin));
-    app_reply_text(&r, app_code_name(why.origin, why.code));
-    app_reply_text(&r, why.native ? app_code_name(APP_ORIGIN_OS, why.native) : "");
+    app_reply_text(&r, b->state == BUF_CLOSING ? "CLOSING" : "LIVE");
+    app_reply_text(&r, save_name(a, b));
+    app_reply_u64(&r, at.content_id);
+    app_reply_u64(&r, b->saved_id);
+    app_reply_u64(&r, at.content_id != b->saved_id);
+    app_reply_text(&r, outcome_name(b->save));
+    app_reply_diagnosis(&r, &b->save_why);
     app_send(a, call, &r);
 }
 
@@ -166,8 +108,7 @@ static void observe_status(app *a, app_call *call, const app_buffer *b)
 static app_result observe_read(app *a, app_call *call, const app_buffer *b, uint64_t off,
                                uint64_t len)
 {
-    edit_boundary at;
-    edit_read(b->edit, &at);
+    edit_boundary at = edit_read(b->edit);
     const piece_view *v = piece_snapshot_view(at.snapshot);
     uint64_t length = piece_length(v);
     if (off > length || len > length - off) return app_refuse_app(APP_ERR_RANGE);
@@ -198,7 +139,7 @@ static app_result observe_read(app *a, app_call *call, const app_buffer *b, uint
         app_reply_bytes(&r, copy, (size_t)len);
     }
     if (app_reply_size(&r) > APP_REPLY_SMALL) {
-        app_conn_reply(&a->conn, &(app_call){ call->id, 0 }, &r);
+        app_conn_reply(&a->conn, &(app_call){ .id = call->id }, &r);
         app_conn_finish(&a->conn, call);
         a->moved = true;
     } else {
@@ -211,8 +152,7 @@ static app_result observe_read(app *a, app_call *call, const app_buffer *b, uint
 static app_result observe_line(app *a, app_call *call, app_verb verb, const app_buffer *b,
                                uint64_t arg)
 {
-    edit_boundary at;
-    edit_read(b->edit, &at);
+    edit_boundary at = edit_read(b->edit);
     const piece_view *v = piece_snapshot_view(at.snapshot);
     app_reply r;
     uint64_t off = 0, before = 0;
@@ -240,10 +180,6 @@ static app_result observe(app *a, app_command *cmd)
         observe_status(a, &cmd->call, b);
         return app_ok();
     }
-    if (!b->edit) {
-        if (b->why.origin == APP_ORIGIN_NONE) return app_refuse_app(APP_ERR_OPENING);
-        return (app_result){ APP_REFUSED, b->why };
-    }
     if (cmd->verb == APP_READ) return observe_read(a, &cmd->call, b, cmd->num[1], cmd->num[2]);
     return observe_line(a, &cmd->call, cmd->verb, b, cmd->num[1]);
 }
@@ -262,16 +198,12 @@ static app_buffer *active_target(app *a, app_result *why)
         return NULL;
     case ACTIVE_BUFFER: break;
     }
-    app_buffer *b = a->active;
-    switch (b->state) {
-    case BUF_OPENING:
-        /* The one wait for another entry: its open ends by itself. */
+    /* The one wait for another entry: its open ends by itself. */
+    if (a->active->state == BUF_OPENING) {
         *why = app_wait();
         return NULL;
-    case BUF_CLOSING: break;
-    case BUF_LIVE: break;
     }
-    return b;
+    return a->active;
 }
 
 /* A command on the active owner's text. */
@@ -279,12 +211,6 @@ static app_result edit_command(app *a, app_command *cmd, app_buffer *b)
 {
     const unsigned char *bytes = app_conn_bytes(&a->conn, cmd);
     app_result r;
-    if (b->state == BUF_CLOSING) return app_refuse_app(APP_ERR_CLOSING);
-    if (app_buffer_editing(b)) {
-        /* Held by the journal and already reported SUSPENDED. */
-        r = app_refuse(APP_ORIGIN_EDIT, EDIT_SUSPENDED);
-        return r;
-    }
     switch (cmd->verb) {
     case APP_SELECT: r = app_buffers_caret(b, cmd->num[0], cmd->num[1]); break;
     case APP_TYPE: r = app_buffers_type(b, bytes, cmd->len, cmd->receipt_ns); break;
@@ -297,14 +223,11 @@ static app_result edit_command(app *a, app_command *cmd, app_buffer *b)
     case APP_UNDO: r = app_buffers_replay(b, UNDO_REPLAY_UNDO); break;
     case APP_REDO: r = app_buffers_replay(b, UNDO_REPLAY_REDO); break;
     case APP_NEW: case APP_OPEN: case APP_SWITCH: case APP_CLOSE_DISCARD: case APP_SAVE:
-    case APP_SAVE_AS: case APP_KEEP: case APP_RELOAD: case APP_RESOLVE: case APP_LIST:
-    case APP_STATUS: case APP_READ: case APP_LINE_BEFORE: case APP_LINE_START:
-    case APP_COMPACT: case APP_QUIT: case APP_VERB_COUNT:
+    case APP_LIST: case APP_STATUS: case APP_READ: case APP_LINE_BEFORE: case APP_LINE_START:
+    case APP_QUIT: case APP_VERB_COUNT:
     default: r = app_refuse_app(APP_ERR_VERB); break;
     }
-    if (r.status != APP_OK) return r;
-    if (app_buffer_editing(b)) a->running = b;
-    else app_send_apply(a, &cmd->call, b);
+    if (r.status == APP_OK) send_apply(a, &cmd->call, b);
     return r;
 }
 
@@ -316,7 +239,7 @@ static const char *path_of(app *a, const app_command *cmd, char out[OS_PATH_MAX]
     return out;
 }
 
-static bool allowed_while_draining(app_verb v)
+static bool observes(app_verb v)
 {
     return v == APP_LIST || v == APP_STATUS || v == APP_READ || v == APP_LINE_BEFORE ||
            v == APP_LINE_START;
@@ -327,34 +250,28 @@ static app_result execute(app *a, app_command *cmd)
 {
     char path[OS_PATH_MAX];
     if (cmd->refusal != APP_ERR_NONE) return app_refuse_app(cmd->refusal);
-    switch (a->session) {
-    case SESSION_DRAINING:
-        if (!allowed_while_draining(cmd->verb)) return app_refuse_app(APP_ERR_CLOSING);
-        break;
-    case SESSION_SERVING: break;
-    }
+    if (a->session != SESSION_SERVING && !observes(cmd->verb)) return app_refuse_app(APP_ERR_CLOSING);
     app_result r = app_ok();
     app_buffer *b;
     switch (cmd->verb) {
     case APP_NEW:
+        r = app_buffers_new(a);
+        if (r.status == APP_OK) app_send_owner(a, &cmd->call, "OPENED", a->active->owner);
+        return r;
     case APP_OPEN:
-        r = app_buffers_open(a, cmd->verb == APP_NEW ? NULL : path_of(a, cmd, path));
+        r = app_buffers_open(a, path_of(a, cmd, path));
         if (r.status == APP_OK) {
             a->active->call = cmd->call;
             cmd->call = (app_call){ 0 };
         }
         return r;
     case APP_SWITCH:
-        if (a->tabs_call_count == APP_FIFO_CAP) return app_refuse_app(APP_ERR_CAPACITY);
         r = app_buffers_select(a, cmd->num[0]);
-        if (r.status == APP_OK)
-            app_tabs_promise(a, &cmd->call, "SELECTED", cmd->num[0], a->tabs_wanted);
+        if (r.status == APP_OK) app_send_owner(a, &cmd->call, "SELECTED", cmd->num[0]);
         return r;
     case APP_LIST: return observe_list(a, &cmd->call);
     case APP_STATUS: case APP_READ: case APP_LINE_BEFORE: case APP_LINE_START:
         return observe(a, cmd);
-    case APP_COMPACT: case APP_KEEP: case APP_RELOAD: case APP_RESOLVE: case APP_SAVE_AS:
-        return app_refuse_app(APP_ERR_UNSUPPORTED);
     case APP_QUIT:
         a->quit = cmd->call;
         cmd->call = (app_call){ 0 };
@@ -366,11 +283,9 @@ static app_result execute(app *a, app_command *cmd)
     b = active_target(a, &r);
     if (!b) return r;
     if (cmd->verb == APP_CLOSE_DISCARD) {
-        r = app_buffers_close(b);
-        if (r.status == APP_OK) {
-            b->call = cmd->call;
-            cmd->call = (app_call){ 0 };
-        }
+        app_buffers_close(b);
+        b->call = cmd->call;
+        cmd->call = (app_call){ 0 };
         return r;
     }
     if (cmd->verb == APP_SAVE) {
@@ -384,37 +299,10 @@ static app_result execute(app *a, app_command *cmd)
     return edit_command(a, cmd, b);
 }
 
-/* The head's admitted edit: finish it, or hand it over once the journal
- * holds it, so that the stream stays usable. */
-static void continue_running(app *a, app_command *cmd)
-{
-    app_buffer *b = a->running;
-    app_result r = app_buffer_continue(b);
-    if (app_buffer_editing(b)) {
-        if (journal_state(a->log) == JOURNAL_HEALTHY) {
-            a->moved = true;
-            return;
-        }
-        app_send_suspended(a, &cmd->call, app_journal_why(a));
-        b->edit_call = cmd->call;
-    } else if (r.status == APP_OK) {
-        app_send_apply(a, &cmd->call, b);
-    } else {
-        app_send_refused(a, &cmd->call, r.why);
-    }
-    a->running = NULL;
-    app_conn_pop(&a->conn);
-    a->moved = true;
-}
-
 static void dispatch(app *a)
 {
     app_command *cmd = app_conn_head(&a->conn);
     if (!cmd) return;
-    if (a->running) {
-        continue_running(a, cmd);
-        return;
-    }
     app_result r = execute(a, cmd);
     switch (r.status) {
     case APP_WAIT: return;
@@ -422,8 +310,7 @@ static void dispatch(app *a)
     case APP_OK: break;
     }
     a->moved = true;
-    if (a->running) continue_running(a, cmd);
-    else app_conn_pop(&a->conn);
+    app_conn_pop(&a->conn);
 }
 
 /* ---- the turn ------------------------------------------------------------ */
@@ -432,7 +319,6 @@ static void route(const work_msg *m, void *ud)
 {
     app *a = ud;
     a->moved = true;
-    if (a->log && journal_receive(a->log, m)) return;
     app_buffers_mail(a, m);
 }
 
@@ -449,19 +335,12 @@ static void interest(app *a)
     else app_fail(a, app_why(APP_ORIGIN_OS, (int)err));
 }
 
-/* A gap is repaired by writing the held frame again: once per turn, so that
- * a disk that keeps refusing costs one attempt per event, not a loop. */
-static void repair(app *a)
-{
-    if (a->log && journal_state(a->log) == JOURNAL_GAP && journal_reconcile(a->log) != JOURNAL_WAIT)
-        a->moved = true;
-}
-
 /* A broken stream ends with its diagnosis on ID 0, after every command that
  * preceded it. */
 static void end_of_input(app *a)
 {
-    if (a->conn.state == APP_CONN_OPEN || a->conn.state == APP_CONN_NONE || a->conn.count || a->session == SESSION_DRAINING) return;
+    if (a->conn.state == APP_CONN_OPEN || a->conn.state == APP_CONN_NONE || a->conn.count ||
+        a->session != SESSION_SERVING) return;
     if (a->conn.ended_by != APP_ERR_NONE && app_conn_room(&a->conn, APP_REPLY_SMALL)) {
         app_reply r;
         app_diagnosis why = app_why(APP_ORIGIN_APP, (int)a->conn.ended_by);
@@ -485,14 +364,9 @@ app_step_result app_step(app *a)
     for (size_t i = 0; i < n; i++) mail |= ev[i].tag == TAG_POOL;
 
     if (app_conn_read(&a->conn)) a->moved = true;
-    repair(a);
     dispatch(a);
     if (a->window) app_window_step(a->window);
     if (mail) (void)work_mailbox_drain(a->pool, route, a);
-    if (a->log && journal_runnable(a->log)) {
-        journal_service(a->log);
-        a->moved = true;
-    }
     app_buffers_service(a);
     app_save_service(a);
     app_session_service(a);
@@ -509,18 +383,12 @@ app_step_result app_step(app *a)
 bool app_work_pending(const app *a)
 {
     if (a->end.step != APP_STEP_MORE) return false;
-    return a->moved || work_mailbox_pending(a->pool) || (a->log && journal_runnable(a->log));
+    return a->moved || work_mailbox_pending(a->pool);
 }
 
 uint64_t app_next_deadline_ns(const app *a)
 {
-    uint64_t at = a->window ? app_window_deadline_ns(a->window) : OS_DEADLINE_NEVER;
-    /* A broken journal takes no barrier; its repair is a turn of its own.
-     * A drain syncs everything itself. */
-    if (a->session == SESSION_SERVING && a->barrier == BARRIER_DUE && a->barrier_at < at &&
-        journal_state(a->log) == JOURNAL_HEALTHY)
-        at = a->barrier_at;
-    return at;
+    return a->window ? app_window_deadline_ns(a->window) : OS_DEADLINE_NEVER;
 }
 
 int app_wait_fd(const app *a) { return os_waitset_fd(&a->wait); }
@@ -535,15 +403,14 @@ static void release(app *a)
     if (a->entries.base) base_pool_free(&a->entries);
     if (a->files.base) base_pool_free(&a->files);
     if (a->counts.base) base_pool_free(&a->counts);
-    os_dir_close(&a->journal_dir);
     os_waitset_close(&a->wait);
     app_conn_close(&a->conn);
     base_arena_free(&memory);
 }
 
-app_result app_create(app **out, int command_fd, const char *journal_path)
+app_result app_create(app **out, int command_fd)
 {
-    ASSERT(out != NULL && journal_path != NULL);
+    ASSERT(out != NULL);
     /* (P) This struct, the pool, both connection buffers and one READ, each
      * padded by less than a cache line. */
     size_t size = sizeof(app) + sizeof(work_pool) + 2u * APP_CONN_BUFFER + APP_FRAME_MAX + 5u * 64u;
@@ -560,7 +427,6 @@ app_result app_create(app **out, int command_fd, const char *journal_path)
     work_pool *pool = base_arena_alloc(&memory, sizeof *pool, _Alignof(work_pool));
     /* Fresh reservations read as zero. */
     a->wait = (os_waitset)OS_WAITSET_INIT;
-    a->journal_dir = (os_dir)OS_DIR_INIT;
     a->memory = memory;
     a->generation = 1;
     os_err err = app_conn_init(&a->conn, &a->memory, command_fd);
@@ -576,20 +442,18 @@ app_result app_create(app **out, int command_fd, const char *journal_path)
     if (err == OS_OK) err = os_waitset_init(&a->wait);
     if (err == OS_OK)
         err = os_waitset_add(&a->wait, os_wake_fd(work_pool_wake(a->pool)), OS_WAIT_IN, TAG_POOL);
-    app_result r = err == OS_OK ? app_session_start(a, journal_path)
-                                : app_refuse(APP_ORIGIN_OS, (int)err);
-    if (r.status != APP_OK) {
+    if (err != OS_OK) {
         release(a);
-        return r;
+        return app_refuse(APP_ORIGIN_OS, (int)err);
     }
     interest(a);
     a->moved = true;
     *out = a;
-    return r;
+    return app_ok();
 }
 
 void app_destroy(app *a)
 {
-    ASSERT(a->end.step == APP_STEP_DONE && !a->first && !a->log);
+    ASSERT(a->end.step == APP_STEP_DONE && !a->first);
     release(a);
 }
