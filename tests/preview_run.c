@@ -172,7 +172,7 @@ static void press(uint8_t code, bool down)
 
 enum { CTRL = 0xffe3, SHIFT = 0xffe1, ENTER = 0xff0d, BACK = 0xff08, HOME = 0xff50, END = 0xff57, LEFT = 0xff51,
        UP = 0xff52, RIGHT = 0xff53, DOWN = 0xff54, PAGE_UP = 0xff55, PAGE_DOWN = 0xff56, ESC = 0xff1b, KP_ENTER = 0xff8d,
-       ALT = 0xffe9 };    /* X11/keysymdef.h */
+       ALT = 0xffe9, DELETE = 0xffff };    /* X11/keysymdef.h */
 
 static void chord(uint32_t mod, uint32_t mod2, uint32_t sym)
 {
@@ -389,6 +389,7 @@ static uint64_t status_hash(void)
     while (!(c)) { if (now_ms() > end_) fail(__LINE__, "never: " #c); nap(); } } while (0)
 
 static bool shows_caret(int row, int col) { picture p = look(); return caret_at(&p, row, col); }
+static bool shows_ink(int row, int col) { picture p = look(); return inked(&p, row, col); }
 
 /* ---- the editor ---------------------------------------------------------- */
 
@@ -1330,6 +1331,46 @@ static void question_replaced(void)
     linger();
     answer(ENTER);
     CHECK(ended() == 0 && holds_text(path, file_of("THEIRS")));
+}
+
+/* A question goes with the text it was asked about. Every key withdraws the
+ * one before it, so only a change that was under way when the save's answer
+ * came is left: a word delete, while the end of its word is looked for. */
+static void changed_while_asked(void)
+{
+    /* (M) [AC], load1 3: its end is found after 0.7 to 1.7 s; the save's answer writes no
+     * file. Were it ever later than that, its question would stay and the case fail. */
+    enum { WORD = 16 << 20, ROW = FIRST_SAID + (int)(sizeof says_what / sizeof *says_what) };
+    int status;
+    const char *path = in_root("changed.txt"), *const args[] = { path, NULL }, *before = file_of("mine");
+    size_t said = strlen(before), length = said + WORD;
+    char *text = malloc(length);
+    CHECK(text);
+    memcpy(text, before, said);
+    memset(text + said, 'w', WORD);
+    put(path, text, length);
+    CHECK(chmod(path, 0444) == 0);
+    start(args);
+    key('a');
+    key(HOME);
+    for (int row = 0; row < ROW; row++) key(DOWN);
+    WAIT_FOR(shows_caret(ROW, 0));
+    ask_for(PROTECTED);
+    withdraw(ask_protected);
+    hold_loop();
+    chord(CTRL, 0, 's');
+    chord(CTRL, 0, DELETE);
+    free_loop();
+    uint64_t t0 = now_ms();
+    WAIT_FOR(!shows_ink(ROW, 1));
+    (void)printf("a word of %d MiB is gone after %llu ms\n", WORD >> 20, (unsigned long long)(now_ms() - t0));
+    linger();
+    CHECK(!says(ask_protected));
+    answer(ENTER);
+    linger();
+    CHECK(alive(&status) && title_marked() && holds(path, text, length));
+    free(text);
+    quit_discard();
 }
 
 /* An answer given before the question is presented does nothing: not one that
@@ -2490,7 +2531,7 @@ int main(int argc, char **argv)
         CASE(private_display), CASE(edit_save_quit), CASE(wrong_bytes), CASE(server_hangs),
         CASE(early_resize), CASE(small_sizes), CASE(unseen), CASE(waiting),
         CASE(replace_asks), CASE(write_protected), CASE(font_sizes), CASE(discard_asks), CASE(double_quit), CASE(double_save),
-        CASE(held_quit), CASE(held_save), CASE(questions), CASE(question_replaced), CASE(early_answer), CASE(narrow_question),
+        CASE(held_quit), CASE(held_save), CASE(questions), CASE(question_replaced), CASE(changed_while_asked), CASE(early_answer), CASE(narrow_question),
         CASE(unmapped_question), CASE(late_answer), CASE(small_question),
         CASE(held_in_window), CASE(held_in_grab), CASE(no_key_list), CASE(new_facts), CASE(answered_twice),
         CASE(measure), CASE(new_file), CASE(save_behind), CASE(slow_quit),
