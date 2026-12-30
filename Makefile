@@ -585,7 +585,8 @@ check-lints: check-layout-exports
 .PHONY: check-layout-exports
 check-layout-exports: $(call libs_desc,rel) $(B)/rel/src/main.o
 	python3 -B tools/check_exports.py $(symbol_inputs) --module layout
-$(foreach c,rel san tsan,$(eval $(B)/$(c)/tests/layout_test: $(B)/$(c)/src/layout/layout_test_hooks.o))
+# The meter is part of the owner, so every object of the module is the variant.
+$(foreach c,rel san tsan,$(eval $(B)/$(c)/tests/layout_test: $(patsubst src/%.c,$(B)/$(c)/src/%_test_hooks.o,$(wildcard src/layout/*.c))))
 
 # Font async meters the real UI path and stages worker interleavings at its API seams.
 $(foreach c,rel san tsan,$(eval $(B)/$(c)/tests/font_async_test: $(B)/$(c)/src/font/font_async_test_hooks.o))

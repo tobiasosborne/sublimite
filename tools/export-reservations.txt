@@ -159,6 +159,21 @@ layout_open wave2-viewport-layout-spec # Prepay stages, directories and cells.
 layout_present wave2-viewport-layout-spec # Install a matching picture.
 layout_row_at wave2-viewport-layout-spec # Borrow a certified row for paint.
 layout_step wave2-viewport-layout-spec # Advance an intent using shared credits.
+# Calls between the files of layout, declared in src/layout/private.h.
+layout_load_retire v2-0fv.47 # layout.c takes back a finished reader at the start of a step.
+layout_load_abandon v2-0fv.47 # layout.c gives up a read when its request ends.
+layout_load_read v2-0fv.47 # layout.c validates a mapped source before it publishes.
+layout_load_window v2-0fv.47 # plan.c lends bytes to the motion.
+layout_load_logical v2-0fv.47 # plan.c answers line ranks, layout.c labels the first row.
+layout_load_line v2-0fv.47 # plan.c and emit.c load a display line.
+layout_load_clip v2-0fv.47 # plan.c and emit.c reload the prefix of a clipped row.
+layout_load_at v2-0fv.47 # plan.c finds the line of a planned wrapped row again.
+layout_load_clusters v2-0fv.47 # plan.c and emit.c decode a line as far as they need it.
+layout_plan_query v2-0fv.47 # layout.c gives it to the motion as its port.
+layout_plan_band v2-0fv.47 # layout.c drives the row choice.
+layout_plan_place v2-0fv.47 # layout.c drives the row choice.
+layout_plan_reveal v2-0fv.47 # layout.c scrolls a clipped row to its caret.
+layout_emit_row v2-0fv.47 # layout.c fills the candidate picture.
 font_async_measure wave2-font-spec # Check the two-bank storage and publication grant.
 font_async_open wave2-font-spec # Prepay the owner and bind the cold ASCII sheet.
 font_async_request wave2-font-spec # Copy the newest size and font selection.
