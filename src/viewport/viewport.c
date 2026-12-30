@@ -544,8 +544,197 @@ static void line_found(viewport_motion *m, uint64_t off)
     m->phase = FINISHED;
 }
 
-static void active_row(viewport_motion *m, viewport_evidence e)
+static viewport_progress ask(const viewport_port *port, size_t *credits, viewport_request q,
+                             viewport_evidence *e)
 {
+    return port->query(port->ctx, &q, credits, e);
+}
+
+static viewport_progress seek_line(viewport_motion *m, const viewport_port *port, size_t *credits)
+{
+    viewport_evidence e;
+    viewport_progress result = ask(port, credits, (viewport_request){
+        .kind = VP_LOGICAL_START, .as.logical_start = {m->in.target}}, &e);
+    if (result != VP_DONE)
+        return result;
+    if (!e.exact)
+        return VP_WAIT;
+    m->out.top.byte = e.off;
+    m->out.top.subrow_q8 = 0;
+    m->phase = FINISHED;
+    return VP_DONE;
+}
+
+static viewport_progress rank(viewport_motion *m, const viewport_port *port, size_t *credits)
+{
+    viewport_evidence e;
+    viewport_progress result = ask(port, credits, (viewport_request){
+        .kind = VP_LOGICAL_RANK, .as.logical_rank = {m->endpoint}}, &e);
+    if (result != VP_DONE)
+        return result;
+    if (e.exact) {
+        m->line = e.count + (m->bound == BOUND_HIGH);
+        m->phase = LINE_START;
+    } else {
+        m->line = UINT64_MAX;
+        m->cursor = m->endpoint;
+        m->phase = m->bound == BOUND_HIGH ? RAW_NEXT : RAW_BACK;
+    }
+    return VP_DONE;
+}
+
+/* Without an exact start the line's edge is looked for byte by byte. */
+static viewport_progress line_start(viewport_motion *m, const viewport_port *port, size_t *credits)
+{
+    viewport_evidence e;
+    viewport_progress result = ask(port, credits, (viewport_request){
+        .kind = VP_LOGICAL_START, .as.logical_start = {m->line}}, &e);
+    if (result != VP_DONE)
+        return result;
+    if (e.exact) {
+        line_found(m, e.off);
+        return VP_DONE;
+    }
+    m->cursor = m->endpoint;
+    m->phase = RAW_BACK;
+    if (m->bound != BOUND_LOW) {
+        if (e.count + 1 == m->line && e.off > m->endpoint)
+            m->cursor = e.off;
+        m->line = UINT64_MAX;
+        m->phase = RAW_NEXT;
+    }
+    return VP_DONE;
+}
+
+static viewport_progress raw_back(viewport_motion *m, const viewport_port *port, size_t *credits)
+{
+    uint8_t byte;
+    if (!m->cursor) {
+        line_found(m, 0);
+        return VP_DONE;
+    }
+    viewport_progress result = take_byte(m, port, credits, m->cursor - 1, &byte);
+    if (result != VP_DONE)
+        return result;
+    if (byte == '\n')
+        line_found(m, m->cursor);
+    else
+        --m->cursor;
+    return VP_DONE;
+}
+
+static viewport_progress raw_next(viewport_motion *m, const viewport_port *port, size_t *credits)
+{
+    uint8_t byte;
+    if (m->cursor == m->length) {
+        line_found(m, m->cursor);
+        return VP_DONE;
+    }
+    viewport_progress result = take_byte(m, port, credits, m->cursor, &byte);
+    if (result != VP_DONE)
+        return result;
+    ++m->cursor;
+    if (byte == '\n')
+        line_found(m, m->cursor);
+    return VP_DONE;
+}
+
+/* A walk from inside a scalar starts at the scalar's edge. */
+static viewport_progress endpoint(viewport_motion *m, const viewport_port *port, size_t *credits)
+{
+    uint8_t byte = 0; /* neither end of the text is inside a scalar */
+    if (m->cursor && m->cursor != m->length) {
+        viewport_progress result = take_byte(m, port, credits, m->cursor, &byte);
+        if (result != VP_DONE)
+            return result;
+    }
+    if (continuation(byte)) {
+        m->pos = m->cursor;
+        m->start = m->cursor - min_u64(m->cursor, sizeof m->unit - 1);
+        m->phase = SCALAR_LEAD;
+    } else {
+        start_walk(m);
+    }
+    return VP_DONE;
+}
+
+static viewport_progress scalar_lead(viewport_motion *m, const viewport_port *port, size_t *credits)
+{
+    uint8_t byte;
+    viewport_progress result = take_byte(m, port, credits, m->pos - 1, &byte);
+    if (result != VP_DONE)
+        return result;
+    --m->pos;
+    if (!continuation(byte)) {
+        m->limit = m->length;
+        m->phase = SCALAR_EDGE;
+    } else if (m->pos == m->start) {
+        start_walk(m);
+    }
+    return VP_DONE;
+}
+
+static viewport_progress scalar_edge(viewport_motion *m, const viewport_port *port, size_t *credits,
+                                     size_t *ceiling)
+{
+    const uint8_t *p;
+    size_t n;
+    viewport_progress result = scalar(m, port, credits, &p, &n);
+    if (result != VP_DONE)
+        return result;
+    if (!pay_decode(m, credits, ceiling, n))
+        return VP_MORE;
+    utf8_step unit = utf8_decode(p, n);
+    uint64_t end = m->pos + unit.len;
+    if (unit.valid && end > m->cursor)
+        m->cursor = m->direction == WALK_BACKWARD ? m->pos : end;
+    m->fragment = 0;
+    start_walk(m);
+    return VP_DONE;
+}
+
+static viewport_progress top_row(viewport_motion *m, const viewport_port *port, size_t *credits)
+{
+    viewport_evidence e;
+    viewport_progress result = ask(port, credits, (viewport_request){
+        .kind = VP_ROW, .as.row = {m->out.top.byte, false}}, &e);
+    if (result != VP_DONE)
+        return result;
+    m->out.top.byte = e.row.byte;
+    m->phase = TOP_NEIGHBOR;
+    return VP_DONE;
+}
+
+static viewport_progress top_neighbor(viewport_motion *m, const viewport_port *port, size_t *credits)
+{
+    viewport_evidence e;
+    bool relative = !page(m->in.action);
+    int64_t delta = !relative ? m->displacement : m->displacement < 0 ? -1 : 1;
+    viewport_progress result = ask(port, credits, (viewport_request){
+        .kind = VP_NEIGHBOR, .as.neighbor = {m->out.top.byte, false, delta}}, &e);
+    if (result != VP_DONE)
+        return result;
+    /* A unit step returning its source proves a clamp. A final
+     * successful step onto a boundary preserves the modulus. */
+    if (relative && e.row.byte == m->out.top.byte) {
+        m->out.top.subrow_q8 = 0;
+        m->phase = FINISHED;
+        return VP_DONE;
+    }
+    m->out.top.byte = e.row.byte;
+    m->displacement -= delta;
+    if (!m->displacement)
+        m->phase = FINISHED;
+    return VP_DONE;
+}
+
+static viewport_progress active_row(viewport_motion *m, const viewport_port *port, size_t *credits)
+{
+    viewport_evidence e;
+    viewport_progress result = ask(port, credits, (viewport_request){.kind = VP_ROW,
+        .as.row = {m->in.selection.caret, m->in.origin.top.visual_end}}, &e);
+    if (result != VP_DONE)
+        return result;
     m->row = e.row;
     if (m->in.action == VIEWPORT_HOME) {
         if (e.row.continuation)
@@ -559,6 +748,116 @@ static void active_row(viewport_motion *m, viewport_evidence e)
             m->out.selection.preferred_col = e.screen_column;
         m->phase = CARET_NEIGHBOR;
     }
+    return VP_DONE;
+}
+
+/* The caret has its place. A page moves the top as well. */
+static void caret_moved(viewport_motion *m, uint64_t byte, bool trailing)
+{
+    move(m, byte, trailing);
+    if (page(m->in.action))
+        m->phase = TOP_NEIGHBOR;
+}
+
+static viewport_progress caret_neighbor(viewport_motion *m, const viewport_port *port, size_t *credits)
+{
+    viewport_evidence e;
+    viewport_progress result = ask(port, credits, (viewport_request){
+        .kind = VP_NEIGHBOR, .as.neighbor = {
+            m->in.selection.caret, m->in.origin.top.visual_end, m->displacement}}, &e);
+    if (result != VP_DONE)
+        return result;
+    if (e.row.byte == m->row.byte) {
+        caret_moved(m, m->displacement < 0 ? 0 : m->length, false);
+    } else {
+        m->row = e.row;
+        m->phase = COLUMN;
+    }
+    return VP_DONE;
+}
+
+static viewport_progress column(viewport_motion *m, const viewport_port *port, size_t *credits)
+{
+    viewport_evidence e;
+    viewport_progress result = ask(port, credits, (viewport_request){.kind = VP_COLUMN,
+        .as.column = {m->row.byte, m->out.selection.preferred_col}}, &e);
+    if (result == VP_DONE)
+        caret_moved(m, e.point, shared_end(m->row, e.point));
+    return result;
+}
+
+static viewport_progress segment(viewport_motion *m, const viewport_port *port, size_t *credits)
+{
+    viewport_evidence e;
+    viewport_progress result = ask(port, credits, (viewport_request){.kind = VP_ROW,
+        .as.row = {m->cursor - (m->direction == WALK_BACKWARD), false}}, &e);
+    if (result != VP_DONE)
+        return result;
+    m->row = e.row;
+    if (m->direction == WALK_FORWARD)
+        scan_begin(m, m->cursor, min_u64(m->row.next, m->length));
+    else if (m->in.action == VIEWPORT_SELECT_WORD && e.row.newline && m->cursor > e.row.end)
+        m->phase = FINISHED;
+    else
+        scan_back(m);
+    return VP_DONE;
+}
+
+/* Back to where a cluster surely starts: between two ASCII bytes other than
+ * CR and LF, or at the row's start. */
+static viewport_progress probe(viewport_motion *m, const viewport_port *port, size_t *credits)
+{
+    uint8_t byte;
+    viewport_progress result = take_byte(m, port, credits, m->pos - 1, &byte);
+    if (result != VP_DONE)
+        return result;
+    --m->pos;
+    bool ascii = byte < 0x80 && byte != '\r' && byte != '\n';
+    if (ascii && m->proof_right < 0x80) {
+        scan_begin(m, m->pos + 1, m->cursor);
+        m->unit[0] = m->proof_right; /* Already read by the proof. */
+        m->fragment = 1;
+    } else if (m->pos == m->row.byte) {
+        scan_begin(m, m->pos, m->cursor);
+    }
+    m->proof_right = ascii ? byte : 0x80;
+    return VP_DONE;
+}
+
+static viewport_progress forward(viewport_motion *m, const viewport_port *port, size_t *credits,
+                                 size_t *ceiling)
+{
+    if (m->cluster == m->limit) {
+        finish_segment(m);
+        return VP_DONE;
+    }
+    const uint8_t *p;
+    size_t used, n;
+    viewport_progress result = scalar(m, port, credits, &p, &n);
+    if (result != VP_DONE)
+        return result;
+    bool first = m->pos == m->cluster && m->in.action != VIEWPORT_LEFT &&
+                 m->in.action != VIEWPORT_RIGHT;
+    if (first && !m->classified) {
+        if (!pay_decode(m, credits, ceiling, n))
+            return VP_MORE;
+        if (!admit_cluster(m, utf8_decode(p, n))) {
+            m->fragment = 0;
+            return VP_DONE;
+        }
+        m->classified = true;
+    }
+    if (!pay_decode(m, credits, ceiling, n ? n : 1))
+        return VP_MORE;
+    int decoded = utf8_grapheme_step(&m->seg, p, n, 1, n == m->limit - m->pos, &used);
+    m->fragment = 0;
+    m->pos += used;
+    if (decoded == UTF8_G_END) {
+        m->classified = false;
+        cluster_found(m);
+        m->cluster = m->pos;
+    }
+    return VP_DONE;
 }
 
 viewport_progress viewport_motion_step(viewport_motion *m, const viewport_port *port,
@@ -568,237 +867,29 @@ viewport_progress viewport_motion_step(viewport_motion *m, const viewport_port *
         return VP_MORE;
     size_t ceiling = UTF8_GRAPHEME_BUDGET - m->decode_paid;
     while (m->phase != FINISHED && *credits) {
-        viewport_evidence e;
-        viewport_request q;
-        viewport_progress result;
-        uint64_t caret = m->in.selection.caret;
-        uint8_t byte;
+        viewport_progress result = VP_DONE;
         switch (m->phase) {
-        case SEEK_LINE:
-        case LINE_START:
-            q = (viewport_request){.kind = VP_LOGICAL_START,
-                .as.logical_start = {m->phase == SEEK_LINE ? m->in.target : m->line}};
-            if ((result = port->query(port->ctx, &q, credits, &e)) != VP_DONE)
-                return result;
-            if (m->phase == SEEK_LINE) {
-                if (!e.exact)
-                    return VP_WAIT;
-                m->out.top.byte = e.off;
-                m->out.top.subrow_q8 = 0;
-                m->phase = FINISHED;
-            } else if (e.exact) {
-                line_found(m, e.off);
-            } else if (m->bound == BOUND_LOW) {
-                m->cursor = m->endpoint;
-                m->phase = RAW_BACK;
-            } else {
-                m->cursor = m->endpoint;
-                if (e.count + 1 == m->line && e.off > m->endpoint)
-                    m->cursor = e.off;
-                m->line = UINT64_MAX;
-                m->phase = RAW_NEXT;
-            }
-            break;
-        case RANK:
-            q = (viewport_request){.kind = VP_LOGICAL_RANK, .as.logical_rank = {m->endpoint}};
-            if ((result = port->query(port->ctx, &q, credits, &e)) != VP_DONE)
-                return result;
-            if (e.exact) {
-                m->line = e.count + (m->bound == BOUND_HIGH);
-                m->phase = LINE_START;
-            } else {
-                m->line = UINT64_MAX;
-                m->cursor = m->endpoint;
-                m->phase = m->bound == BOUND_HIGH ? RAW_NEXT : RAW_BACK;
-            }
-            break;
-        case RAW_BACK:
-            if (!m->cursor) {
-                line_found(m, 0);
-                break;
-            }
-            if ((result = take_byte(m, port, credits, m->cursor - 1, &byte)) != VP_DONE)
-                return result;
-            if (byte == '\n')
-                line_found(m, m->cursor);
-            else
-                --m->cursor;
-            break;
-        case RAW_NEXT:
-            if (m->cursor == m->length) {
-                line_found(m, m->cursor);
-                break;
-            }
-            if ((result = take_byte(m, port, credits, m->cursor, &byte)) != VP_DONE)
-                return result;
-            ++m->cursor;
-            if (byte == '\n')
-                line_found(m, m->cursor);
-            break;
-        case ENDPOINT:
-            if (!m->cursor || m->cursor == m->length) {
-                start_walk(m);
-                break;
-            }
-            if ((result = take_byte(m, port, credits, m->cursor, &byte)) != VP_DONE)
-                return result;
-            if (continuation(byte)) {
-                m->pos = m->cursor;
-                m->start = m->cursor - min_u64(m->cursor, sizeof m->unit - 1);
-                m->phase = SCALAR_LEAD;
-            } else {
-                start_walk(m);
-            }
-            break;
-        case SCALAR_LEAD:
-            if ((result = take_byte(m, port, credits, m->pos - 1, &byte)) != VP_DONE)
-                return result;
-            --m->pos;
-            if (!continuation(byte)) {
-                m->limit = m->length;
-                m->phase = SCALAR_EDGE;
-            } else if (m->pos == m->start) {
-                start_walk(m);
-            }
-            break;
-        case SCALAR_EDGE: {
-            const uint8_t *p;
-            size_t n;
-            if ((result = scalar(m, port, credits, &p, &n)) != VP_DONE)
-                return result;
-            if (!pay_decode(m, credits, &ceiling, n))
-                return VP_MORE;
-            utf8_step unit = utf8_decode(p, n);
-            uint64_t end = m->pos + unit.len;
-            if (unit.valid && end > m->cursor)
-                m->cursor = m->direction == WALK_BACKWARD ? m->pos : end;
-            m->fragment = 0;
-            start_walk(m);
-            break;
+        case SEEK_LINE: result = seek_line(m, port, credits); break;
+        case TOP_ROW: result = top_row(m, port, credits); break;
+        case TOP_NEIGHBOR: result = top_neighbor(m, port, credits); break;
+        case ACTIVE_ROW: result = active_row(m, port, credits); break;
+        case CARET_NEIGHBOR: result = caret_neighbor(m, port, credits); break;
+        case COLUMN: result = column(m, port, credits); break;
+        case ENDPOINT: result = endpoint(m, port, credits); break;
+        case SCALAR_LEAD: result = scalar_lead(m, port, credits); break;
+        case SCALAR_EDGE: result = scalar_edge(m, port, credits, &ceiling); break;
+        case SEGMENT: result = segment(m, port, credits); break;
+        case PROBE: result = probe(m, port, credits); break;
+        case FORWARD: result = forward(m, port, credits, &ceiling); break;
+        case REVERSE: --*credits; reverse_cluster(m); break;
+        case RANK: result = rank(m, port, credits); break;
+        case LINE_START: result = line_start(m, port, credits); break;
+        case RAW_BACK: result = raw_back(m, port, credits); break;
+        case RAW_NEXT: result = raw_next(m, port, credits); break;
+        case FINISHED: break;
         }
-        case TOP_ROW:
-        case ACTIVE_ROW:
-        case SEGMENT: {
-            bool segment = m->phase == SEGMENT;
-            bool top = m->phase == TOP_ROW;
-            uint64_t point = segment ? m->cursor - (m->direction == WALK_BACKWARD) : caret;
-            q = (viewport_request){.kind = VP_ROW, .as.row = {
-                top ? m->out.top.byte : point, !top && !segment && m->in.origin.top.visual_end}};
-            if ((result = port->query(port->ctx, &q, credits, &e)) != VP_DONE)
-                return result;
-            if (top) {
-                m->out.top.byte = e.row.byte;
-                m->phase = TOP_NEIGHBOR;
-            } else if (!segment) {
-                active_row(m, e);
-            } else {
-                m->row = e.row;
-                if (m->direction == WALK_FORWARD)
-                    scan_begin(m, m->cursor, min_u64(m->row.next, m->length));
-                else if (m->in.action == VIEWPORT_SELECT_WORD && e.row.newline && m->cursor > e.row.end)
-                    m->phase = FINISHED;
-                else
-                    scan_back(m);
-            }
-            break;
-        }
-        case TOP_NEIGHBOR:
-        case CARET_NEIGHBOR: {
-            bool top = m->phase == TOP_NEIGHBOR;
-            bool relative = top && !page(m->in.action);
-            int64_t delta = m->displacement;
-            if (relative)
-                delta = delta < 0 ? -1 : 1;
-            q = (viewport_request){.kind = VP_NEIGHBOR, .as.neighbor = {
-                top ? m->out.top.byte : caret, !top && m->in.origin.top.visual_end, delta}};
-            if ((result = port->query(port->ctx, &q, credits, &e)) != VP_DONE)
-                return result;
-            if (top) {
-                /* A unit step returning its source proves a clamp. A final
-                 * successful step onto a boundary preserves the modulus. */
-                if (relative && e.row.byte == m->out.top.byte) {
-                    m->out.top.subrow_q8 = 0;
-                    m->phase = FINISHED;
-                } else {
-                    m->out.top.byte = e.row.byte;
-                    m->displacement -= delta;
-                    if (!m->displacement)
-                        m->phase = FINISHED;
-                }
-            } else if (e.row.byte == m->row.byte) {
-                move(m, m->displacement < 0 ? 0 : m->length, false);
-                if (page(m->in.action))
-                    m->phase = TOP_NEIGHBOR;
-            } else {
-                m->row = e.row;
-                m->phase = COLUMN;
-            }
-            break;
-        }
-        case COLUMN:
-            q = (viewport_request){.kind = VP_COLUMN,
-                .as.column = {m->row.byte, m->out.selection.preferred_col}};
-            if ((result = port->query(port->ctx, &q, credits, &e)) != VP_DONE)
-                return result;
-            move(m, e.point, shared_end(m->row, e.point));
-            if (page(m->in.action))
-                m->phase = TOP_NEIGHBOR;
-            break;
-        case PROBE: {
-            if ((result = take_byte(m, port, credits, m->pos - 1, &byte)) != VP_DONE)
-                return result;
-            --m->pos;
-            bool ascii = byte < 0x80 && byte != '\r' && byte != '\n';
-            if (ascii && m->proof_right < 0x80) {
-                scan_begin(m, m->pos + 1, m->cursor);
-                m->unit[0] = m->proof_right; /* Already read by the proof. */
-                m->fragment = 1;
-            } else if (m->pos == m->row.byte) {
-                scan_begin(m, m->pos, m->cursor);
-            }
-            m->proof_right = ascii ? byte : 0x80;
-            break;
-        }
-        case FORWARD: {
-            if (m->cluster == m->limit) {
-                finish_segment(m);
-                break;
-            }
-            const uint8_t *p;
-            size_t used, n;
-            result = scalar(m, port, credits, &p, &n);
-            if (result != VP_DONE)
-                return result;
-            bool first = m->pos == m->cluster && m->in.action != VIEWPORT_LEFT &&
-                         m->in.action != VIEWPORT_RIGHT;
-            if (first && !m->classified) {
-                if (!pay_decode(m, credits, &ceiling, n))
-                    return VP_MORE;
-                if (!admit_cluster(m, utf8_decode(p, n))) {
-                    m->fragment = 0;
-                    break;
-                }
-                m->classified = true;
-            }
-            if (!pay_decode(m, credits, &ceiling, n ? n : 1))
-                return VP_MORE;
-            int decoded = utf8_grapheme_step(&m->seg, p, n, 1, n == m->limit - m->pos, &used);
-            m->fragment = 0;
-            m->pos += used;
-            if (decoded == UTF8_G_END) {
-                m->classified = false;
-                cluster_found(m);
-                m->cluster = m->pos;
-            }
-            break;
-        }
-        case REVERSE:
-            --*credits;
-            reverse_cluster(m);
-            break;
-        case FINISHED:
-            break;
-        }
+        if (result != VP_DONE)
+            return result;
     }
     if (m->phase != FINISHED)
         return VP_MORE;
