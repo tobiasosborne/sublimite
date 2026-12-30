@@ -251,6 +251,12 @@ LDFLAGS_journal_recover_model_test := -Wl,--wrap=os_file_sync,--wrap=os_dir_sync
 $(B)/fuzz/journal_recover_fuzz: private LDLIBS += -Wl,--wrap=os_file_sync,--wrap=os_dir_sync
 LDFLAGS_journal_recover_test := -Wl,--wrap=os_file_pread,--wrap=os_file_pwrite,--wrap=os_file_sync,--wrap=os_dir_sync,--wrap=os_file_set_size,--wrap=os_rename_at,--wrap=base_arena_init,--wrap=work_submit,--wrap=file_open_begin,--wrap=file_close_finish,--wrap=journal_recovery_fetch
 $(B)/fuzz/journal_writer_fuzz: private LDLIBS += -Wl,--wrap=os_file_pwrite_once,--wrap=os_file_sync_data,--wrap=work_submit
+# recover: every call that changes a file is a place to die, to fail or to wait.
+RECOVER_WRAPS := $(foreach s,file_open_at file_pwrite file_pwrite_once file_set_size file_sync dir_sync \
+                   rename_at unlink_at file_try_lock,-Wl,--wrap=os_$(s))
+LDFLAGS_recover_test := $(RECOVER_WRAPS)
+LDFLAGS_recover_kill_test := $(RECOVER_WRAPS)
+LDFLAGS_recover_pair_test := $(RECOVER_WRAPS)
 # Render probes inspect the real owner slot and retained scene.
 render_hooks = $(B)/$(1)/src/render/render_test_hooks.o $(B)/$(1)/src/render/render_null_test_hooks.o
 $(foreach c,rel san tsan,$(eval $(B)/$(c)/tests/render_test: $(call render_hooks,$(c))))

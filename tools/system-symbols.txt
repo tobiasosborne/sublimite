@@ -67,6 +67,7 @@ fstatat                os # directory-relative metadata
 fsync                  os # flush file or directory data and metadata
 ftruncate              os # resize a file
 getcwd                 os # current working directory
+getdents64             os # list a directory (os_dir_list)
 getenv                 os # lookup in the process environment
 getpagesize            os # Linux base page size
 getsockopt             os # SO_PEERCRED peer user ID of a local stream

@@ -25,6 +25,7 @@ INTRA_RULES = [
     # L2 persist
     "file < journal < savectl",
     "journal < edit",
+    "file < recover",
     # L3 gfx_plat: x11 and wayland are unrelated; neither may see the other.
     "plat < x11,wayland",
     "x11,wayland < plat_factory",

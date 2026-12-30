@@ -220,6 +220,10 @@ void os_dir_close(os_dir *d);
 os_err os_dir_create(const char *path);
 /* Flushes completed namespace changes through fsync on the directory. */
 os_err os_dir_sync(os_dir *d);
+/* Calls each once for every entry of dir but "." and "..", in no order; name is
+ * borrowed for the call. An entry made or removed meanwhile, by each too, may or
+ * may not be told. Never allocates. */
+os_err os_dir_list(const os_dir *dir, void (*each)(void *ctx, const char *name), void *ctx);
 
 enum { OS_STAT_NOFOLLOW = 1u << 0 };
 os_err os_stat_at(const os_dir *dir, const char *name, unsigned flags, os_stat *st);

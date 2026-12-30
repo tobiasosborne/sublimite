@@ -1,5 +1,6 @@
 #include "os/os.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -521,6 +522,30 @@ os_err os_dir_sync(os_dir *d)
     int synced;
     RETRY(synced, fsync(d->fd));
     return synced ? fail() : OS_OK;
+}
+
+os_err os_dir_list(const os_dir *dir, void (*each)(void *ctx, const char *name), void *ctx)
+{
+    /* Its own descriptor: the position is part of the open directory. */
+    int fd;
+    RETRY(fd, openat(dir->fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    if (fd < 0) return fail();
+    /* (G) 4 KiB of records; the largest is 19 B, a name and its NUL (P,
+     * getdents64(2)), so each read returns at least one. */
+    _Alignas(struct dirent64) char buf[4096];
+    ssize_t n;
+    for (;;) {
+        RETRY(n, getdents64(fd, buf, sizeof buf));
+        if (n <= 0) break;
+        for (ssize_t at = 0; at < n;) {
+            const struct dirent64 *d = (const void *)(buf + at);
+            if (strcmp(d->d_name, ".") != 0 && strcmp(d->d_name, "..") != 0) each(ctx, d->d_name);
+            at += d->d_reclen;
+        }
+    }
+    os_err rc = n < 0 ? fail() : OS_OK;
+    (void)close(fd);
+    return rc;
 }
 
 os_err os_stat_at(const os_dir *dir, const char *name, unsigned flags, os_stat *st)
