@@ -16,8 +16,8 @@ the way back). One image shared by all texts tied unrelated files together. The 
 ## The one idea
 
 **The text in memory is the truth. A recovery file is a copy derived from it, and can be thrown away and written again at any
-time.** Its failure never refuses, delays or undoes an edit or a save. Every repair is the same operation: write a new one from the
-live text.
+time.** Its failure never refuses or undoes an edit or a save; a save may wait for its write to end. Every repair is the same
+operation: write a new one from the live text.
 
 ## Recovery files
 
@@ -39,28 +39,34 @@ live text.
   nothing about it.
 - Append after the commit, with one write, before the frame is submitted. Sync by an idle barrier, on a worker.
 - **Every file is born as `<id>.tmp`**, locked, written, then renamed to `<id>`. The lock is on the file and held while its text is open.
-  So two editors can run, and each has recovery for its own texts. No lock available: OFF.
+  So two editors can run, and each has recovery for its own texts. A `.tmp` of our own that cannot be locked, or whose rename finds
+  no file, is a failed rebuild: OFF and retry, never a write to it.
 - **rebuild:** a worker writes `<id>.tmp` from a snapshot and syncs it; the UI appends the edits made meanwhile and renames it. It is the only
   answer to: a failed write or sync, a disk that has room again, a record too large for the typing path, a BASE that somebody
-  replaced. If it would hold more literal bytes than the threshold above which files are mapped, it is not tried: OFF until the next save.
+  replaced. Its BASE is the version we read or last saved, never one that another program just put there. If it would hold more literal bytes than the threshold above which files are mapped, it is not tried: OFF until the next save.
   There is no rebuild for growth: a save empties the file.
-- **Only the UI renames or removes** a recovery file, and only when no job of that text runs. A discard waits for the job.
+- **Only the UI renames or removes** a recovery file, and only when no job of that text runs. A discard waits for the job, unlinks,
+  then releases the lock.
+- **`recover/` itself is synced** after `<id>` by every barrier and by step 4 of a save, and after a removal. All syncs run on a worker.
+- A clean text that is edited while it is being saved gets no `<id>` before the save ends; the state shows it at once.
 - State, one enum: NONE, CURRENT (`<id>` holds every edit), REBUILDING, OFF(reason). Appends happen in CURRENT only, so nothing is ever
   written behind a hole. OFF shows "Crash recovery is off: <reason>" and retries by a timer while the text is unsaved.
 
 ## Saving
 
-One operation, one struct, one enum. Per text at most one save or rebuild at a time; a save ends a running rebuild.
+One operation, one struct, one enum. Per text at most one save or rebuild at a time. A save waits for a running rebuild; if that
+takes longer than a moment the row says "Saving…".
 
-1. UI: take snapshot S at record k.
+1. UI: take snapshot S at record k, after that wait.
 2. Worker: look at the destination (questions as today); write the temp file and sync it.
 3. UI: if CURRENT, append SAVED{k, path, identity of the temp}.
-4. Worker: sync `<id>`; check the destination again, rename the temp over it, sync its directory.
-5. UI: saved and nothing typed since S: remove `<id>`. Otherwise it stays as it is.
+4. Worker: sync `<id>` and `recover/`; check the destination again, rename the temp over it, sync its directory.
+5. UI: saved and nothing typed since S: remove `<id>`. Otherwise it stays as it is. Until the directory sync has succeeded `<id>` is
+   neither removed nor rebuilt.
 
 - **Failed** means before the rename: the file is untouched and `<id>` still complete. A directory sync that fails after the rename is
   retried; the file is ours, nothing is undone.
-- If SAVED cannot be appended or synced, the save goes on without it, the state is OFF, and `<id>` is removed after the rename.
+- If SAVED cannot be appended or synced, the save goes on without it, the state is OFF, and `<id>` is removed in step 5.
 - After every save, whatever its outcome: a text with unsaved edits whose file is not CURRENT is rebuilt.
 
 In place (hard links, a file the user may write but does not own; step 3): never for a mapped text, whose own bytes would change
@@ -69,15 +75,21 @@ ordinary question, because a crash in mid-write would then destroy the file.
 
 ## Start
 
-Delete each `<id>.tmp` that can be locked. For each `<id>` that can be locked and is still the file at that name, alone:
+Delete each `<id>.tmp` that can be locked and is still the file at that name. For each `<id>` of which the same holds, alone (one without
+a whole TEXT promised nothing and is deleted silently):
 1. Read records up to the first that is not whole. A bad one with more behind it means damage: what came before is recovered, the file is
    kept aside, the user is told its path.
 2. The newest SAVED whose file is at its path: the text is that file plus the edits after k. None: from TEXT.
-3. Text equals the file: remove `<id>`. The file it rests on is at the path, or the path is free: an ordinary unsaved text. The file is
+3. Read from TEXT while a SAVED names another path than the header's (non-empty) one: always `.recovered`, named after that SAVED.
+   Text equals the file: remove `<id>`. The file it rests on is at the path, or the path is free: an ordinary unsaved text. The file is
    another version: open the file, and make the text **an ordinary unsaved text named NAME.recovered** (the first free name), with a
    notice. No draft state exists beyond this.
-4. BASE is needed and gone: keep the file aside under another name, tell the user its path and why, once.
+4. BASE is needed and gone: show the user its path and why, then keep the file aside under another name. A kill between the two shows
+   it twice, never not at all.
 5. Every text brought back is rebuilt under the same `<id>`, with its new path and BASE, before its first append.
+6. Before `<id>` is removed or rebuilt because of what a file holds, that file and its directory are synced: the rename that put it
+   there may not be durable yet.
+7. Two `<id>` for one path (two editors, both killed): the second is `.recovered`.
 
 ## Rules that hold by construction
 
@@ -90,6 +102,9 @@ Delete each `<id>.tmp` that can be locked. For each `<id>` that can be locked an
 - A large text whose BASE another program replaced before we noticed, then a kill: lost, as in A23. The file is kept and named.
 - A mapped text with unsaved edits after a save, or typed during one, that needs a rebuild (one failed append, one huge undo): recovery is OFF until the
   next save, and says so. A rebuild on top of the saved file would need another mechanism; not worth it.
+- SAVED could not be written (the row said OFF), then a kill between the rename and step 5: a saved text over the self-contained
+  limit may be reported lost, and after a Save As it can come back under the old name.
+- A mapped text that was clean and is edited while it is being saved: OFF until the next save.
 - Edits typed while a rebuild runs, then a kill: lost. Two files whose size and CRC agree are taken for the same.
 - Undo history does not survive a kill. The list of clean tabs does not either; a small separate file will hold it when tabs
   come back.
@@ -107,3 +122,8 @@ Delete each `<id>.tmp` that can be locked. For each `<id>` that can be locked an
 The first version wrote a second recovery file in every save. It could let a torn file win, resurrect a discarded text, and overwrite a
 mapped text's own bytes. The SAVED record replaced it (reader's proposal; its model found no loss in 33,620 states of kills and
 power loss). That was the one design round.
+
+The model of the amended page found eight more cases, each closed by one sentence above. With them, no kill or power loss in 351,634
+editor states loses text without a failed write, sync, rename or lock (bounds: 2 saves and about 4 edits per life, one fault kind at a
+time, one crash in Start). The model stays as the oracle of the C kill tests. The design is closed: from here a counterexample comes
+from the running C code.
