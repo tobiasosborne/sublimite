@@ -11,19 +11,18 @@ Read order: this file → `CLAUDE.md` → `docs/PLAN_V2.md` section 6 → `docs/
 - **The rebuild of the core** (Tobias, 2026-12-30: delete bad design, start from a core of good code). The journal and savectl are
   gone; one recovery file per unsaved text replaces them. The design is closed: [recovery-core](docs/decisions/recovery-core.md). A
   counterexample to it has to come from running C code.
-- Landed on 2026-12-30: 1.52 to 1.55 and the document deletion; [worklog](docs/worklog/2026-12-30.md). `bd ready` is the live list.
+- Landed on 2026-12-30: 1.52 to 1.57; [worklog](docs/worklog/2026-12-30.md). `bd ready` is the live list.
 
 ## Order
 
-1. The layout split (v2-0fv.47), `t3/v2-0fv-47-layout-viewport-one-hit-test`. Reviewed: lands. It needs every lane on the merged tree.
-2. `src/recover` (v2-0fv.44), `t3/v2-0fv-44-src-recover-part-1`: part 1 is the module with its unit, two-process, kill and fuzz tests,
+1. `src/recover` (v2-0fv.44), `t3/v2-0fv-44-src-recover-part-1`: part 1 is the module with its unit, two-process, kill and fuzz tests,
    then one review, one fix round, one re-check. The advisor accepts its size after one trimming pass.
-3. Part 2: the one save operation and the start in the application, and the kill tests over the running editor. Afterwards remove what
+2. Part 2: the one save operation and the start in the application, and the kill tests over the running editor. Afterwards remove what
    `os`, `file` and `undo` no longer need, and bring CLAUDE.md and PLAN_V2.md up to date. **Then stop and report to the advisor**, before
    the tester's round on crash recovery (v2-0fv.40), and before anyone uses it on real files.
-4. **Parked until Tobias asks: the Lean trial, v2-o77.** Its first subject, the application states and the prompt module (v2-0fv.45),
+3. **Parked until Tobias asks: the Lean trial, v2-o77.** Its first subject, the application states and the prompt module (v2-0fv.45),
    waits for it and is not redesigned the ordinary way.
-5. Step 3 of the plan (find v2-4tr.8, close prompt .9, clipboard .11, Save As v2-xub, in-place save v2-0fv.33) comes after that.
+4. Step 3 of the plan (find v2-4tr.8, close prompt .9, clipboard .11, Save As v2-xub, in-place save v2-0fv.33) comes after that.
 
 Old branches stay and never land: `t3/app-recovery` (its `life.py` is for the tester's round), `t3/journal-in-memory`,
 `t3/app-journal-care`, `t3/displaced-peers`, and the steps of the demolition. `t3/wip-2b1-append-bench`: **its default run writes over

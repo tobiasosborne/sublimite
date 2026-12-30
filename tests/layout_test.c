@@ -1424,6 +1424,100 @@ static void home_uncovers(layout *l, piece_reserve *r)
     }
 }
 
+enum { PAST_COLS = 24, PAST_ROWS = 9 };
+typedef struct answers {
+    uint64_t byte[PAST_ROWS * 2][PAST_COLS * 2];
+    signed char trailing[PAST_ROWS * 2][PAST_COLS * 2]; /* -1: no target */
+} answers;
+
+/* What every quarter of every cell answers, also beyond the picture. */
+static void ask_all(const layout_view *v, answers *a)
+{
+    memset(a, 0, sizeof *a);
+    for (int64_t y = 0; y < PAST_ROWS * 2; ++y)
+        for (int64_t x = 0; x < PAST_COLS * 2; ++x) {
+            bool trailing = false, hit = layout_hit_at(v, v->key, x * RENDER_Q8_ONE / 2,
+                                                       y * TEST_ROW_Q8 / 2, &a->byte[y][x], &trailing);
+            a->trailing[y][x] = hit ? trailing : -1;
+        }
+}
+
+/* The picture before the displayed one answers as it did when it was
+ * displayed, through edits, scrolls and sizes, until it is replaced. */
+static void past_pictures(layout *l, piece_reserve *r)
+{
+    static const char *const put[] = {"", "x", "\n", "\t", "two words", "\xe7\x95\x8c", "e\xcc\x81", "\r\n\n"};
+    static const uint8_t text[] = "one two\tthree\n\n\xe7\x95\x8c wide and long enough to be broken\nfour\nfive\nsix\n";
+    static answers shown[2], again;
+    uint32_t seed = 5;
+    piece_tree *tree = copy_text(r, text, sizeof text - 1);
+    layout_input in = review_input(NULL, PAST_COLS, PAST_ROWS, false);
+    in.intent.key.buffer = 90;
+    layout_view v[3] = {0};
+    for (unsigned i = 0; i < 400; ++i) {
+        seed = seed * 1664525u + 1013904223u;
+        uint32_t n = seed >> 8, length;
+        piece_snapshot *s = take(tree);
+        length = (uint32_t)piece_length(piece_snapshot_view(s));
+        in.intent.action = VIEWPORT_RESTORE;
+        in.update = LAYOUT_DECORATE;
+        switch (i ? n % 4 : 3) {
+        case 0: case 1: {
+            const char *bytes = put[n / 4 % (sizeof put / sizeof *put)];
+            uint64_t off = n / 32 % (length + 1), del = n / 1024 % 5;
+            del = del < length - off ? del : length - off;
+            piece_snapshot_release(s);
+            assert(piece_replace(tree, off, del, (const uint8_t *)bytes, strlen(bytes)) == PIECE_OK);
+            s = take(tree);
+            in.intent.origin.top.byte = viewport_rebase(in.intent.origin.top.byte, off, del, strlen(bytes), false);
+            in.intent.selection.caret = in.intent.selection.mark = off;
+            ++in.intent.key.text;
+            in.change = (edit_change){off, del, strlen(bytes), in.change.revision + 1};
+            in.update = LAYOUT_EDIT;
+            break;
+        }
+        case 2:
+            in.intent.action = VIEWPORT_SCROLL_Q8;
+            in.intent.pixels_q8 = (int64_t)(n / 4 % (6 * TEST_ROW_Q8)) - 3 * TEST_ROW_Q8;
+            break;
+        case 3: {
+            uint32_t cols = 4 + n / 4 % (PAST_COLS - 3), rows = 1 + n / 128 % PAST_ROWS;
+            bool wrap = n / 2048 % 2;
+            in.geometry = review_input(s, cols, rows, wrap).geometry;
+            in.intent.origin.wrap = wrap;
+            ++in.intent.key.geometry;
+            in.update = i ? LAYOUT_REFLOW : LAYOUT_BIND;
+            break;
+        }
+        }
+        in.source.snapshot = s;
+        ++in.intent.serial;
+        viewport_answer a;
+        assert(layout_begin(l, &in) == LAYOUT_READY);
+        for (unsigned part = 0; part < 6 && layout_step(l, 40, &a, &v[2]) == LAYOUT_MORE; ++part) {
+            ask_all(&v[0], &again);
+            assert(!i || memcmp(&again, &shown[0], sizeof again) == 0);
+            ask_all(&v[1], &again);
+            assert(i < 2 || memcmp(&again, &shown[1], sizeof again) == 0);
+        }
+        finish(l, UTF8_GRAPHEME_BUDGET, &a, &v[2]);
+        assert(layout_present(l, &v[2]));
+        piece_snapshot_release(s);
+        in.intent.origin.top = a.top;
+        uint64_t byte;
+        bool trailing;
+        layout_row row;
+        assert(!layout_hit_at(&v[1], v[1].key, 0, 0, &byte, &trailing) && !layout_row_at(&v[1], 0, &row));
+        v[1] = v[0];
+        shown[1] = shown[0];
+        v[0] = v[2];
+        ask_all(&v[0], &shown[0]);
+        ask_all(&v[1], &again);
+        assert(!i || memcmp(&again, &shown[1], sizeof again) == 0);
+    }
+    piece_close(tree);
+}
+
 int main(int argc, char **argv)
 {
     base_arena arena;
@@ -1446,6 +1540,7 @@ int main(int argc, char **argv)
             clip_grid_proof(l, reserve);
         }
         else if (strcmp(argv[1], "M7") == 0) relabel_follow(l, reserve);
+        else if (strcmp(argv[1], "PAST") == 0) past_pictures(l, reserve);
         else if (strcmp(argv[1], "HOME") == 0) home_uncovers(l, reserve);
         else if (strcmp(argv[1], "E11") == 0) {
             reader_wait_case(l, reserve, &reader, RESUME_READ);
@@ -1466,6 +1561,7 @@ int main(int argc, char **argv)
     relabel_gutter(l, reserve);
     relabel_follow(l, reserve);
     home_uncovers(l, reserve);
+    past_pictures(l, reserve);
     const uint8_t short_text[] = "ab\r\ncd\n";
     compare_flat(l, reserve, short_text, sizeof short_text - 1, 0, 0, 1);
     const uint8_t wrap_text[] = "  abc de    f\tgh\n\xff" "A\xcc\x81\n";

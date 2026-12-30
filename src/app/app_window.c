@@ -345,8 +345,7 @@ static app_result build(app_window *w)
         .slots = GLYPH_SLOTS, .live_cells = cells };
     size_t paint = (cells + 4u * (size_t)cols) * sizeof(render_cell) +
                    2u * (size_t)cols * (FONT_KEY_MAX_BYTES + 2u * sizeof(size_t) + sizeof(uint64_t)) +
-                   (size_t)rows * sizeof(render_strip) + cells * sizeof(layout_hit) +
-                   (rows + 1u) * sizeof(layout_row) + SHEET_SLOTS * sizeof(render_tile_view) +
+                   (size_t)rows * sizeof(render_strip) + SHEET_SLOTS * sizeof(render_tile_view) +
                    4u * sizeof(tabs_tab) + 65536u;
     font_async_size size;
     const font_sheet *first = font_bootstrap(em_px(w) < 22u ? 15u : 30u);   /* the two bakes */

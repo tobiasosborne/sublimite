@@ -517,7 +517,8 @@ LDFLAGS_layout_test := -Wl,--wrap=os_vm_reserve,--wrap=os_vm_release,--wrap=os_f
 LDFLAGS_law2_layout_test := $(REL_GUARD)
 $(B)/rel/bench/layout_bench: $(B)/rel/bench/layout_bench.o $(call libs_of,rel,L4 L1 L0)
 	$(CC_RELEASE) $(REL_F) -pthread $^ $(LDLIBS) -o $@
-$(foreach c,rel san tsan,$(eval $(B)/$(c)/tests/layout_test: $(B)/$(c)/src/layout/layout_test_hooks.o))
+# The meter is part of the owner, so every object of the module is the variant.
+$(foreach c,rel san tsan,$(eval $(B)/$(c)/tests/layout_test: $(patsubst src/%.c,$(B)/$(c)/src/%_test_hooks.o,$(wildcard src/layout/*.c))))
 
 # Font async meters the real UI path and stages worker interleavings at its API seams.
 $(foreach c,rel san tsan,$(eval $(B)/$(c)/tests/font_async_test: $(B)/$(c)/src/font/font_async_test_hooks.o))

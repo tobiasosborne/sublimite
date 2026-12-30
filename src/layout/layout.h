@@ -12,10 +12,13 @@
 #include "viewport/viewport.h"
 #include "work/work.h"
 
-/* One UI owner serializes calls. Layout owns the candidate and displayed
- * directories. The layout owner and the buffer/text/geometry key qualify
- * every publication. A borrow expires when its publication is replaced
- * or retired. Serial exhaustion retires the owner. */
+/* One UI owner serializes calls. Layout has three pictures: the candidate,
+ * the displayed one, and the past one that was displayed before it and is
+ * still on the screen until the renderer shows its successor. A view names
+ * one of them by owner, serial and buffer/text/geometry key. It and what is
+ * borrowed through it expire when its picture is replaced or retired: the
+ * candidate by cancel or begin, the past one by the next layout_present.
+ * Serial exhaustion retires the owner. */
 typedef struct layout layout;
 typedef enum {
     LAYOUT_READY, LAYOUT_MORE, LAYOUT_WAIT, LAYOUT_STALE, LAYOUT_CONFLICT, LAYOUT_CAPACITY
@@ -93,7 +96,7 @@ layout_result layout_open(base_arena *, layout_limits, work_pool *navigation_rea
  * retirement. Invalid or oversized input preserves the displayed view.
  * EDIT carries a consecutive change and an already rebased origin. The first
  * EDIT after a BIND of new text rebuilds all rows. Supply a caret on a cluster
- * edge (A34). An interior caret paints on its containing cluster.
+ * edge. An interior one paints on its containing cluster.
  * RELABEL for a suspended rank request requires the same key and intent serial
  * and a strictly larger rank_serial, or returns STALE. RELABEL repeats the
  * request's action. Once its frame is presented, relabel with RESTORE and the
@@ -110,16 +113,17 @@ layout_result layout_begin(layout *, const layout_input *);
  * and candidate storage. STALE/CONFLICT/CAPACITY preserve the accepted view. */
 layout_result layout_step(layout *, size_t credit, viewport_answer *, layout_view *candidate);
 
-/* Read a certified real row from a live candidate or displayed view.
+/* Read a certified real row from a candidate, displayed or past view.
  * Padding has no certificate. A borrow lasts through nonreentrant UI
  * read/submit preparation. On false the output is unchanged. */
 bool layout_row_at(const layout_view *, uint32_t row, layout_row *);
 
-/* Resolve a hit against the accepted display and the caller's current
- * key, using its saved clip-local Q8 transform. Reject stale views,
- * chrome without a hit, padding, and out-of-clip coordinates. Outputs
- * are written only on success. */
-bool layout_hit_at(const layout_view *displayed, viewport_key current,
+/* Resolve a hit against the displayed or the past picture, using its saved
+ * clip-local Q8 transform. expected must be the view's key: pass the current
+ * one to refuse any other text, or the view's own to get a byte in the text
+ * of that picture. Reject expired views, candidates, chrome without a hit,
+ * padding, and out-of-clip coordinates. Outputs are written only on success. */
+bool layout_hit_at(const layout_view *, viewport_key expected,
                    int64_t x_q8, int64_t y_q8, uint64_t *byte, bool *trailing);
 
 /* Commit an authenticated READY candidate after accepting its submit.

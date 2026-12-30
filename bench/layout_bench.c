@@ -53,8 +53,8 @@ int main(void)
     base_arena arena;
     piece_reserve *reserve;
     piece_tree *tree;
-    /* Two displayed surfaces plus the two staged display lines and their tables. */
-    size_t capacity = (size_t)2 * ROWS * COLS * (sizeof(render_cell) + sizeof(layout_hit)) +
+    /* Three pictures' surfaces plus the two staged display lines and their tables. */
+    size_t capacity = (size_t)3 * ROWS * COLS * (sizeof(render_cell) + sizeof(layout_hit)) +
                       (size_t)VIEWPORT_DISPLAY_MAX * 128;
     ASSERT(base_arena_init(&arena, capacity) == 0);
     ASSERT(work_pool_init(&reader, 1, 0) == 0);
