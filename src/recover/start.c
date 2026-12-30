@@ -221,6 +221,7 @@ os_err recover_take(recover_dir *d, const char *id, recover_found *f)
         f->damaged = s.damaged;
         f->end = s.end;
         f->length = s.length;
+        f->caret = s.caret;
         f->time_ns = s.time_ns;
         char fresh[RECOVER_ID_LEN + 1];
         recover_new_id(d, fresh);
@@ -262,13 +263,13 @@ recover_replayed recover_replay(recover_found *f, piece_tree *t, const file_expe
     ASSERT((opened == NULL) == (f->source[0] == '\0'));
     if (opened != NULL && file_expectation_diff(opened, &f->seen) != FILE_CHG_NONE)
         return RECOVER_CHANGED;
-    uint64_t at = 0, len = piece_length(piece_tree_view(t)), size = len;
+    uint64_t at = 0, len = piece_length(piece_tree_view(t)), size = len, caret;
     bool ranged = false;
     piece_err err = PIECE_OK;
     rec r;
     for (uint64_t i = 0; at < f->end && rec_next(f->bytes.base, f->end, &at, &r); i++)
         if (i >= f->from && (r.type == REC_TEXT || r.type == REC_EDIT) &&
-            !rec_apply(&r, size, &len, &f->caret, &ranged, t, &err))
+            !rec_apply(&r, size, &len, &caret, &ranged, t, &err))
             return err == PIECE_OK ? RECOVER_CHANGED : RECOVER_NOMEM;
     if (equals(piece_tree_view(t), &f->beside))
         f->what = f->damaged ? RECOVER_LOST : RECOVER_SAME;

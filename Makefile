@@ -229,6 +229,9 @@ RECOVER_WRAPS := $(foreach s,file_open_at file_pwrite file_pwrite_once file_set_
 LDFLAGS_recover_test := $(RECOVER_WRAPS)
 LDFLAGS_recover_kill_test := $(RECOVER_WRAPS)
 LDFLAGS_recover_pair_test := $(RECOVER_WRAPS)
+# The fuzzer's files are arrays.
+$(B)/fuzz/recover_fuzz: private LDLIBS += $(RECOVER_WRAPS) $(foreach s,dir_open dir_close dir_create dir_list file_close \
+                          file_stat stat_at file_read file_pread,-Wl,--wrap=os_$(s))
 # Render probes inspect the real owner slot and retained scene.
 render_hooks = $(B)/$(1)/src/render/render_test_hooks.o $(B)/$(1)/src/render/render_null_test_hooks.o
 $(foreach c,rel san tsan,$(eval $(B)/$(c)/tests/render_test: $(call render_hooks,$(c))))

@@ -427,6 +427,8 @@ void recover_save_end(recover_file *r, const recover_base *now)
     r->saving = false;
     if (now == NULL) { need_base(r); return; }
     r->base = *now;
+    /* What was too much before this save may not be after it. */
+    if (r->why == RECOVER_WHY_SIZE) set_state(r, RECOVER_OFF, RECOVER_WHY_SAVING, OS_OK);
     if (r->saved || !os_file_is_open(&r->fd)) return;
     /* The file rests on the version this save replaced, and does not say so. */
     recover_why why = r->why;

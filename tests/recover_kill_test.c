@@ -41,6 +41,108 @@ static totals *sum;
 static char base_dir[P_MAX];
 static const unit *now_unit;
 
+/* ---- the disk a kill or a power loss leaves ------------------------------------------- */
+
+/* What stands in root is durable. */
+static void root_settle(void)
+{
+    dir_commit(IN_RECOVER);
+    dir_commit(IN_USER);
+    for (int i = 0; i < bd->node_count; i++) node_sync(i);
+}
+
+typedef struct image_file { char name[80]; size_t n; uint8_t b[FILE_MAX]; bool link; char from[P_MAX]; } image_file;
+typedef struct image { int n[IN_DIRS]; image_file f[IN_DIRS][NAMES_MAX]; } image;
+
+/* bits: 1 names of recover/ as synced, 2 names of user/ as synced, 4 bytes as
+ * synced. 0 is what a kill leaves. */
+enum { LOST_RECOVER_NAMES = 1, LOST_USER_NAMES = 2, LOST_BYTES = 4, IMAGES = 8 };
+
+static int by_name(const void *a, const void *b)
+{
+    return strcmp(((const image_file *)a)->name, ((const image_file *)b)->name);
+}
+
+/* What stands in root now, read once for all the images of one moment. */
+typedef struct moment {
+    entry names[IN_DIRS][NAMES_MAX];
+    struct { size_t n; uint8_t b[FILE_MAX]; } full[NODES_MAX];
+} moment;
+
+static void moment_take(moment *m)
+{
+    for (int d = 0; d < IN_DIRS; d++) dir_scan(d, m->names[d]);
+    for (int i = 0; i < bd->node_count; i++) node_read(i, m->full[i].b, &m->full[i].n);
+}
+
+static void image_take(image *im, const moment *m, int lost)
+{
+    for (int d = 0; d < IN_DIRS; d++) {
+        bool back = (lost & (d == IN_RECOVER ? LOST_RECOVER_NAMES : LOST_USER_NAMES)) != 0;
+        const entry *names = back ? bd->durable[d] : m->names[d];
+        im->n[d] = 0;
+        for (int i = 0; i < NAMES_MAX; i++) {
+            if (!names[i].used) continue;
+            const node *o = &bd->nodes[names[i].node];
+            image_file *f = &im->f[d][im->n[d]++];
+            bool old = (lost & LOST_BYTES) != 0;
+            char slot[16];
+            memset(f->name, 0, sizeof f->name);
+            memcpy(f->name, names[i].name, strlen(names[i].name));
+            f->n = old ? o->n : m->full[names[i].node].n;
+            memcpy(f->b, old ? o->b : m->full[names[i].node].b, f->n);
+            /* A user file whole on the disk keeps its inode: a name is made. */
+            f->link = d == IN_USER && (!old || o->synced);
+            (void)snprintf(slot, sizeof slot, "%d", names[i].node);
+            (void)in_root(f->from, "all", slot);
+        }
+        qsort(im->f[d], (size_t)im->n[d], sizeof im->f[d][0], by_name);
+    }
+}
+
+/* Puts the image into root, which is not the root it was taken from, durable,
+ * and gives bd a fresh account of it. */
+static void image_put(const image *im)
+{
+    char p[P_MAX];
+    root_reset();
+    memset(bd, 0, sizeof *bd);
+    for (int d = 0; d < IN_DIRS; d++)
+        for (int i = 0; i < im->n[d]; i++) {
+            const image_file *f = &im->f[d][i];
+            (void)in_root(p, dir_name[d], f->name);
+            if (f->link) MUST(link(f->from, p) == 0);
+            else spill(p, f->b, f->n);
+            entry *e = &bd->durable[d][i];
+            e->used = true;
+            memcpy(e->name, f->name, sizeof e->name);
+            e->node = node_add(p);
+            node *o = &bd->nodes[e->node];
+            o->synced = true;
+            o->n = f->n;
+            memcpy(o->b, f->b, f->n);
+        }
+}
+
+static uint64_t mix(uint64_t h, const void *b, size_t n)
+{
+    const uint8_t *p = b;
+    for (size_t i = 0; i < n; i++) h = (h ^ p[i]) * UINT64_C(0x100000001b3);
+    return (h ^ n) * UINT64_C(0x9e3779b97f4a7c15);
+}
+static uint64_t image_hash(const image *im)
+{
+    uint64_t h = 1469598103934665603u;
+    for (int d = 0; d < IN_DIRS; d++) {
+        h = mix(h, &im->n[d], sizeof im->n[d]);
+        for (int i = 0; i < im->n[d]; i++) {
+            h = mix(h, im->f[d][i].name, strlen(im->f[d][i].name));
+            h = mix(h, im->f[d][i].b, im->f[d][i].n);
+        }
+    }
+    return h;
+}
+
 /* ---- a table of hashes, each with a value ------------------------------------------ */
 
 typedef struct table { uint64_t *key; int *value; size_t cap, n; } table;
@@ -339,9 +441,9 @@ static void explore(void)
 
 int main(int argc, char **argv)
 {
-    /* (G) Eight parts of the work side by side leave this 12-core machine four
-     * cores for others. */
-    enum { WORKERS = 8, UNITS = CASE_COUNT * CLASSES * SITES * 2 };
+    /* (G) Six parts of the work side by side leave half of this 12-core machine
+     * to others. */
+    enum { WORKERS = 6, UNITS = CASE_COUNT * CLASSES * SITES * 2 };
     static unit units[UNITS];
     int count = 0;
     for (int f = 0; f < SITES; f++)

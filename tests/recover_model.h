@@ -15,8 +15,8 @@ typedef struct blob { uint8_t *b; size_t n, cap; } blob;
 
 static void blob_put(blob *o, const void *p, size_t n)
 {
-    if (o->n + n > o->cap) {
-        o->cap = (o->n + n) * 2;
+    if (o->b == NULL || o->n + n > o->cap) {
+        o->cap = (o->n + n) * 2 + 16;
         o->b = realloc(o->b, o->cap);
         if (o->b == NULL) abort();
     }
@@ -134,7 +134,7 @@ static size_t text_cut(model_text *t, uint64_t off)
 static void text_drop(model_text *t, uint64_t off, uint64_t len)
 {
     size_t from = text_cut(t, off), to = text_cut(t, off + len);
-    memmove(t->run + from, t->run + to, (t->n - to) * sizeof *t->run);
+    if (t->n > to) memmove(t->run + from, t->run + to, (t->n - to) * sizeof *t->run);
     t->n -= to - from;
     t->length -= len;
 }
@@ -233,7 +233,8 @@ static void model_read(const uint8_t *b, size_t n, model *m)
         const uint8_t *p = r + 12;
         bool ranged = false, ok = false;
         model_run *before = malloc((m->text.n + 1) * sizeof *before);
-        model_text old = m->text;
+        const model_text old = m->text;
+        const uint64_t caret = m->caret;
         if (before == NULL) abort();
         if (old.n > 0) memcpy(before, old.run, old.n * sizeof *before);
         if (m->records == 0) {
@@ -261,6 +262,7 @@ static void model_read(const uint8_t *b, size_t n, model *m)
             m->end += 16 + len;
         } else {
             nonsense = true;
+            m->caret = caret;
             m->text.n = old.n;
             m->text.length = old.length;
             if (old.n > 0) memcpy(m->text.run, before, old.n * sizeof *before);

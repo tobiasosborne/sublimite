@@ -74,7 +74,7 @@ typedef struct board {
     bytes rest, saving;          /* content of the file it rests on; of the save */
     bool has_maybe, foreign, fold;
     int discarded;               /* 1: gone; 2: and durable; 3: being removed */
-    recover_state state;
+    recover_state state; recover_why why;
     int bare;                    /* a save was renamed into place without a SAVED, and
                                   * the recovery file from before it is 1: there,
                                   * 2: gone, but not durably */
@@ -88,7 +88,6 @@ static char root[P_MAX];
 static char user_dir[P_MAX]; /* what the editors call it: a link, so that an image
                               * put into another root still has its paths */
 static bool tracked; /* the wraps count steps and note syncs */
-static int (*step_hook)(void);
 
 static char *in_root(char out[P_MAX], const char *a, const char *b)
 {
@@ -108,7 +107,6 @@ static void note(const char *what)
 static void step(const char *what, const char *phase)
 {
     if (!tracked) return;
-    if (step_hook != NULL) (void)step_hook();
     bd->steps++;
     if (bd->steps == bd->kill_at) {
         char last[96];
@@ -485,6 +483,7 @@ static bool clean(const editor *a)
 static void mark(editor *a)
 {
     bd->state = a->file.state;
+    bd->why = a->file.why;
     if (a->file.state != RECOVER_CURRENT) return;
     char p[P_MAX];
     struct stat at, fd;
@@ -835,7 +834,7 @@ static void start(text_class cls, uint64_t id_high)
     (void)recover_dir_sync(&d);
 }
 
-/* ---- processes and images -------------------------------------------------------------- */
+/* ---- processes -------------------------------------------------------------- */
 
 /* (P) One long-lived mapping, so no child's result is copied through a pipe. */
 static board *board_make(void)
@@ -871,14 +870,6 @@ static void root_reset(void)
     }
 }
 
-/* What stands in root is durable. */
-static void root_settle(void)
-{
-    dir_commit(IN_RECOVER);
-    dir_commit(IN_USER);
-    for (int i = 0; i < bd->node_count; i++) node_sync(i);
-}
-
 static void set_root(const char *base, const char *leaf_name)
 {
     char to[P_MAX];
@@ -887,98 +878,6 @@ static void set_root(const char *base, const char *leaf_name)
     MUST(snprintf(to, sizeof to, "%s/user", leaf_name) < P_MAX);
     MUST(unlink(user_dir) == 0 || errno == ENOENT);
     MUST(symlink(to, user_dir) == 0);
-}
-
-typedef struct image_file { char name[80]; size_t n; uint8_t b[FILE_MAX]; bool link; char from[P_MAX]; } image_file;
-typedef struct image { int n[IN_DIRS]; image_file f[IN_DIRS][NAMES_MAX]; } image;
-
-/* bits: 1 names of recover/ as synced, 2 names of user/ as synced, 4 bytes as
- * synced. 0 is what a kill leaves. */
-enum { LOST_RECOVER_NAMES = 1, LOST_USER_NAMES = 2, LOST_BYTES = 4, IMAGES = 8 };
-
-static int by_name(const void *a, const void *b)
-{
-    return strcmp(((const image_file *)a)->name, ((const image_file *)b)->name);
-}
-
-/* What stands in root now, read once for all the images of one moment. */
-typedef struct moment {
-    entry names[IN_DIRS][NAMES_MAX];
-    struct { size_t n; uint8_t b[FILE_MAX]; } full[NODES_MAX];
-} moment;
-
-static void moment_take(moment *m)
-{
-    for (int d = 0; d < IN_DIRS; d++) dir_scan(d, m->names[d]);
-    for (int i = 0; i < bd->node_count; i++) node_read(i, m->full[i].b, &m->full[i].n);
-}
-
-static void image_take(image *im, const moment *m, int lost)
-{
-    for (int d = 0; d < IN_DIRS; d++) {
-        bool back = (lost & (d == IN_RECOVER ? LOST_RECOVER_NAMES : LOST_USER_NAMES)) != 0;
-        const entry *names = back ? bd->durable[d] : m->names[d];
-        im->n[d] = 0;
-        for (int i = 0; i < NAMES_MAX; i++) {
-            if (!names[i].used) continue;
-            const node *o = &bd->nodes[names[i].node];
-            image_file *f = &im->f[d][im->n[d]++];
-            bool old = (lost & LOST_BYTES) != 0;
-            char slot[16];
-            memset(f->name, 0, sizeof f->name);
-            memcpy(f->name, names[i].name, strlen(names[i].name));
-            f->n = old ? o->n : m->full[names[i].node].n;
-            memcpy(f->b, old ? o->b : m->full[names[i].node].b, f->n);
-            /* A user file whole on the disk keeps its inode: a name is made. */
-            f->link = d == IN_USER && (!old || o->synced);
-            (void)snprintf(slot, sizeof slot, "%d", names[i].node);
-            (void)in_root(f->from, "all", slot);
-        }
-        qsort(im->f[d], (size_t)im->n[d], sizeof im->f[d][0], by_name);
-    }
-}
-
-/* Puts the image into root, which is not the root it was taken from, durable,
- * and gives bd a fresh account of it. */
-static void image_put(const image *im)
-{
-    char p[P_MAX];
-    root_reset();
-    memset(bd, 0, sizeof *bd);
-    for (int d = 0; d < IN_DIRS; d++)
-        for (int i = 0; i < im->n[d]; i++) {
-            const image_file *f = &im->f[d][i];
-            (void)in_root(p, dir_name[d], f->name);
-            if (f->link) MUST(link(f->from, p) == 0);
-            else spill(p, f->b, f->n);
-            entry *e = &bd->durable[d][i];
-            e->used = true;
-            memcpy(e->name, f->name, sizeof e->name);
-            e->node = node_add(p);
-            node *o = &bd->nodes[e->node];
-            o->synced = true;
-            o->n = f->n;
-            memcpy(o->b, f->b, f->n);
-        }
-}
-
-static uint64_t mix(uint64_t h, const void *b, size_t n)
-{
-    const uint8_t *p = b;
-    for (size_t i = 0; i < n; i++) h = (h ^ p[i]) * UINT64_C(0x100000001b3);
-    return (h ^ n) * UINT64_C(0x9e3779b97f4a7c15);
-}
-static uint64_t image_hash(const image *im)
-{
-    uint64_t h = 1469598103934665603u;
-    for (int d = 0; d < IN_DIRS; d++) {
-        h = mix(h, &im->n[d], sizeof im->n[d]);
-        for (int i = 0; i < im->n[d]; i++) {
-            h = mix(h, im->f[d][i].name, strlen(im->f[d][i].name));
-            h = mix(h, im->f[d][i].b, im->f[d][i].n);
-        }
-    }
-    return h;
 }
 
 /* Runs fn in a child. True when it was killed at its step. A child that holds is
